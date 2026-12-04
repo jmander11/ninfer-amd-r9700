@@ -5534,8 +5534,10 @@ void KVDiskCache::drop_spill(SpillSession& session) noexcept {
         }
         // Abandoning a quarantined source is not a failure of this image: its retry re-plans
         // (a Create once the ticket is invalidated) even if the tombstone cannot be written.
+        // Nor is a cancelled idle spill (new GPU or disk work preempted it): marking it failed
+        // would let RAM reclaim drop the unsaved image as if no disk copy were possible.
         auto it = ram_notes_.find(session.ram_id);
-        if (it != ram_notes_.end() && !spill_source_quarantined(session)) {
+        if (it != ram_notes_.end() && !session.cancelled && !spill_source_quarantined(session)) {
             it->second.failed_this_generation = true;
             it->second.generation_stamp       = durable_generation_;
         }
