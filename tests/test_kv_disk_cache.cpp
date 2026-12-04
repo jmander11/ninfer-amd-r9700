@@ -768,6 +768,44 @@ void idle_cancel_during_capacity_eviction(ninfer::DeviceContext& device) {
     require(!durable, "idle spill committed after cancellation");
 }
 
+// A cancelled idle spill is not a failed one: the entry must stay saveable this generation, so
+// a later non-blocking RAM reclaim waits for its spill instead of dropping it unsaved (which
+// lost long sessions and forced their re-prefill under heavy tier traffic).
+void cancelled_idle_spill_stays_saveable(ninfer::DeviceContext& device) {
+    TemporaryDirectory directory;
+    Pool pool(8);
+    cache::KVRamCache ram(64ULL << 20);
+    auto allocation = pool.storage->reserve(4);
+    allocation.materialize_pages(3, device.stream);
+    cache::KVDiskCache disk(
+        config(directory.path, pool, ram, ninfer::KvDiskCompress::Off, 64ULL << 20));
+    const auto entry =
+        capture_tokens(ram, pool, allocation, device, std::vector<ninfer::TokenId>(64, 49));
+    disk.note_ram_resident(entry, 0);
+    bool reached = false;
+    {
+        UnlockedIoHold write(disk, cache::DiskUnlockedIo::PayloadWrite);
+        disk.request_idle_spill();
+        reached = write.entered();
+        std::thread canceller([&] { disk.cancel_idle_spill(); });
+        write.release();
+        canceller.join();
+    }
+    disk.wait_idle_and_fsync();
+    require(reached, "cancelled-idle-spill fixture never reached its payload write");
+    require(!disk.ram_is_durable(entry), "cancelled idle spill committed anyway");
+    const auto unsaved =
+        disk.snapshot()
+            .drop_reasons[static_cast<std::size_t>(ninfer::KvDiskDropReason::ReclaimUnsaved)];
+    const auto reclaim = disk.reclaim_ram_entry(false, {});
+    require(reclaim != cache::RamReclaim::Evicted && ram_resident(ram, entry),
+            "reclaim dropped an entry whose idle spill was only cancelled");
+    require(disk.snapshot().drop_reasons[static_cast<std::size_t>(
+                ninfer::KvDiskDropReason::ReclaimUnsaved)] == unsaved,
+            "cancelled idle spill counted as an unsaved drop");
+    disk.wait_idle_and_fsync();
+}
+
 // Pinning an entry for a disk spill waits for that entry's own device copies, not every pending
 // RAM copy: an unrelated gated capture must not stall it.
 void spill_pin_waits_only_its_entry(ninfer::DeviceContext& device) {
@@ -1893,6 +1931,7 @@ void run_stall_cases(ninfer::DeviceContext& device) {
     ram_reclaim_allocation_failure(device);
     ram_reclaim_waits_for_inflight_spill(device);
     ram_reclaim_skips_attempt_captures(device);
+    cancelled_idle_spill_stays_saveable(device);
     restore_setup_ready_tracks_window_reads(device);
     disk_claim_rejects_refreshed_generation(device);
     claim_returns_during_in_flight_idle_extend(device);
