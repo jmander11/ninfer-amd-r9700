@@ -190,6 +190,9 @@ struct EngineOptions {
     std::string artifact_tensor_identity;
     // nullopt = default prefill ladder; empty = disable automatic ladder (`off`).
     std::optional<std::vector<std::uint32_t>> context_checkpoint_marks;
+    // Ladder images each lane keeps (newest first); older ones are recycled. 0 = every reached
+    // mark.
+    std::uint32_t context_checkpoint_ladder_keep = 0;
     SpeculativeOptions speculative;
     bool enable_vision    = false;
     bool use_device_graph = true;

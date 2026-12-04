@@ -41,12 +41,20 @@ struct PrefillReuseHead {
 // that shared budget (lanes are interchangeable, so nonincreasing per-lane counts suffice) and
 // adds one rollback image per lane. An entry restored from a cache written with other marks can
 // exceed it; acquisition then skips the optional image instead of allocating.
-[[nodiscard]] inline std::size_t
-context_checkpoint_image_pool_capacity(std::uint32_t max_concurrency,
-                                       std::span<const std::uint32_t> marks,
-                                       std::uint32_t sequence_capacity, std::uint64_t kv_capacity) {
+// `ladder_keep` (0 = every reachable mark) caps the ladder images one lane holds: a lane that
+// crosses a further mark recycles its oldest ladder image, so the bound counts at most
+// `ladder_keep` per lane, costed at the lowest marks' KV (a conservative bound).
+[[nodiscard]] inline std::size_t context_checkpoint_image_pool_capacity(
+    std::uint32_t max_concurrency, std::span<const std::uint32_t> marks,
+    std::uint32_t sequence_capacity, std::uint64_t kv_capacity, std::uint32_t ladder_keep = 0) {
     std::size_t reachable = 0;
     while (reachable < marks.size() && marks[reachable] <= sequence_capacity) { ++reachable; }
+    if (ladder_keep != 0 && reachable > ladder_keep) {
+        // A lane holding k images sits at or past marks[k-1] when uncapped; capped, its k newest
+        // sit at or past the k-th reachable mark too, so the uncapped cost model stays a valid
+        // (conservative) bound with the per-lane count limited to ladder_keep.
+        reachable = ladder_keep;
+    }
     const auto best = [&](const auto& self, std::uint32_t lanes, std::size_t max_k,
                           std::uint64_t budget) -> std::size_t {
         std::size_t result = 0;
