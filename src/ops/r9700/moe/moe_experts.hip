@@ -14,6 +14,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace ninfer::ops {
 namespace {
@@ -28,6 +29,7 @@ constexpr int kWaves         = 4;
 constexpr int kBlock         = 256;
 constexpr int kBucket        = 4 * kBlock;
 constexpr int kDecodeMax     = 4;
+constexpr int kVerifyMax     = 96;
 constexpr int kFp32Max       = 48;
 constexpr std::size_t kAlign = 256;
 static_assert(kExperts == kBlock && kBlock % kWave == 0);
@@ -68,18 +70,21 @@ struct ScratchLayout {
     std::size_t jobs;
     std::size_t assignments;
     std::size_t phase;
+    std::size_t shared_down;
     std::size_t bytes;
 };
 
 ScratchLayout scratch_layout(int tokens) {
     const int routes   = tokens * kTop;
     const bool grouped = tokens > kDecodeMax;
-    const int buckets  = grouped ? div_up(routes, kBucket) : 0;
+    const bool fused   = tokens <= kVerifyMax;
+    const int buckets  = tokens > kVerifyMax ? div_up(routes, kBucket) : 0;
     // Sum ceil(count_e/16) <= floor(routes/16) + E; each nonempty job uses at
     // least one assignment. The grid is fixed even when route contents change.
     const int jobs      = grouped ? std::min(routes, routes / kTileTokens + kExperts) : 0;
     const auto t        = static_cast<std::size_t>(tokens);
-    const auto gated    = static_cast<std::size_t>(routes) * kIntermediate * sizeof(std::uint16_t);
+    const auto gated    = (static_cast<std::size_t>(routes) + (fused ? t : 0)) *
+                          kIntermediate * sizeof(std::uint16_t);
     const auto hist     = gated;
     const auto schedule = hist + static_cast<std::size_t>(buckets) * kExperts * sizeof(int);
     const auto job_offset = align_up<kAlign>(schedule + sizeof(Schedule));
@@ -87,15 +92,17 @@ ScratchLayout scratch_layout(int tokens) {
         align_up<kAlign>(job_offset + static_cast<std::size_t>(jobs) * sizeof(Job));
     const auto routed_end =
         grouped ? assignments + static_cast<std::size_t>(routes) * sizeof(int) : gated;
-    // After routed down finishes, its gated/plan memory is reused. The FP32 shared gate
-    // and up live at the shared down's eventual address, not alongside it.
+    // Prefill reuses the gated/plan region for the separate shared branch.
+    // Decode/verify keep the shared gate/up activation and FP32 down in appended slots.
     const auto shared_end = t * (kHidden * sizeof(float) + kIntermediate * sizeof(std::uint16_t));
     static_assert(2 * kIntermediate <= kHidden);
     const auto phase              = align_up<kAlign>(std::max(routed_end, shared_end));
     const auto contribution_bytes = static_cast<std::size_t>(routes) * kHidden *
                                     (tokens <= kFp32Max ? sizeof(float) : sizeof(std::uint16_t));
-    return {buckets,    jobs,        hist,  schedule,
-            job_offset, assignments, phase, phase + contribution_bytes};
+    const auto shared_bytes = fused ? t * kHidden * sizeof(float) : 0;
+    const auto end = phase + contribution_bytes;
+    return {buckets, jobs, hist, schedule, job_offset, assignments,
+            phase, fused ? end : 0, end + shared_bytes};
 }
 
 __device__ __forceinline__ int expert_id(int id) { return max(0, min(kExperts - 1, id)); }
@@ -112,20 +119,12 @@ __global__ void histogram(const int* ids, int count, int* hist) {
     hist[blockIdx.x * kExperts + threadIdx.x] = local[tid];
 }
 
-// Allocate compact expert-major assignment lists and a separate compact array of up to
-// 16-token jobs. The histogram becomes per-bucket cursors before scattering.
-__global__ void plan(Group g, int buckets) {
+// Allocate compact expert-major assignments and up to 16-column jobs.
+__device__ __forceinline__ int make_jobs(Group g, int count) {
     const int expert = static_cast<int>(threadIdx.x);
     const int lane   = expert % kWave;
     const int wave   = expert / kWave;
     __shared__ int2 wave_totals[kBlock / kWave];
-    int count = 0;
-    for (int b = 0; b < buckets; ++b) {
-        int& cell   = g.hist[b * kExperts + expert];
-        const int n = cell;
-        cell        = count;
-        count += n;
-    }
     const int jobs = div_up(count, kTileTokens);
     int c          = count;
     int j          = jobs;
@@ -146,11 +145,53 @@ __global__ void plan(Group g, int buckets) {
         j += extra.y;
     }
     const int first           = c - count;
-    g.schedule->first[expert] = first;
     if (expert == kExperts - 1) g.schedule->jobs = j;
     for (int i = 0; i < jobs; ++i) {
         const int offset     = i * kTileTokens;
         g.jobs[j - jobs + i] = {first + offset, min(kTileTokens, count - offset), expert};
+    }
+    return first;
+}
+
+__global__ void plan(Group g, int buckets) {
+    const int expert = static_cast<int>(threadIdx.x);
+    int count = 0;
+    for (int b = 0; b < buckets; ++b) {
+        int& cell = g.hist[b * kExperts + expert];
+        const int n = cell;
+        cell = count;
+        count += n;
+    }
+    g.schedule->first[expert] = make_jobs(g, count);
+}
+
+// Verify fits in one bucket. Reserve each route's offset while counting, then
+// scatter directly from registers after the expert prefix scan.
+__global__ void plan_verify(const int* ids, int routes, Group g) {
+    static_assert(kVerifyMax * kTop <= kBucket);
+    constexpr int parts = div_up(kVerifyMax * kTop, kBlock);
+    __shared__ int count[kExperts];
+    __shared__ int first[kExperts];
+    const int tid = static_cast<int>(threadIdx.x);
+    int expert[parts];
+    int offset[parts];
+    count[tid] = 0;
+    __syncthreads();
+#pragma unroll
+    for (int part = 0; part < parts; ++part) {
+        const int a = part * kBlock + tid;
+        if (a < routes) {
+            expert[part] = expert_id(ids[a]);
+            offset[part] = atomicAdd(&count[expert[part]], 1);
+        }
+    }
+    __syncthreads();
+    first[tid] = make_jobs(g, count[tid]);
+    __syncthreads();
+#pragma unroll
+    for (int part = 0; part < parts; ++part) {
+        const int a = part * kBlock + tid;
+        if (a < routes) g.assignments[first[expert[part]] + offset[part]] = a;
     }
 }
 
@@ -251,6 +292,31 @@ __device__ __forceinline__ Bf16Fragment load_activation(const std::uint16_t* x, 
     return {v[0], v[2], v[4], v[6], v[1], v[3], v[5], v[7]};
 }
 
+// E4M3FN widens exactly to BF16, including subnormals. The gfx1201 builtin
+// lowering can miscompile the packed FP8 conversion's second result register.
+template <bool Upper>
+__device__ __forceinline__ unsigned fp8_pair_to_bf16(unsigned code) {
+    unsigned long long fp32;
+    // NOLINTNEXTLINE(bugprone-branch-clone): select different source bytes
+    if constexpr (Upper) {
+        // NOLINTNEXTLINE(portability-no-assembler): explicit two-register result
+        asm("v_cvt_pk_f32_fp8_e64 %0, %1 op_sel:[1,0]" : "=v"(fp32) : "v"(code));
+    } else {
+        // NOLINTNEXTLINE(portability-no-assembler): explicit two-register result
+        asm("v_cvt_pk_f32_fp8_e32 %0, %1" : "=v"(fp32) : "v"(code));
+    }
+    return __builtin_amdgcn_perm(static_cast<unsigned>(fp32 >> 32U), static_cast<unsigned>(fp32),
+                                 0x07060302U);
+}
+
+__device__ __forceinline__ Bf16Fragment load_fp8(const std::uint8_t* ptr) {
+    const auto code = *reinterpret_cast<const U32x2*>(ptr);
+    const U32x4 w{fp8_pair_to_bf16<false>(code.x), fp8_pair_to_bf16<true>(code.x),
+                  fp8_pair_to_bf16<false>(code.y), fp8_pair_to_bf16<true>(code.y)};
+    const auto v = __builtin_bit_cast(Bf16Fragment, w);
+    return {v[0], v[2], v[4], v[6], v[1], v[3], v[5], v[7]};
+}
+
 template <bool GateUp>
 inline constexpr int kTiles = GateUp ? kQwen4Moe.gate_up_tiles() : kQwen4Moe.down_tiles();
 
@@ -280,62 +346,196 @@ __device__ __forceinline__ float get(const void* base, int index) {
         return widen(static_cast<const std::uint16_t*>(base)[index]);
 }
 
-// Decode GEMV: a wave owns one tile and assignment. The lane owns the same 4 rows
-// x 32 K as its storage slot, so all the code and scale reads are coalesced. The
-// four adjacent lanes reduce the four K quarters within a row.
-template <bool GateUp>
-__global__ void decode_experts(Routed p) {
+struct Fp8Rows {
+    const std::uint8_t* codes;
+    const float* scales;
+};
+
+struct Compact {
+    Routed routed;
+    Fp8Rows gate, up, down;
+    int tokens;
+    float* shared_down;
+};
+
+__device__ __forceinline__ float dot_bf16(Bf16Fragment x, Bf16Fragment w, float sum) {
+    const auto a = __builtin_bit_cast(U32x4, x);
+    const auto b = __builtin_bit_cast(U32x4, w);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        // NOLINTNEXTLINE(portability-no-assembler): keep BF16 pairs in packed VGPRs
+        asm("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(sum) : "v"(a[i]), "v"(b[i]));
+    }
+    return sum;
+}
+
+// One workgroup per 32-row tile of each distinct expert, including the shared
+// expert. Each lane loads a coalesced 16-byte code vector for four rows and
+// accumulates its quarter of K with packed BF16 dots. Split the K chunks across
+// waves so T=1 exposes 288 gate/up and 576 down workgroups with short K chains.
+template <bool GateUp, int Waves, int Tokens>
+__global__ void decode_tiles(Compact p) {
+    constexpr int columns = kColumns<GateUp>;
+    static_assert(columns % (Waves * kMoeChunkK) == 0 && Tokens <= Waves &&
+                  Tokens * kTop <= kWave);
+    const auto& r = p.routed;
+    const int group_id = static_cast<int>(blockIdx.y);
+    const bool shared = group_id == Tokens * kTop;
+    const int expert = shared ? 0 : expert_id(r.ids[group_id]);
+    const int tile = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid / kWave;
+    const int lane = tid % kWave;
+    const int row = lane / 4;
+    const int k0 = (lane % 4) * 32;
+    unsigned members{};
+    if constexpr (Tokens > 1) {
+        if (!shared) {
+            // The first route to an expert computes all of its columns. In
+            // particular, verification padding doesn't duplicate record reads.
+            const bool match = lane < Tokens * kTop && expert_id(r.ids[lane]) == expert;
+            members = static_cast<unsigned>(__ballot(match));
+            if (group_id != __ffs(static_cast<int>(members)) - 1) return;
+        }
+    }
+    const auto slot = [&](int t) {
+        if constexpr (Tokens == 1) {
+            return group_id;
+        } else {
+            const unsigned mask = (members >> (t * kTop)) & ((1U << kTop) - 1U);
+            if (shared) return group_id + t;
+            return mask == 0U ? -1 : kTop * t + __ffs(static_cast<int>(mask)) - 1;
+        }
+    };
+    const auto matrix0 = GateUp ? p.gate : p.down;
+    const auto matrix1 = GateUp ? p.up : p.down;
+    const auto base = shared ? nullptr : tile_address<GateUp>(r, expert, tile);
     __shared__ ScaleLut lut[128];
-    lut[threadIdx.x] = kScaledLevels.value[threadIdx.x];
-    __syncthreads();
-    const int a    = static_cast<int>(blockIdx.y);
-    const int lane = static_cast<int>(threadIdx.x) % kWave;
-    const int tile = static_cast<int>(blockIdx.x) * kWaves + static_cast<int>(threadIdx.x) / kWave;
-    const int expert = expert_id(p.ids[a]);
-    const auto* x    = GateUp ? p.x + (a / kTop) * kHidden : p.gated + a * kIntermediate;
-    auto chunk       = tile_address<GateUp>(p, expert, tile);
-    const int k0     = (lane % 4) * 32;
-    float partial[4]{};
-    for (int k = 0; k < kColumns<GateUp>; k += kMoeChunkK, chunk += kMoeNvfp4ChunkBytes) {
-        const auto scales = record_load<U32x2>(chunk + 8 * lane);
+    __shared__ float partial[Waves][Tokens][32];
+    if (!shared) {
+        if (tid < 128) lut[tid] = kScaledLevels.value[tid];
+        __syncthreads();
+    }
+    float sum[Tokens][4]{};
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const auto activation = load_activation(x, k + k0 + 8 * j);
-            const auto words      = record_load<U32x4>(chunk + 256 + 16 * (32 * j + lane));
-            const unsigned shift  = static_cast<unsigned>(8 * (j / 2));
-            const unsigned raw[4] = {words.x, words.y, words.z, words.w};
-            const unsigned s[4]   = {scales.x >> shift, scales.x >> (shift + 16), scales.y >> shift,
-                                     scales.y >> (shift + 16)};
+    for (int part = 0; part < columns / (Waves * kMoeChunkK); ++part) {
+        const int chunk = wave + part * Waves;
+        const auto ptr = shared ? nullptr : base + chunk * kMoeNvfp4ChunkBytes;
+        U32x2 scales{};
+        if (!shared) scales = record_load<U32x2>(ptr + 8 * lane);
 #pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                const auto w = decode(raw[r], s[r], lut);
+        for (int run = 0; run < 4; ++run) {
+            const int k = chunk * kMoeChunkK + k0 + 8 * run;
+            Bf16Fragment input[Tokens];
 #pragma unroll
-                for (int i = 0; i < 8; ++i)
-                    partial[r] = fmaf(widen(static_cast<std::uint16_t>(w[i])),
-                                      widen(static_cast<std::uint16_t>(activation[i])), partial[r]);
+            for (int t = 0; t < Tokens; ++t) {
+                const int s = slot(t);
+                if (s >= 0) {
+                    const auto* x = GateUp ? r.x + t * kHidden : r.gated + s * kIntermediate;
+                    input[t] = load_activation(x, k);
+                }
+            }
+            U32x4 codes{};
+            if (!shared) codes = record_load<U32x4>(ptr + 256 + 16 * (32 * run + lane));
+#pragma unroll
+            for (int group = 0; group < 4; ++group) {
+                Bf16Fragment w;
+                if (shared) {
+                    const auto matrix = group < 2 ? matrix0 : matrix1;
+                    const int index = GateUp ? tile * 16 + 8 * (group % 2) + row
+                                             : tile * 32 + 8 * group + row;
+                    w = load_fp8(matrix.codes + index * columns + k);
+                } else {
+                    const unsigned s = group < 2 ? scales.x : scales.y;
+                    const int shift = 16 * (group % 2) + 8 * (run / 2);
+                    w = decode(codes[group], s >> shift, lut);
+                }
+#pragma unroll
+                for (int t = 0; t < Tokens; ++t)
+                    if (slot(t) >= 0) sum[t][group] = dot_bf16(input[t], w, sum[t][group]);
             }
         }
     }
 #pragma unroll
-    for (int r = 0; r < 4; ++r) {
-        partial[r] += __shfl_xor(partial[r], 2, kWave);
-        partial[r] += __shfl_xor(partial[r], 1, kWave);
-    }
-    const int row = lane / 4;
-    if (lane % 4 != 0) return;
-    if constexpr (GateUp) {
-        const float gs = p.scales[3 * expert];
-        const float us = p.scales[3 * expert + 1];
-        auto* y        = p.gated + a * kIntermediate + 16 * tile + row;
-        y[0]           = narrow(gated_value(partial[0] * gs, partial[2] * us));
-        y[8]           = narrow(gated_value(partial[1] * gs, partial[3] * us));
-    } else {
-        const float ds     = p.scales[3 * expert + 2];
-        const float weight = p.weights[a];
+    for (int t = 0; t < Tokens; ++t) {
+        if (slot(t) < 0) continue;
 #pragma unroll
-        for (int r = 0; r < 4; ++r)
-            put<true>(p.contributions, a * kHidden + 32 * tile + row + 8 * r,
-                      partial[r] * ds * weight);
+        for (int group = 0; group < 4; ++group) {
+            float v = sum[t][group];
+            v += __shfl_xor(v, 2, kWave);
+            v += __shfl_xor(v, 1, kWave);
+            if (lane % 4 == 0) partial[wave][t][8 * group + row] = v;
+        }
+    }
+    __syncthreads();
+    if (wave >= Tokens) return;
+    const int a = slot(wave);
+    if (a < 0) return;
+    const auto reduce = [&](int i) {
+        float v = partial[0][wave][i];
+#pragma unroll
+        for (int w = 1; w < Waves; ++w) v += partial[w][wave][i];
+        return v;
+    };
+    if constexpr (GateUp) {
+        if (lane < 16) {
+            const int dst = tile * 16 + lane;
+            const float gs = shared ? p.gate.scales[dst] : r.scales[3 * expert];
+            const float us = shared ? p.up.scales[dst] : r.scales[3 * expert + 1];
+            r.gated[a * kIntermediate + dst] = narrow(gated_value(reduce(lane) * gs,
+                                                                 reduce(lane + 16) * us));
+        }
+    } else {
+        const int dst = tile * 32 + lane;
+        const float v = reduce(lane);
+        if (shared)
+            p.shared_down[wave * kHidden + dst] = v * p.down.scales[dst];
+        else
+            put<true>(r.contributions, a * kHidden + dst,
+                      v * r.scales[3 * expert + 2] * r.weights[a]);
+    }
+}
+
+// The routed and shared WMMA workgroups use the same fragment geometry,
+// but iterate the two physical layouts independently.
+template <bool GateUp>
+__device__ __forceinline__ void grouped_shared(Compact p, int first) {
+    const int lane = static_cast<int>(threadIdx.x) % kWave;
+    const int n    = lane % 16;
+    const int half = lane / 16;
+    const int tile = static_cast<int>(blockIdx.x) * kWaves + static_cast<int>(threadIdx.x) / kWave;
+    const int slots = p.tokens * kTop;
+    const int size = min(kTileTokens, p.tokens - first);
+    const int token = first + (n < size ? n : 0);
+    const auto* x = GateUp ? p.routed.x + token * kHidden
+                           : p.routed.gated + (slots + token) * kIntermediate;
+    const int row0 = tile * (GateUp ? 16 : 32) + n;
+    const int row1 = GateUp ? row0 : row0 + 16;
+    const auto matrix0 = GateUp ? p.gate : p.down;
+    const auto matrix1 = GateUp ? p.up : p.down;
+    F32Fragment v0{};
+    F32Fragment v1{};
+    for (int k = 8 * half; k < kColumns<GateUp>; k += 16) {
+        const auto w0 = load_fp8(matrix0.codes + row0 * kColumns<GateUp> + k);
+        const auto w1 = load_fp8(matrix1.codes + row1 * kColumns<GateUp> + k);
+        const auto input = load_activation(x, k);
+        v0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(input, w0, v0);
+        v1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(input, w1, v1);
+    }
+    const float s0 = matrix0.scales[row0];
+    const float s1 = matrix1.scales[row1];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int t = 8 * half + i;
+        if (t < size) {
+            if constexpr (GateUp) {
+                p.routed.gated[(slots + first + t) * kIntermediate + row0] =
+                    narrow(gated_value(v0[i] * s0, v1[i] * s1));
+            } else {
+                p.shared_down[(first + t) * kHidden + row0] = v0[i] * s0;
+                p.shared_down[(first + t) * kHidden + row1] = v1[i] * s1;
+            }
+        }
     }
 }
 
@@ -343,10 +543,22 @@ __global__ void decode_experts(Routed p) {
 // accumulators). Each 16-K step takes a different scale group. Lane 16*h+n owns
 // the input row n and weight row n at K offsets 8*h..8*h+7. The output lane
 // owns channel n for assignments 8*h..8*h+7. No inter-wave dependencies.
-template <bool GateUp, bool Fp32>
-__global__ void grouped_experts(Routed p, Group g) {
-    const int j = static_cast<int>(blockIdx.y);
+template <bool GateUp, bool Fp32, bool Shared>
+__global__ void grouped_experts(std::conditional_t<Shared, Compact, Routed> args, Group g) {
+    int j = static_cast<int>(blockIdx.y);
+    if constexpr (Shared) {
+        const int shared_jobs = div_up(args.tokens, kTileTokens);
+        if (j < shared_jobs) {
+            grouped_shared<GateUp>(args, j * kTileTokens);
+            return;
+        }
+        j -= shared_jobs;
+    }
     if (j >= g.schedule->jobs) return;
+    const Routed p = [&] {
+        if constexpr (Shared) return args.routed;
+        else return args;
+    }();
     __shared__ ScaleLut lut[128];
     lut[threadIdx.x] = kScaledLevels.value[threadIdx.x];
     __syncthreads();
@@ -423,35 +635,43 @@ __global__ void merge(const void* contributions, const float* shared_down,
     y[i] = narrow(sum + shared);
 }
 
-void launch_routed(Routed p, Group g, const ScratchLayout& layout, int tokens, hipStream_t stream) {
+void launch_grouped(Compact p, Group g, const ScratchLayout& layout, hipStream_t stream) {
+    const int tokens = p.tokens;
     const int routes = tokens * kTop;
     const dim3 block(kWaves * kWave);
-    if (tokens <= kDecodeMax) {
-        hipLaunchKernelGGL((decode_experts<true>), dim3(kTiles<true> / kWaves, routes), block, 0,
-                           stream, p);
-        HIP_CHECK(hipGetLastError());
-        hipLaunchKernelGGL((decode_experts<false>), dim3(kTiles<false> / kWaves, routes), block, 0,
-                           stream, p);
+    if (tokens <= kVerifyMax) {
+        hipLaunchKernelGGL(plan_verify, dim3(1), dim3(kBlock), 0, stream, p.routed.ids, routes, g);
     } else {
-        hipLaunchKernelGGL(histogram, dim3(layout.buckets), dim3(kBlock), 0, stream, p.ids, routes,
-                           g.hist);
+        hipLaunchKernelGGL(histogram, dim3(layout.buckets), dim3(kBlock), 0, stream,
+                           p.routed.ids, routes, g.hist);
         HIP_CHECK(hipGetLastError());
         hipLaunchKernelGGL(plan, dim3(1), dim3(kBlock), 0, stream, g, layout.buckets);
         HIP_CHECK(hipGetLastError());
-        hipLaunchKernelGGL(scatter, dim3(layout.buckets), dim3(kBlock), 0, stream, p.ids, routes,
-                           g);
-        HIP_CHECK(hipGetLastError());
-        hipLaunchKernelGGL((grouped_experts<true, true>),
-                           dim3(kTiles<true> / kWaves, layout.max_jobs), block, 0, stream, p, g);
-        HIP_CHECK(hipGetLastError());
-        const dim3 grid(kTiles<false> / kWaves, layout.max_jobs);
-        if (tokens <= kFp32Max) {
-            hipLaunchKernelGGL((grouped_experts<false, true>), grid, block, 0, stream, p, g);
-        } else {
-            hipLaunchKernelGGL((grouped_experts<false, false>), grid, block, 0, stream, p, g);
-        }
+        hipLaunchKernelGGL(scatter, dim3(layout.buckets), dim3(kBlock), 0, stream,
+                           p.routed.ids, routes, g);
     }
     HIP_CHECK(hipGetLastError());
+    const auto launch = [&]<bool GateUp, bool Fp32, bool Shared>() {
+        const int jobs = layout.max_jobs + (Shared ? div_up(tokens, kTileTokens) : 0);
+        const dim3 grid(kTiles<GateUp> / kWaves, jobs);
+        if constexpr (Shared)
+            hipLaunchKernelGGL((grouped_experts<GateUp, Fp32, Shared>), grid, block, 0, stream,
+                               p, g);
+        else
+            hipLaunchKernelGGL((grouped_experts<GateUp, Fp32, Shared>), grid, block, 0, stream,
+                               p.routed, g);
+        HIP_CHECK(hipGetLastError());
+    };
+    if (tokens <= kVerifyMax) {
+        launch.template operator()<true, true, true>();
+        if (tokens <= kFp32Max)
+            launch.template operator()<false, true, true>();
+        else
+            launch.template operator()<false, false, true>();
+    } else {
+        launch.template operator()<true, true, false>();
+        launch.template operator()<false, false, false>();
+    }
 }
 
 void require_profile(int tokens, MoeActivationProfile profile) {
@@ -467,11 +687,12 @@ std::size_t moe_experts_workspace_capacity_bytes(const MoeGeometry& geometry,
     require_profile(max_tokens, profile);
     if (geometry != kQwen4Moe || min_tokens < 1 || min_tokens > max_tokens)
         throw std::invalid_argument("moe_experts: invalid geometry or workspace interval");
-    // Scratch is monotone within each regime, but contribution storage narrows after T=48.
-    const auto exact = scratch_layout(max_tokens).bytes;
-    return min_tokens <= kFp32Max && max_tokens > kFp32Max
-               ? std::max(scratch_layout(kFp32Max).bytes, exact)
-               : exact;
+    // Contributions narrow after T=48; prefill drops appended shared slots.
+    auto bytes = scratch_layout(max_tokens).bytes;
+    for (const int boundary : {kFp32Max, kVerifyMax})
+        if (min_tokens <= boundary && max_tokens > boundary)
+            bytes = std::max(bytes, scratch_layout(boundary).bytes);
+    return bytes;
 }
 
 void moe_experts(const Tensor& x, const Tensor& expert_ids, const Tensor& route_weights,
@@ -531,25 +752,54 @@ void moe_experts(const Tensor& x, const Tensor& expert_ids, const Tensor& route_
     r9700::linear::validate_fp8_a16_projection(x, bank.shared_up, std::span{&up, 1U});
     r9700::linear::validate_fp8_a16_projection(gated, bank.shared_down, std::span{&down, 1U});
 
-    launch_routed(routed, group, layout, tokens, stream);
-    linear(x, bank.shared_gate, gate, stream);
-    linear(x, bank.shared_up, up, stream);
-    hipLaunchKernelGGL(shared_gated, dim3(div_up(entries, kBlock)), dim3(kBlock), 0, stream,
-                       static_cast<const float*>(gate.data), static_cast<const float*>(up.data),
-                       static_cast<std::uint16_t*>(gated.data), entries);
-    HIP_CHECK(hipGetLastError());
-    linear(gated, bank.shared_down, down, stream);
+    const auto view = [](const Weight& w) {
+        return Fp8Rows{static_cast<const std::uint8_t*>(w.qdata),
+                       static_cast<const float*>(w.scales)};
+    };
+    auto* shared_down = reinterpret_cast<float*>(base + layout.shared_down);
+    const Compact p{routed, view(bank.shared_gate), view(bank.shared_up),
+                    view(bank.shared_down), tokens, shared_down};
+    if (tokens <= kDecodeMax) {
+        const int groups = tokens * kTop + 1;
+        const auto launch_dot = [&]<int T>() {
+            hipLaunchKernelGGL((decode_tiles<true, 8, T>), dim3(kTiles<true>, groups),
+                               dim3(8 * kWave), 0, stream, p);
+            HIP_CHECK(hipGetLastError());
+            hipLaunchKernelGGL((decode_tiles<false, 4, T>), dim3(kTiles<false>, groups),
+                               dim3(4 * kWave), 0, stream, p);
+        };
+        if (tokens == 1) {
+            launch_dot.template operator()<1>();
+        } else if (tokens == 2) {
+            launch_dot.template operator()<2>();
+        } else if (tokens == 3) {
+            launch_dot.template operator()<3>();
+        } else {
+            launch_dot.template operator()<4>();
+        }
+        HIP_CHECK(hipGetLastError());
+    } else {
+        launch_grouped(p, group, layout, stream);
+        if (tokens > kVerifyMax) {
+            linear(x, bank.shared_gate, gate, stream);
+            linear(x, bank.shared_up, up, stream);
+            hipLaunchKernelGGL(shared_gated, dim3(div_up(entries, kBlock)), dim3(kBlock), 0, stream,
+                               static_cast<const float*>(gate.data),
+                               static_cast<const float*>(up.data),
+                               static_cast<std::uint16_t*>(gated.data), entries);
+            HIP_CHECK(hipGetLastError());
+            linear(gated, bank.shared_down, down, stream);
+        }
+    }
 
     const dim3 grid(kHidden / kBlock, tokens);
     if (tokens <= kFp32Max) {
         hipLaunchKernelGGL((merge<true>), grid, dim3(kBlock), 0, stream, routed.contributions,
-                           static_cast<const float*>(down.data),
-                           static_cast<const float*>(shared_scale.data),
+                           shared_down, static_cast<const float*>(shared_scale.data),
                            static_cast<std::uint16_t*>(y.data));
     } else {
         hipLaunchKernelGGL((merge<false>), grid, dim3(kBlock), 0, stream, routed.contributions,
-                           static_cast<const float*>(down.data),
-                           static_cast<const float*>(shared_scale.data),
+                           shared_down, static_cast<const float*>(shared_scale.data),
                            static_cast<std::uint16_t*>(y.data));
     }
     HIP_CHECK(hipGetLastError());

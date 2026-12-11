@@ -29,7 +29,10 @@ int main(int argc, char** argv) {
             throw std::runtime_error("could not set the pinned-host HIP mapping policy");
         auto& guard = ninfer::r9700_qualification::device_guard();
         const ninfer::DeviceContext device{guard.select()};
-        ninfer::test::qwen4_moe_panel(device, timing, full_chunk);
+        const auto timing_guard = +[](std::string_view phase) {
+            ninfer::r9700_qualification::device_guard().check(phase);
+        };
+        ninfer::test::qwen4_moe_panel(device, full_chunk, timing ? timing_guard : nullptr);
         guard.check("after-qwen4-moe");
         return 0;
     } catch (const std::exception& error) {
