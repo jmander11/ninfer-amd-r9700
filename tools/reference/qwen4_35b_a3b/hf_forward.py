@@ -272,6 +272,9 @@ def run(args):
     if json.loads(args.panel.read_text())["target_snapshot"] != snapshot:
         raise ValueError("checkpoint snapshot differs from the frozen panel")
     dtype = getattr(torch, args.dtype)
+    if args.artifact:
+        from .represented import Represented, TableRows, use_nvfp4_attention
+        ckpt = Represented(ckpt, args.artifact, dtype)
     config = Qwen4MoeTextConfig(**json.loads((args.checkpoint / "config.json").read_text())["text_config"])
     config.indexer_budget = args.qsa_blocks * config.indexer_compress_ratio
     config._attn_implementation = "eager"
@@ -287,8 +290,13 @@ def run(args):
     model.embed_tokens.to_empty(device="meta")
     for i, layer in enumerate(model.layers):
         now = time.monotonic()
+        if args.nvfp4_kv and hasattr(layer, 'self_attn'):
+            use_nvfp4_attention(layer)
         if layer.ple is not None:
-            layer.ple.ple_embedding.ngram_embedding = ShardedNgramRows(ckpt, i, dtype)
+            layer.ple.ple_embedding.ngram_embedding = (
+                TableRows(args.ngram_table, args.checkpoint, dtype) if args.artifact
+                else ShardedNgramRows(ckpt, i, dtype)
+            )
         load_module(layer, ckpt, f"{PREFIX}layers.{i}.", dtype)
         if layer.ple is not None:
             check_ngram_constants(layer)
@@ -299,10 +307,16 @@ def run(args):
 
     load_module(model.hyper_connection_mixer, ckpt, PREFIX + "hyper_connection_mixer.", dtype)
     head = ckpt.read("lm_head.weight")[:DOMAIN].to(dtype)
+    if args.artifact:
+        if ckpt.pending:
+            raise ValueError(f'unused represented tensors: {list(ckpt.pending)}')
+        ckpt.file.close()
     for seq in seqs:
         seq.finish(model.hyper_connection_mixer, head)
     write_json(args.out / "run.json", {
         "schema": DUMP_SCHEMA, "source": "HF Qwen4Moe text layers, eager, unpadded",
+        "artifact": str(args.artifact) if args.artifact else None,
+        "ngram_table": str(args.ngram_table) if args.ngram_table else None, "nvfp4_kv": args.nvfp4_kv,
         "long_qsa_chunk": QSA_CHUNK, "panel": str(args.panel),
         "target_snapshot": snapshot, "python": sys.version.split()[0],
         "transformers": __import__("transformers").__version__, "torch": torch.__version__,
@@ -323,7 +337,14 @@ def main():
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--sequence", action="append", help="limit this run to named panel sequences")
     ap.add_argument("--threads", type=int, choices=range(1, 9), default=8)
+    ap.add_argument('--artifact', type=Path, help='decode represented RTN dense/expert matrices')
+    ap.add_argument('--ngram-table', type=Path, help='represented SSD PLE table for --artifact')
+    ap.add_argument('--nvfp4-kv', action='store_true', help='round-trip HF core K/V through NVFP4 G16')
     args = ap.parse_args()
+    if args.nvfp4_kv and not args.artifact:
+        ap.error('--nvfp4-kv requires --artifact')
+    if bool(args.artifact) != bool(args.ngram_table):
+        ap.error('--artifact and --ngram-table must be supplied together')
     torch.set_num_threads(args.threads)
     torch.set_num_interop_threads(1)
     run(args)

@@ -16,14 +16,27 @@ namespace {
 // over exact dispatch geometries small. Undersubscribed prefixes need no scratch.
 constexpr int kQsaPrefillEnvelopeStep = 1024;
 
-std::size_t index_scratch_capacity(int max_width, int context, ops::QsaSelectBudget budget) {
+std::size_t qsa_scratch_capacity(int max_width, int context, ops::QsaSelectBudget budget) {
+    const int selected = ops::qsa_selected_capacity(budget);
+    // Past the selected-slot cap, additional context only changes index scratch.
     std::size_t peak = 0;
-    for (int visible = ops::qsa_selected_capacity(budget) + 1; visible <= context;) {
+    for (int width = 1; width <= std::min(max_width, context); ++width) {
+        peak = std::max(peak,
+            ops::qsa_selected_attention_workspace_bytes(width, 1, context, budget));
+    }
+    for (int visible = 1; visible <= context;) {
         const int envelope = qsa_prefill_envelope(visible, context, budget);
-        // Slab/tile metadata can peak at an intermediate context or width. Ask the
-        // selector for its exact scratch rather than sizing from the largest shape.
+        // Neither selection slabs nor attention splits need peak at the widest panel.
+        // Attention scratch depends only on the maximum number of selected slots.
         for (int width = 1; width <= std::min(max_width, envelope); ++width) {
-            peak = std::max(peak, ops::qsa_index_select_workspace_bytes(width, 1, envelope, budget));
+            if (envelope < std::min(context, selected)) {
+                peak = std::max(peak,
+                    ops::qsa_selected_attention_workspace_bytes(width, 1, envelope, budget));
+            }
+            if (envelope > selected) {
+                peak = std::max(peak,
+                    ops::qsa_index_select_workspace_bytes(width, 1, envelope, budget));
+            }
         }
         visible = envelope + 1;
     }
@@ -33,7 +46,12 @@ std::size_t index_scratch_capacity(int max_width, int context, ops::QsaSelectBud
 } // namespace
 
 int qsa_prefill_envelope(int visible, int context, ops::QsaSelectBudget budget) {
-    if (visible <= ops::qsa_selected_capacity(budget)) return visible;
+    const int selected = ops::qsa_selected_capacity(budget);
+    if (visible <= selected) {
+        // Group short attention envelopes without activating index scoring.
+        constexpr int step = kPagedKVPageSize;
+        return std::min({context, selected, (visible + step - 1) / step * step});
+    }
     return std::min(context, (visible + kQsaPrefillEnvelopeStep - 1) /
                                  kQsaPrefillEnvelopeStep * kQsaPrefillEnvelopeStep);
 }
@@ -70,7 +88,7 @@ ForwardLayout plan_prefill_forward(int t, ops::MoeActivationProfile profile, int
         budget != ops::QsaSelectBudget::Blocks2048) {
         throw std::invalid_argument("Qwen4 QSA selection budget must be 512, 1024 or 2048 blocks");
     }
-    if (qsa_context < 0 || qsa_context > kMaxContext) {
+    if (qsa_context < 1 || qsa_context > kMaxContext) {
         throw std::invalid_argument("Qwen4 QSA prefill: invalid context");
     }
     WorkspaceLayoutBuilder work;
@@ -91,10 +109,10 @@ ForwardLayout plan_prefill_forward(int t, ops::MoeActivationProfile profile, int
         static_cast<void>(allocate_ple(work, t));
         static_cast<void>(work.alloc_bytes(ops::ple_inject_workspace_bytes(t)));
     }
-    if (qsa_context != 0) {
+    {
         auto scope = work.scope();
         static_cast<void>(allocate_qsa(work, t, budget));
-        static_cast<void>(work.alloc_bytes(index_scratch_capacity(t, qsa_context, budget)));
+        static_cast<void>(work.alloc_bytes(qsa_scratch_capacity(t, qsa_context, budget)));
     }
     {
         auto scope = work.scope();
@@ -122,13 +140,11 @@ ForwardLayout plan_prefill_forward(int t, ops::MoeActivationProfile profile, int
     out.score_top_id = buf(DType::I32, {1, group}, "score top id");
     out.score_top_logprob = buf(DType::FP32, {1, group}, "score top log-probability");
     out.score_enabled = buf(DType::I32, {1}, "score row enabled");
-    if (qsa_context != 0) {
-        out.append_lane = l.add(sizeof(ops::QsaAppendLane), 256, "QSA lane control");
-        out.append_result = l.add(sizeof(ops::QsaAppendResult), 256, "QSA append result");
-        out.qsa_slots = buf(DType::I32, {t}, "QSA slots");
-        out.qsa_positions = buf(DType::I32, {t, 3}, "QSA positions");
-        out.represented_k = buf(DType::BF16, {kQsaHeadDim, kQsaKvHeads, t}, "represented QSA K");
-    }
+    out.append_lane = l.add(sizeof(ops::QsaAppendLane), 256, "QSA lane control");
+    out.append_result = l.add(sizeof(ops::QsaAppendResult), 256, "QSA append result");
+    out.qsa_slots = buf(DType::I32, {t}, "QSA slots");
+    out.qsa_positions = buf(DType::I32, {t, 3}, "QSA positions");
+    out.represented_k = buf(DType::BF16, {kQsaHeadDim, kQsaKvHeads, t}, "represented QSA K");
     out.bytes = l.finish(256);
     return out;
 }

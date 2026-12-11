@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -19,15 +20,18 @@ namespace q = ninfer::targets::qwen4;
 namespace leaf = ninfer::targets::qwen4_35b_a3b;
 namespace fs = std::filesystem;
 using ninfer::Tensor;
-constexpr auto kTaps = std::to_array<std::string_view>(
-    {"residual_l0", "residual_l1", "residual_l2", "hc_after_ple_l1"});
-constexpr auto kSplits = std::to_array<int>({1, 64, 4096});
+using ninfer::ops::MoeActivationProfile;
+constexpr auto kLayers = std::to_array({0, 1, 2, 3, 7, 19, 39});
+constexpr int kTaps = static_cast<int>(kLayers.size()) + 1;
+constexpr auto kShortSplits = std::to_array({1, 64});
+constexpr auto kDeepSplits = std::to_array({1, 64, 4096, 4097});
+constexpr auto kBenchWidths = std::to_array({16384, 4096, 512});
 
 std::vector<std::int32_t> read_ids(const fs::path& file) {
     const auto bytes = fs::file_size(file);
     if (bytes == 0 || bytes % sizeof(std::int32_t) != 0 ||
-        bytes / sizeof(std::int32_t) > q::kMaxPrefillChunk) {
-        throw std::invalid_argument("expected 1..16384 little-endian I32 tokens: " + file.string());
+        bytes / sizeof(std::int32_t) > q::kMaxContext) {
+        throw std::invalid_argument("expected 1..1048576 little-endian I32 tokens: " + file.string());
     }
     std::ifstream in(file, std::ios::binary);
     in.exceptions(std::ios::failbit | std::ios::badbit);
@@ -36,61 +40,128 @@ std::vector<std::int32_t> read_ids(const fs::path& file) {
     return ids;
 }
 
-void write_i32(const fs::path& path, std::span<const std::int32_t> values) {
-    std::ofstream file(path, std::ios::binary);
+std::ofstream writer(const fs::path& path) {
+    std::ofstream file;
     file.exceptions(std::ios::failbit | std::ios::badbit);
-    file.write(reinterpret_cast<const char*>(values.data()),
-               static_cast<std::streamsize>(values.size_bytes()));
+    file.open(path, std::ios::binary);
+    return file;
+}
+
+void write(std::ofstream& file, const void* data, std::size_t bytes) {
+    file.write(static_cast<const char*>(data), static_cast<std::streamsize>(bytes));
+}
+
+template <class T>
+void write(const fs::path& path, std::span<const T> values) {
+    auto file = writer(path);
+    write(file, values.data(), values.size_bytes());
     file.close();
 }
 
-void dump(q::Forward& forward, ninfer::PinnedHostBuffer& staging, const fs::path& out,
-          std::span<const std::int32_t> tokens, bool split) {
+class HeadFile {
+public:
+    explicit HeadFile(const fs::path& out)
+        : staging_(std::size_t(q::kVocabRows) * q::kScoreLogitColumns * sizeof(std::uint16_t)),
+          logits_(writer(out / "logits.bf16")) {}
+
+    void capture(const Tensor& x, hipStream_t stream) {
+        // One reusable head group, never T x vocab in pinned memory. This
+        // diagnostic readback/sync is not part of the prefill benchmark.
+        HIP_CHECK(hipMemcpyAsync(staging_.data(), x.data, x.bytes(), hipMemcpyDeviceToHost, stream));
+        HIP_CHECK(hipStreamSynchronize(stream));
+        write(logits_, staging_.data(), x.bytes());
+    }
+    void close() { logits_.close(); }
+
+private:
+    ninfer::PinnedHostBuffer staging_;
+    std::ofstream logits_;
+};
+
+class TraceFiles {
+public:
+    TraceFiles(const fs::path& out, int width)
+        : stride_(std::size_t(width) * q::kPleChannels * sizeof(std::uint16_t)),
+          residual_(kTaps * stride_), head_(out) {
+        for (std::size_t i = 0; i < kLayers.size(); ++i) {
+            taps_[i] = writer(out / ("residual_l" + std::to_string(kLayers[i]) + ".bf16"));
+        }
+        taps_.back() = writer(out / "hc_after_ple_l1.bf16");
+    }
+
+    q::PrefillTrace observer() {
+        return {
+            .after_layer = [this](int layer, const Tensor& x, int, hipStream_t stream) {
+                const auto it = std::ranges::find(kLayers, layer);
+                if (it != kLayers.end()) capture(it - kLayers.begin(), x, stream);
+            },
+            .after_ple = [this](const Tensor& x, int, hipStream_t stream) {
+                capture(kTaps - 1, x, stream);
+            },
+            .logits = [this](const Tensor& x, int, hipStream_t stream) {
+                head_.capture(x, stream);
+            }};
+    }
+
+    void flush_chunk(int width) {
+        const auto bytes = std::size_t(width) * q::kPleChannels * sizeof(std::uint16_t);
+        for (std::size_t i = 0; i < taps_.size(); ++i) write(taps_[i], data(i), bytes);
+    }
+
+    void close() {
+        for (auto& file : taps_) file.close();
+        head_.close();
+    }
+
+private:
+    std::byte* data(std::size_t tap) {
+        return static_cast<std::byte*>(residual_.data()) + tap * stride_;
+    }
+    void capture(std::size_t tap, const Tensor& x, hipStream_t stream) {
+        if (x.bytes() > stride_) throw std::logic_error("residual exceeds readback staging");
+        HIP_CHECK(hipMemcpyAsync(data(tap), x.data, x.bytes(), hipMemcpyDeviceToHost, stream));
+    }
+
+    std::size_t stride_;
+    ninfer::PinnedHostBuffer residual_;
+    HeadFile head_;
+    std::array<std::ofstream, kTaps> taps_;
+};
+
+void dump(q::Forward& forward, const q::State& state, const fs::path& out,
+          std::span<const std::int32_t> tokens, std::span<const int> splits) {
     fs::create_directories(out);
     forward.reset();
-    std::array<std::ofstream, kTaps.size()> files;
-    write_i32(out / "tokens.i32", tokens);
-    for (std::size_t i = 0; i < files.size(); ++i) {
-        files[i].exceptions(std::ios::failbit | std::ios::badbit);
-        files[i].open(out / (std::string(kTaps[i]) + ".bf16"), std::ios::binary);
-    }
-    const auto stride = staging.size() / kTaps.size();
-    auto* buffer = static_cast<std::byte*>(staging.data());
-    const auto capture = [&](std::size_t tap, const Tensor& x, hipStream_t stream) {
-        if (x.bytes() > stride) throw std::logic_error("trace exceeds readback staging");
-        HIP_CHECK(hipMemcpyAsync(buffer + tap * stride, x.data, x.bytes(), hipMemcpyDeviceToHost,
-                                 stream));
-    };
-    const q::PrefillTrace trace{
-        .after_layer = [&](int layer, const Tensor& x, int, hipStream_t stream) {
-            capture(static_cast<std::size_t>(layer), x, stream);
-        },
-        .after_ple = [&](const Tensor& x, int, hipStream_t stream) { capture(3, x, stream); }};
+    write(out / "tokens.i32", tokens);
+    TraceFiles files(out, static_cast<int>(tokens.size()));
+    const auto trace = files.observer();
     std::vector<std::int32_t> ends;
-    int position = 0;
+    std::vector<float> nll;
+    // Add a dummy target so the last input has a residual and head row, but do not
+    // score it in the evidence. Interior boundaries use the real following token.
+    std::vector<std::int32_t> scoring_ids(tokens.begin(), tokens.end());
+    scoring_ids.push_back(0);
     const auto run_to = [&](int end) {
-        const auto chunk = tokens.subspan(static_cast<std::size_t>(position),
-                                          static_cast<std::size_t>(end - position));
-        forward.trace_step(chunk, trace);
-        const auto bytes = Tensor(nullptr, ninfer::DType::BF16,
-                                  {q::kHidden, ninfer::ops::kHyperConnectionStreams,
-                                   end - position}).bytes();
-        for (std::size_t tap = 0; tap < files.size(); ++tap) {
-            files[tap].write(reinterpret_cast<const char*>(buffer + tap * stride),
-                             static_cast<std::streamsize>(bytes));
-        }
-        position = end;
+        const int start = state.position();
+        const auto width = end - start;
+        const auto probs = forward.score(std::span(scoring_ids).subspan(start, width + 1), &trace);
+        if (state.position() != end) throw std::logic_error("scorer did not commit its inputs");
+        files.flush_chunk(width);
+        for (const float lp : probs) nll.push_back(-lp);
         ends.push_back(end);
     };
-    const auto total = static_cast<int>(tokens.size());
-    if (split) {
-        for (const auto end : kSplits) {
-            if (end < total) run_to(end);
-        }
-    }
-    run_to(total);
-    for (auto& file : files) file.close();
-    write_i32(out / "chunks.i32", ends);
+    for (const int end : splits) run_to(end);
+    run_to(static_cast<int>(tokens.size()));
+    nll.pop_back();
+    files.close();
+    write(out / "nll.f32", std::span<const float>(nll));
+    write(out / "chunks.i32", std::span<const std::int32_t>(ends));
+}
+
+void place(q::ResidentExperts& experts, const leaf::LoadedModel& model) {
+    const auto plan = experts.place(q::ExpertRecordSource(model.expert_records()), {});
+    std::cout << "resident bytes=" << plan.resident_bytes << " tail bytes=" << plan.tail_bytes
+              << std::endl;
 }
 
 } // namespace
@@ -98,54 +169,97 @@ void dump(q::Forward& forward, ninfer::PinnedHostBuffer& staging, const fs::path
 int main(int argc, char** argv) {
     static_assert(std::endian::native == std::endian::little);
     try {
-        const bool a8 = argc > 1 && std::string_view(argv[1]) == "--a8";
-        const int first = a8 ? 2 : 1;
-        if (argc < first + 4 || (argc - first) % 2 != 0) {
-            std::cerr << "Usage: ninfer_qwen4_prefill_dump [--a8] ARTIFACT NGRAM_TABLE "
-                         "TOKENS.i32 OUT_DIR [TOKENS.i32 OUT_DIR ...]\n";
+        const std::string_view mode = argc > 1 ? argv[1] : "";
+        int first = 2;
+        const bool a8 = argc > first && std::string_view(argv[first]) == "--a8";
+        if (a8) ++first;
+        const bool tq = argc > first && std::string_view(argv[first]) == "--tq";
+        if (tq) ++first;
+        const bool dump_mode = mode == "dump";
+        const bool bench = mode == "bench";
+        if ((!dump_mode && !bench && mode != "score") || argc < first + (bench ? 3 : 4) ||
+            (dump_mode ? (argc - first) % 2 != 0 : argc != first + (bench ? 3 : 4))) {
+            std::cerr << "Usage: ninfer_qwen4_prefill_dump MODE [--a8] [--tq] ARTIFACT NGRAM_TABLE\n"
+                         "  dump:  TOKENS.i32 OUT_DIR [TOKENS.i32 OUT_DIR ...]\n"
+                         "  score: TOKENS.i32 OUT_DIR     (4096-token chunks, head and NLL)\n"
+                         "  bench: TOKENS.i32             (16384 input tokens)\n";
             return 2;
         }
         std::vector<std::vector<std::int32_t>> panels;
         int max_tokens = 0;
         for (int i = first + 2; i < argc; i += 2) {
-            auto& ids = panels.emplace_back(read_ids(argv[i]));
+            const auto& ids = panels.emplace_back(read_ids(argv[i]));
             max_tokens = std::max(max_tokens, static_cast<int>(ids.size()));
+            if (ids.size() < 2 || (dump_mode && (ids.size() <= 64 ||
+                (ids.size() >= 4096 && ids.size() <= 4097) || ids.size() > q::kMaxPrefillChunk))) {
+                throw std::invalid_argument("dump requires 65..4095 or 4098..16384 tokens");
+            }
+        }
+        if (bench && max_tokens != kBenchWidths.front()) {
+            throw std::invalid_argument("bench expects exactly 16384 tokens");
         }
         ninfer::DeviceContext device;
         const ninfer::artifact::Reader reader(argv[first]);
         const leaf::LoadedModel model(reader, device);
         q::NgramTable table({.path = argv[first + 1]}, model.ngram_constants());
-        q::State state(max_tokens, ninfer::KvCacheFormat::Nvfp4, device.stream,
-                       q::State::Mode::TraceFirstThree);
+        q::State state(max_tokens, tq ? ninfer::KvCacheFormat::TqK4V3 : ninfer::KvCacheFormat::Nvfp4,
+                       device.stream);
         q::ResidentExperts experts(device);
-        using ninfer::ops::MoeActivationProfile;
-        q::Forward forward(model.view(), experts, table, state, max_tokens,
-                           a8 ? MoeActivationProfile::A8 : MoeActivationProfile::A16);
-        ninfer::PinnedHostBuffer staging(kTaps.size() * sizeof(std::uint16_t) *
-                                         static_cast<std::size_t>(max_tokens) * q::kPleChannels);
-        // Forward may bind addresses early but must reject execution without advancing its lane.
-        bool blocked = false;
-        try {
-            forward.trace_step(std::span(panels.front()).first(1), {});
-        } catch (const std::logic_error&) {
-            blocked = true;
+        const auto activation = a8 ? MoeActivationProfile::A8 : MoeActivationProfile::A16;
+        if (bench) {
+            for (const int width : kBenchWidths) {
+                q::Forward forward(model.view(), experts, table, state, width, activation);
+                if (!experts.placed()) place(experts, model);
+                HIP_CHECK(hipStreamSynchronize(device.stream));
+                const auto start = std::chrono::steady_clock::now();
+                const auto tail = forward.prefill(panels.front());
+                const double seconds = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - start).count();
+                if (state.position() != max_tokens || tail.numel() != q::kTokenDomain) {
+                    throw std::logic_error("prefill did not commit inputs and produce a domain tail");
+                }
+                std::vector<std::uint16_t> logits(q::kTokenDomain);
+                HIP_CHECK(hipMemcpy(logits.data(), tail.data, tail.bytes(), hipMemcpyDeviceToHost));
+                if (std::ranges::any_of(logits, [](auto x) { return (x & 0x7f80U) == 0x7f80U; })) {
+                    throw std::runtime_error("nonfinite prefill tail logits");
+                }
+                std::cout << "chunk=" << width << " tokens=" << max_tokens << " wall_s=" << seconds
+                          << " tokens/s=" << max_tokens / seconds << std::endl;
+            }
+            return 0;
         }
-        if (!blocked || state.position() != 0) {
-            throw std::runtime_error("unplaced Forward did not reject before advancing the lane");
-        }
-        // Measure placement after the arenas and transfer frames are already allocated.
-        const auto plan = experts.place(q::ExpertRecordSource(model.expert_records()), {});
-        std::cout << "resident bytes=" << plan.resident_bytes << " tail bytes=" << plan.tail_bytes
-                  << std::endl;
+        q::Forward forward(model.view(), experts, table, state,
+                           dump_mode ? max_tokens : std::min(max_tokens, 4096), activation);
+        place(experts, model);
         for (std::size_t i = 0; i < panels.size(); ++i) {
             const fs::path out = argv[static_cast<std::size_t>(first + 3) + 2 * i];
-            dump(forward, staging, out / "one", panels[i], false);
-            dump(forward, staging, out / "split", panels[i], true);
-            std::ofstream profile(out / "activation.txt");
-            profile.exceptions(std::ios::failbit | std::ios::badbit);
-            profile << (a8 ? "a8" : "a16") << '\n';
+            const std::span<const std::int32_t> tokens(panels[i]);
+            fs::create_directories(out);
+            auto profile = writer(out / "profile.txt");
+            profile << (a8 ? "a8" : "a16") << ' ' << (tq ? "tq-k4-v3" : "nvfp4") << '\n';
             profile.close();
-            std::cout << out << ": " << panels[i].size() << " tokens, one-shot and split\n";
+            if (dump_mode) {
+                dump(forward, state, out / "one", tokens, {});
+                const auto splits = tokens.size() > 4097 ? std::span<const int>(kDeepSplits)
+                                                         : std::span<const int>(kShortSplits);
+                dump(forward, state, out / "split", tokens, splits);
+            } else {
+                HeadFile head(out);
+                const q::PrefillTrace trace{.after_layer = {}, .after_ple = {},
+                    .logits = [&](const Tensor& x, int, hipStream_t stream) { head.capture(x, stream); }};
+                std::vector<std::int32_t> scoring_ids(tokens.begin(), tokens.end());
+                scoring_ids.push_back(0); // capture the last head row; omit its dummy target
+                auto nll = forward.score(scoring_ids, &trace);
+                if (state.position() != static_cast<int>(tokens.size())) {
+                    throw std::logic_error("scorer did not commit its inputs");
+                }
+                head.close();
+                nll.pop_back();
+                for (float& lp : nll) lp = -lp;
+                write(out / "tokens.i32", tokens);
+                write(out / "nll.f32", std::span<const float>(nll));
+            }
+            std::cout << out << ": " << tokens.size() << " input tokens\n" << std::flush;
         }
         return 0;
     } catch (const std::exception& e) {

@@ -26,7 +26,6 @@ struct ForwardLayout {
     std::size_t bytes;
 };
 
-// qsa_context is zero for the three-layer diagnostic, which never enters a QSA layer.
 [[nodiscard]] ForwardLayout plan_prefill_forward(int max_chunk, ops::MoeActivationProfile profile,
                                                 int qsa_context, ops::QsaSelectBudget budget);
 [[nodiscard]] int qsa_prefill_envelope(int visible, int context, ops::QsaSelectBudget budget);

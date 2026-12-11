@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B checkpoint-direct CPU reference
 
-This is a separate numerical baseline for the R9700 port, not an Engine backend. It uses only the
+This is a separate numerical baseline for the R9700 port, not an Engine backend. By default it uses only the
 original BF16 safetensors and trusted local Qwen4 tokenizer, not `.ninfer`, HIP, quantized KV,
 the PLE row-store conversion, or the private upstream study harness. The tools are ported from
 `upstream/experimental` at `c0d8ca63ed14b36343ea062534c986fbfbb51a35`; see the
@@ -20,6 +20,17 @@ chunked and one-shot execution are not claimed bitwise identical. `--dtype bfloa
 reduction or rounding. Head logits are widened to FP32 before statistics, over token IDs
 `[0, 248077)`, excluding padding and the drafter mask token. QSA defaults to 512 complete
 four-token blocks plus the unfinished causal tail (HF config units: 2048 tokens).
+
+For a represented-weights control, add `--artifact BASE.ninfer --ngram-table ngram_table.int8.bin`
+with a **validated** RTN artifact and matching table/checkpoint. This decodes every dense FP8 and
+routed expert matrix from stored words and multipliers into the requested HF dtype, reversing the
+fused projection row ordering. Unquantized parameters still come from the source checkpoint. PLE
+looks up the converted INT8 rows. Use a different `--out` from the original teacher. By default
+core K/V remain at HF precision, so the change from the source teacher measures static parameter
+quantization. Optionally add `--nvfp4-kv` to round-trip only core K/V at the eager attention input
+through the fork's G16 representation. This is a CPU reference, not a product cache setting.
+Pairwise KLs between these controls and the runtime do not add; for net contributions compare the
+change in KL **from the same teacher** with each substitution, at the same frozen positions.
 
 ## Run from the repository root
 

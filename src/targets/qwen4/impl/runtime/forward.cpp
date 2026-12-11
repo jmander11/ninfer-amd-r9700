@@ -36,9 +36,7 @@ Forward::Forward(const ModelView& model, const ResidentExperts& experts, NgramTa
                  State& state, int max_chunk, ops::MoeActivationProfile profile,
                  ops::QsaSelectBudget select_budget)
     : Forward(model, experts, table, state, max_chunk, profile, select_budget,
-              plan_prefill_forward(max_chunk, profile,
-                                   state.mode_ == State::Mode::Prefill ? state.context_ : 0,
-                                   select_budget)) {}
+              plan_prefill_forward(max_chunk, profile, state.context_, select_budget)) {}
 
 Forward::Forward(const ModelView& model, const ResidentExperts& experts, NgramTable& table,
                  State& state, int max_chunk, ops::MoeActivationProfile profile,
@@ -46,10 +44,8 @@ Forward::Forward(const ModelView& model, const ResidentExperts& experts, NgramTa
     : model_(model), experts_(experts), state_(state), stream_(state.stream_), max_chunk_(max_chunk),
       profile_(profile), select_budget_(select_budget), layout_(layout), backing_(layout_.bytes),
       work_(layout_.scratch.bind(storage())), embedding_stage_(layout_.embedding_image.bytes),
-      append_control_(sizeof(AppendHostControl)), feeder_(table, max_chunk, 1, 1), uploads_(max_chunk) {
-    if (state.mode_ == State::Mode::Prefill) {
-        positions_stage_.emplace(layout_.qsa_slots.region.bytes);
-    }
+      append_control_(sizeof(AppendHostControl)), positions_stage_(layout_.qsa_slots.region.bytes),
+      feeder_(table, max_chunk, 1, 1), uploads_(max_chunk) {
     for (int layer = 0; layer < kLayers; ++layer) {
         model_.layers.at(static_cast<std::size_t>(layer)).experts.expert_table =
             experts.layer_table(layer);
@@ -66,10 +62,8 @@ void Forward::reset() {
 }
 
 Tensor Forward::prefill(std::span<const std::int32_t> tokens) {
-    if (state_.mode_ != State::Mode::Prefill || tokens.empty() ||
-        std::ranges::any_of(tokens, invalid_input)) {
-        throw std::invalid_argument(
-            "Qwen4 prefill: expected nonempty embedding inputs and a full lane");
+    if (tokens.empty() || std::ranges::any_of(tokens, invalid_input)) {
+        throw std::invalid_argument("Qwen4 prefill: expected nonempty embedding inputs");
     }
     if (tokens.size() > static_cast<std::size_t>(state_.context_ - state_.position())) {
         throw std::out_of_range("Qwen4 prefill: context exhausted");
@@ -82,9 +76,9 @@ Tensor Forward::prefill(std::span<const std::int32_t> tokens) {
     return state_.tail_logits_.slice(0, 0, kTokenDomain);
 }
 
-std::vector<float> Forward::score(std::span<const std::int32_t> tokens) {
-    if (state_.mode_ != State::Mode::Prefill || tokens.size() < 2) {
-        throw std::invalid_argument("Qwen4 score: expected at least two tokens and a full lane");
+std::vector<float> Forward::score(std::span<const std::int32_t> tokens, const PrefillTrace* trace) {
+    if (tokens.size() < 2) {
+        throw std::invalid_argument("Qwen4 score: expected at least two tokens");
     }
     const auto inputs = tokens.first(tokens.size() - 1);
     const auto targets = tokens.subspan(1);
@@ -100,20 +94,11 @@ std::vector<float> Forward::score(std::span<const std::int32_t> tokens) {
     std::vector<float> result(inputs.size());
     for (std::size_t first = 0; first < result.size();) {
         const auto t = std::min(result.size() - first, static_cast<std::size_t>(max_chunk_));
-        run_chunk(inputs.subspan(first, t), nullptr, false, targets.subspan(first, t),
+        run_chunk(inputs.subspan(first, t), trace, false, targets.subspan(first, t),
                   std::span(result).subspan(first, t));
         first += t;
     }
     return result;
-}
-
-void Forward::trace_step(std::span<const std::int32_t> tokens, const PrefillTrace& trace) {
-    if (state_.mode_ != State::Mode::TraceFirstThree || tokens.empty() ||
-        tokens.size() > static_cast<std::size_t>(max_chunk_) ||
-        std::ranges::any_of(tokens, invalid_input)) {
-        throw std::invalid_argument("Qwen4 trace: expected one valid diagnostic chunk");
-    }
-    run_chunk(tokens, &trace, false);
 }
 
 void Forward::run_chunk(std::span<const std::int32_t> tokens, const PrefillTrace* trace,
@@ -144,69 +129,57 @@ void Forward::run_chunk(std::span<const std::int32_t> tokens, const PrefillTrace
         ops::embedding(staged.slots, staged.table, chunk.input, stream_);
         ops::hyper_connection_broadcast(chunk.input, chunk.residual, stream_);
 
-        std::optional<QsaAppendBatch> append;
-        ops::QsaAppendPanel panel{};
         auto* host = static_cast<AppendHostControl*>(append_control_.data());
         const auto count = static_cast<std::uint32_t>(t);
-        if (trace == nullptr) {
-            panel = {
-                .slots = layout_.qsa_slots.bind(storage()).slice(0, 0, t),
-                .positions = Tensor(layout_.qsa_positions.bind(storage()).data, DType::I32, {t, 3}),
-                .lanes = static_cast<ops::QsaAppendLane*>(layout_.append_lane.bind(storage()).data),
-                .results =
-                    static_cast<ops::QsaAppendResult*>(layout_.append_result.bind(storage()).data)};
-            const QsaAppendWorkspace work{.host_lanes = {&host->lane, 1},
-                                          .host_results = {&host->result, 1},
-                                          .panel = panel,
-                                          .represented_k =
-                                              layout_.represented_k.bind(storage()).slice(2, 0, t)};
-            const QsaAppendRequest request{&*state_.qsa_lane_, count};
-            append.emplace(state_.qsa_, std::span{&request, 1}, work);
-            // Text uses the absolute logical slot for all three MRoPE axes.
-            auto* positions = static_cast<std::int32_t*>(positions_stage_->data());
-            for (int i = 0; i < t; ++i) positions[i] = first + i;
-            const auto bytes = work.panel.slots.bytes();
-            HIP_CHECK(hipMemcpyAsync(work.panel.slots.data, positions, bytes, hipMemcpyHostToDevice,
-                                     stream_));
-            for (int axis = 0; axis < 3; ++axis) {
-                auto* dst = static_cast<std::byte*>(work.panel.positions.data) + bytes * axis;
-                HIP_CHECK(hipMemcpyAsync(dst, positions, bytes, hipMemcpyHostToDevice, stream_));
-            }
+        const ops::QsaAppendPanel panel{
+            .slots = layout_.qsa_slots.bind(storage()).slice(0, 0, t),
+            .positions = Tensor(layout_.qsa_positions.bind(storage()).data, DType::I32, {t, 3}),
+            .lanes = static_cast<ops::QsaAppendLane*>(layout_.append_lane.bind(storage()).data),
+            .results = static_cast<ops::QsaAppendResult*>(layout_.append_result.bind(storage()).data)};
+        const QsaAppendWorkspace work{.host_lanes = {&host->lane, 1},
+                                      .host_results = {&host->result, 1},
+                                      .panel = panel,
+                                      .represented_k =
+                                          layout_.represented_k.bind(storage()).slice(2, 0, t)};
+        const QsaAppendRequest request{&*state_.qsa_lane_, count};
+        QsaAppendBatch append(state_.qsa_, std::span{&request, 1}, work);
+        // Text uses the absolute logical slot for all three MRoPE axes.
+        auto* positions = static_cast<std::int32_t*>(positions_stage_.data());
+        for (int i = 0; i < t; ++i) positions[i] = first + i;
+        const auto bytes = panel.slots.bytes();
+        HIP_CHECK(hipMemcpyAsync(panel.slots.data, positions, bytes, hipMemcpyHostToDevice, stream_));
+        for (int axis = 0; axis < 3; ++axis) {
+            auto* dst = static_cast<std::byte*>(panel.positions.data) + bytes * axis;
+            HIP_CHECK(hipMemcpyAsync(dst, positions, bytes, hipMemcpyHostToDevice, stream_));
         }
 
-        auto* qsa = append ? &*append : nullptr;
-        const int max_visible = qsa ? qsa_prefill_envelope(first + t, state_.context_, select_budget_)
-                                    : 0;
-        enqueue_layers(chunk, 0, kPleLayer, {}, qsa, panel, max_visible, first, trace);
+        const int max_visible = qsa_prefill_envelope(first + t, state_.context_, select_budget_);
+        enqueue_layers(chunk, 0, kPleLayer, {}, append, panel, max_visible, first, trace);
         // The asynchronous gather overlaps embedding and the pre-PLE layer. Ingress is
         // outside both enqueue segments; a replay can order the same fixed-address panel
         // before the second segment without capturing a host wait or a rotating frame.
         auto ple_rows = layout_.ple_rows.bind(storage()).slice(2, 0, t);
         uploads_.upload(feeder_, 0, ple_rows, stream_);
         static_cast<void>(feeder_.begin_part_forward(0)); // first, in-place slot for this lane
-        enqueue_layers(chunk, kPleLayer, trace ? 3 : kLayers, ple_rows, qsa, panel, max_visible,
-                       first, trace);
-        if (append) append->enqueue_results();
+        enqueue_layers(chunk, kPleLayer, kLayers, ple_rows, append, panel, max_visible, first, trace);
+        append.enqueue_results();
         if (!targets.empty()) {
-            score_chunk(chunk.residual, targets, logprobs);
+            score_chunk(chunk.residual, targets, logprobs, first, trace);
         } else if (retain_tail) {
             const auto logits = head(chunk.residual, t - 1, 1);
             HIP_CHECK(hipMemcpyAsync(state_.tail_logits_.data, logits.data, logits.bytes(),
                                      hipMemcpyDeviceToDevice, stream_));
         }
         HIP_CHECK(hipStreamSynchronize(stream_));
-        if (append) {
-            append->finish(std::span{&count, 1});
-            if (!state_.qsa_lane_->healthy()) {
-                std::ostringstream message;
-                message << "Qwen4 QSA append failed: start=" << first << " requested=" << count
-                        << " returned=" << host->result.count << " status=0x" << std::hex
-                        << host->result.status;
-                throw std::runtime_error(message.str());
-            }
+        append.finish(std::span{&count, 1});
+        if (!state_.qsa_lane_->healthy()) {
+            std::ostringstream message;
+            message << "Qwen4 QSA append failed: start=" << first << " requested=" << count
+                    << " returned=" << host->result.count << " status=0x" << std::hex
+                    << host->result.status;
+            throw std::runtime_error(message.str());
         }
         feeder_.commit_prefill();
-        if (trace != nullptr) state_.traced_tokens_ += t;
     } catch (...) {
         // GDN/PLE histories advance in-place. A failed chunk cannot resume from the old frontier.
         state_.healthy_ = false;
@@ -217,7 +190,7 @@ void Forward::run_chunk(std::span<const std::int32_t> tokens, const PrefillTrace
 }
 
 void Forward::enqueue_layers(Chunk& c, int begin, int end, const Tensor& ple_rows,
-                             QsaAppendBatch* qsa, const ops::QsaAppendPanel& panel, int max_visible,
+                             QsaAppendBatch& qsa, const ops::QsaAppendPanel& panel, int max_visible,
                              int trace_first, const PrefillTrace* trace) {
     for (int layer = begin; layer < end; ++layer) {
         if (layer == kPleLayer) {
@@ -230,7 +203,7 @@ void Forward::enqueue_layers(Chunk& c, int begin, int end, const Tensor& ple_row
         ops::hyper_connection_read(c.residual, weights.mixer_connection, c.input, c.write_scale,
                                    work_, stream_);
         if (is_qsa_layer(layer)) {
-            qsa_mixer(layer, c, *qsa, panel, max_visible);
+            qsa_mixer(layer, c, qsa, panel, max_visible);
         } else {
             gdn_mixer(layer, c);
         }
@@ -298,21 +271,19 @@ void Forward::qsa_mixer(int layer, Chunk& c, QsaAppendBatch& append,
                             w.index_query_norm, max_visible_tokens, s.selected_ids,
                             s.selected_count, scratch, select_budget_);
     }
-    const auto shape = {kQsaHeadDim, Geometry::qsa_query_heads, c.t, 1};
-    enqueue_qsa_selected_attention(s.q.view(shape), w.query_norm, panel,
-                                   append.pending_read(index, 0), max_visible_tokens,
-                                   s.selected_ids, s.selected_count, s.attention.view(shape));
+    {
+        auto attention = work_.scope();
+        const auto pending = append.pending_read(index, 0);
+        if (!pending.valid_for(stream_)) throw std::logic_error("Qwen4 QSA attention: stale layer");
+        const auto scratch = work_.alloc_bytes(ops::qsa_selected_attention_workspace_bytes(
+            c.t, 1, max_visible_tokens, select_budget_));
+        const auto shape = {kQsaHeadDim, Geometry::qsa_query_heads, c.t, 1};
+        ops::qsa_selected_attention(s.q.view(shape), w.query_norm, panel, pending.layer(),
+                                    select_budget_, max_visible_tokens, s.selected_ids,
+                                    s.selected_count, s.attention.view(shape), scratch, stream_);
+    }
     ops::sigmoid_mul(s.gate, s.attention, stream_);
     ops::linear(s.attention, w.output, c.output, stream_);
-}
-
-void Forward::enqueue_qsa_selected_attention(const Tensor&, const Tensor&,
-                                             const ops::QsaAppendPanel&,
-                                             const QsaPendingLayerRead&, int, const Tensor&,
-                                             const Tensor&, const Tensor&) {
-    // S7c supplies the selected-attention Op and its workspace. No dense substitute or
-    // publication is allowed; this chunk contains only provisional QSA bytes.
-    throw std::runtime_error("QSA selected attention not yet available");
 }
 
 void Forward::moe(int layer, Chunk& c) {
@@ -339,7 +310,7 @@ Tensor Forward::head(const Tensor& residual, int first, int count) {
 }
 
 void Forward::score_chunk(const Tensor& residual, std::span<const std::int32_t> targets,
-                          std::span<float> logprobs) {
+                          std::span<float> logprobs, int position, const PrefillTrace* trace) {
     const auto ids = layout_.score_targets.bind(storage());
     const auto probs = layout_.score_logprobs.bind(storage());
     const auto enabled = layout_.score_enabled.bind(storage());
@@ -350,6 +321,7 @@ void Forward::score_chunk(const Tensor& residual, std::span<const std::int32_t> 
     for (int first = 0; first < t; first += kScoreLogitColumns) {
         const int width = std::min(kScoreLogitColumns, t - first);
         const auto logits = head(residual, first, width);
+        if (trace != nullptr && trace->logits) trace->logits(logits, position + first, stream_);
         auto output = probs.slice(0, first, width);
         auto top_id = layout_.score_top_id.bind(storage()).slice(1, 0, width);
         auto top_prob = layout_.score_top_logprob.bind(storage()).slice(1, 0, width);

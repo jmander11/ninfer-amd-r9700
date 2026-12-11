@@ -13,6 +13,17 @@ from .panel import DOMAIN, checkpoint_positions, ordered_qsa_ids
 from .route_profile import cold_share, read_counts
 
 
+def test_represented_nvfp4_kv_midpoints_and_group_boundary():
+    from .represented import nvfp4_kv
+
+    # amax=6 fixes the stored scale at one: exact E2M1 ties go to even indices.
+    group = torch.tensor([0, .25, .75, 1.25, 1.75, 2.5, 3.5, 5, 6, -.25, -.75, -1.25,
+                          -1.75, -2.5, -3.5, -5], dtype=torch.bfloat16)
+    want = torch.tensor([0, 0, 1, 1, 2, 2, 4, 4, 6, 0, -1, -1, -2, -2, -4, -4], dtype=group.dtype)
+    x = torch.cat([group, group / 2, torch.zeros_like(group)])
+    assert torch.equal(nvfp4_kv(x), torch.cat([want, want / 2, torch.zeros_like(group)]))
+
+
 def test_teacher_row_alignment_and_cutoff_ties():
     logits = torch.tensor([[0.0, 9.0, 9.0, 9.0], [3.0, 10.0, 1.0, 2.0], [0.0, 1.0, 3.0, 2.0]])
     result = score_rows(logits, torch.tensor([2, 3]), 2)
