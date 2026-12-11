@@ -325,7 +325,7 @@ target_include_directories(ninfer_r9700_qwen4_moe_qual PRIVATE
   ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/tests)
 target_compile_options(ninfer_r9700_qwen4_moe_qual PRIVATE
   -fno-fast-math -ffp-contract=off)
-target_link_libraries(ninfer_r9700_qwen4_moe_qual PRIVATE ninfer_r9700_core)
+target_link_libraries(ninfer_r9700_qwen4_moe_qual PRIVATE ninfer_r9700_core ninfer_artifact)
 
 add_executable(ninfer_r9700_qwen4_hyper_connection_qual
   ${PROJECT_SOURCE_DIR}/tools/r9700/qwen4_hyper_connection_qual.cpp

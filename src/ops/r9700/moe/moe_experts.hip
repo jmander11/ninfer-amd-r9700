@@ -1,7 +1,6 @@
 #include "ninfer/ops/moe_experts.h"
 
 #include "core/device.h"
-#include "ninfer/ops/linear.h"
 #include "ops/common/math.h"
 #include "ops/r9700/linear/a16_projection.h"
 #include "ops/r9700/moe/moe_views.h"
@@ -27,7 +26,6 @@ constexpr int kWave          = 32;
 constexpr int kTileTokens    = 16;
 constexpr int kWaves         = 4;
 constexpr int kBlock         = 256;
-constexpr int kBucket        = 4 * kBlock;
 constexpr int kDecodeMax     = 4;
 constexpr int kVerifyMax     = 96;
 constexpr int kFp32Max       = 48;
@@ -63,9 +61,7 @@ struct Routed {
 };
 
 struct ScratchLayout {
-    int buckets;
     int max_jobs;
-    std::size_t hist;
     std::size_t schedule;
     std::size_t jobs;
     std::size_t assignments;
@@ -77,55 +73,34 @@ struct ScratchLayout {
 ScratchLayout scratch_layout(int tokens) {
     const int routes   = tokens * kTop;
     const bool grouped = tokens > kDecodeMax;
-    const bool fused   = tokens <= kVerifyMax;
-    const int buckets  = tokens > kVerifyMax ? div_up(routes, kBucket) : 0;
     // Sum ceil(count_e/16) <= floor(routes/16) + E; each nonempty job uses at
     // least one assignment. The grid is fixed even when route contents change.
     const int jobs      = grouped ? std::min(routes, routes / kTileTokens + kExperts) : 0;
     const auto t        = static_cast<std::size_t>(tokens);
-    const auto gated    = (static_cast<std::size_t>(routes) + (fused ? t : 0)) *
+    const auto gated    = (static_cast<std::size_t>(routes) + t) *
                           kIntermediate * sizeof(std::uint16_t);
-    const auto hist     = gated;
-    const auto schedule = hist + static_cast<std::size_t>(buckets) * kExperts * sizeof(int);
+    const auto schedule = gated;
     const auto job_offset = align_up<kAlign>(schedule + sizeof(Schedule));
     const auto assignments =
         align_up<kAlign>(job_offset + static_cast<std::size_t>(jobs) * sizeof(Job));
     const auto routed_end =
         grouped ? assignments + static_cast<std::size_t>(routes) * sizeof(int) : gated;
-    // Prefill reuses the gated/plan region for the separate shared branch.
-    // Decode/verify keep the shared gate/up activation and FP32 down in appended slots.
-    const auto shared_end = t * (kHidden * sizeof(float) + kIntermediate * sizeof(std::uint16_t));
-    static_assert(2 * kIntermediate <= kHidden);
-    const auto phase              = align_up<kAlign>(std::max(routed_end, shared_end));
+    const auto phase              = align_up<kAlign>(routed_end);
     const auto contribution_bytes = static_cast<std::size_t>(routes) * kHidden *
                                     (tokens <= kFp32Max ? sizeof(float) : sizeof(std::uint16_t));
-    const auto shared_bytes = fused ? t * kHidden * sizeof(float) : 0;
     const auto end = phase + contribution_bytes;
-    return {buckets, jobs, hist, schedule, job_offset, assignments,
-            phase, fused ? end : 0, end + shared_bytes};
+    return {jobs, schedule, job_offset, assignments, phase, end, end + t * kHidden * sizeof(float)};
 }
 
 __device__ __forceinline__ int expert_id(int id) { return max(0, min(kExperts - 1, id)); }
 
-__global__ void histogram(const int* ids, int count, int* hist) {
-    __shared__ int local[kExperts];
-    const int tid   = static_cast<int>(threadIdx.x);
-    const int first = static_cast<int>(blockIdx.x) * kBucket;
-    local[tid]      = 0;
-    __syncthreads();
-    for (int j = first + tid; j < min(first + kBucket, count); j += kBlock)
-        atomicAdd(&local[expert_id(ids[j])], 1);
-    __syncthreads();
-    hist[blockIdx.x * kExperts + threadIdx.x] = local[tid];
-}
-
-// Allocate compact expert-major assignments and up to 16-column jobs.
-__device__ __forceinline__ int make_jobs(Group g, int count) {
+// Allocate compact expert-major assignments and fixed-width jobs.
+__device__ __forceinline__ int make_jobs(Group g, int count, int tile_tokens) {
     const int expert = static_cast<int>(threadIdx.x);
     const int lane   = expert % kWave;
     const int wave   = expert / kWave;
     __shared__ int2 wave_totals[kBlock / kWave];
-    const int jobs = div_up(count, kTileTokens);
+    const int jobs = div_up(count, tile_tokens);
     int c          = count;
     int j          = jobs;
 #pragma unroll
@@ -147,13 +122,13 @@ __device__ __forceinline__ int make_jobs(Group g, int count) {
     const int first           = c - count;
     if (expert == kExperts - 1) g.schedule->jobs = j;
     for (int i = 0; i < jobs; ++i) {
-        const int offset     = i * kTileTokens;
-        g.jobs[j - jobs + i] = {first + offset, min(kTileTokens, count - offset), expert};
+        const int offset     = i * tile_tokens;
+        g.jobs[j - jobs + i] = {first + offset, min(tile_tokens, count - offset), expert};
     }
     return first;
 }
 
-__global__ void plan(Group g, int buckets) {
+__global__ void plan(Group g, int buckets, int tile_tokens) {
     const int expert = static_cast<int>(threadIdx.x);
     int count = 0;
     for (int b = 0; b < buckets; ++b) {
@@ -162,13 +137,12 @@ __global__ void plan(Group g, int buckets) {
         cell = count;
         count += n;
     }
-    g.schedule->first[expert] = make_jobs(g, count);
+    g.schedule->first[expert] = make_jobs(g, count, tile_tokens);
 }
 
 // Verify fits in one bucket. Reserve each route's offset while counting, then
 // scatter directly from registers after the expert prefix scan.
 __global__ void plan_verify(const int* ids, int routes, Group g) {
-    static_assert(kVerifyMax * kTop <= kBucket);
     constexpr int parts = div_up(kVerifyMax * kTop, kBlock);
     __shared__ int count[kExperts];
     __shared__ int first[kExperts];
@@ -186,25 +160,13 @@ __global__ void plan_verify(const int* ids, int routes, Group g) {
         }
     }
     __syncthreads();
-    first[tid] = make_jobs(g, count[tid]);
+    first[tid] = make_jobs(g, count[tid], kTileTokens);
     __syncthreads();
 #pragma unroll
     for (int part = 0; part < parts; ++part) {
         const int a = part * kBlock + tid;
         if (a < routes) g.assignments[first[expert[part]] + offset[part]] = a;
     }
-}
-
-__global__ void scatter(const int* ids, int count, Group g) {
-    __shared__ int cursor[kExperts];
-    const int tid   = static_cast<int>(threadIdx.x);
-    const int first = static_cast<int>(blockIdx.x) * kBucket;
-    cursor[tid]     = g.schedule->first[tid] + g.hist[blockIdx.x * kExperts + threadIdx.x];
-    __syncthreads();
-    // Integer reservation order is immaterial: each position retains the original
-    // assignment, which is also the down destination, and thus the merge slot.
-    for (int j = first + tid; j < min(first + kBucket, count); j += kBlock)
-        g.assignments[atomicAdd(&cursor[expert_id(ids[j])], 1)] = j;
 }
 
 using U32x2        = unsigned __attribute__((ext_vector_type(2)));
@@ -356,7 +318,10 @@ struct Compact {
     Fp8Rows gate, up, down;
     int tokens;
     float* shared_down;
+    const float* shared_scale;
 };
+
+#include "ops/r9700/moe/moe_prefill.h"
 
 __device__ __forceinline__ float dot_bf16(Bf16Fragment x, Bf16Fragment w, float sum) {
     const auto a = __builtin_bit_cast(U32x4, x);
@@ -543,22 +508,16 @@ __device__ __forceinline__ void grouped_shared(Compact p, int first) {
 // accumulators). Each 16-K step takes a different scale group. Lane 16*h+n owns
 // the input row n and weight row n at K offsets 8*h..8*h+7. The output lane
 // owns channel n for assignments 8*h..8*h+7. No inter-wave dependencies.
-template <bool GateUp, bool Fp32, bool Shared>
-__global__ void grouped_experts(std::conditional_t<Shared, Compact, Routed> args, Group g) {
-    int j = static_cast<int>(blockIdx.y);
-    if constexpr (Shared) {
-        const int shared_jobs = div_up(args.tokens, kTileTokens);
-        if (j < shared_jobs) {
-            grouped_shared<GateUp>(args, j * kTileTokens);
-            return;
-        }
-        j -= shared_jobs;
+template <bool GateUp, bool Fp32>
+__global__ void verify_experts(Compact args, Group g) {
+    const int shared_jobs = div_up(args.tokens, kTileTokens);
+    const int j = static_cast<int>(blockIdx.y) - shared_jobs;
+    if (j < 0) {
+        grouped_shared<GateUp>(args, (j + shared_jobs) * kTileTokens);
+        return;
     }
     if (j >= g.schedule->jobs) return;
-    const Routed p = [&] {
-        if constexpr (Shared) return args.routed;
-        else return args;
-    }();
+    const auto& p = args.routed;
     __shared__ ScaleLut lut[128];
     lut[threadIdx.x] = kScaledLevels.value[threadIdx.x];
     __syncthreads();
@@ -613,11 +572,6 @@ __global__ void grouped_experts(std::conditional_t<Shared, Compact, Routed> args
     }
 }
 
-__global__ void shared_gated(const float* g, const float* u, std::uint16_t* out, int size) {
-    const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (i < size) out[i] = narrow(gated_value(g[i], u[i]));
-}
-
 template <bool Fp32>
 __global__ void merge(const void* contributions, const float* shared_down,
                       const float* shared_scale, std::uint16_t* y) {
@@ -635,48 +589,25 @@ __global__ void merge(const void* contributions, const float* shared_down,
     y[i] = narrow(sum + shared);
 }
 
-void launch_grouped(Compact p, Group g, const ScratchLayout& layout, hipStream_t stream) {
-    const int tokens = p.tokens;
-    const int routes = tokens * kTop;
-    const dim3 block(kWaves * kWave);
-    if (tokens <= kVerifyMax) {
-        hipLaunchKernelGGL(plan_verify, dim3(1), dim3(kBlock), 0, stream, p.routed.ids, routes, g);
-    } else {
-        hipLaunchKernelGGL(histogram, dim3(layout.buckets), dim3(kBlock), 0, stream,
-                           p.routed.ids, routes, g.hist);
-        HIP_CHECK(hipGetLastError());
-        hipLaunchKernelGGL(plan, dim3(1), dim3(kBlock), 0, stream, g, layout.buckets);
-        HIP_CHECK(hipGetLastError());
-        hipLaunchKernelGGL(scatter, dim3(layout.buckets), dim3(kBlock), 0, stream,
-                           p.routed.ids, routes, g);
-    }
+void launch_verify(Compact p, Group g, int max_jobs, hipStream_t stream) {
+    hipLaunchKernelGGL(plan_verify, dim3(1), dim3(kBlock), 0, stream, p.routed.ids,
+                       p.tokens * kTop, g);
     HIP_CHECK(hipGetLastError());
-    const auto launch = [&]<bool GateUp, bool Fp32, bool Shared>() {
-        const int jobs = layout.max_jobs + (Shared ? div_up(tokens, kTileTokens) : 0);
-        const dim3 grid(kTiles<GateUp> / kWaves, jobs);
-        if constexpr (Shared)
-            hipLaunchKernelGGL((grouped_experts<GateUp, Fp32, Shared>), grid, block, 0, stream,
-                               p, g);
-        else
-            hipLaunchKernelGGL((grouped_experts<GateUp, Fp32, Shared>), grid, block, 0, stream,
-                               p.routed, g);
+    const auto launch = [&]<bool GateUp, bool Fp32>() {
+        const dim3 grid(kTiles<GateUp> / kWaves, max_jobs + div_up(p.tokens, kTileTokens));
+        hipLaunchKernelGGL((verify_experts<GateUp, Fp32>), grid, dim3(kWaves * kWave), 0,
+                           stream, p, g);
         HIP_CHECK(hipGetLastError());
     };
-    if (tokens <= kVerifyMax) {
-        launch.template operator()<true, true, true>();
-        if (tokens <= kFp32Max)
-            launch.template operator()<false, true, true>();
-        else
-            launch.template operator()<false, false, true>();
-    } else {
-        launch.template operator()<true, true, false>();
-        launch.template operator()<false, false, false>();
-    }
+    launch.template operator()<true, true>();
+    if (p.tokens <= kFp32Max) launch.template operator()<false, true>();
+    else launch.template operator()<false, false>();
 }
 
 void require_profile(int tokens, MoeActivationProfile profile) {
-    if (tokens < 1 || tokens > kMoeMaxTokens || profile != MoeActivationProfile::A16)
-        throw std::invalid_argument("moe_experts: requires A16 and 1 <= T <= 16384");
+    if (tokens < 1 || tokens > kMoeMaxTokens ||
+        (profile != MoeActivationProfile::A16 && profile != MoeActivationProfile::A8))
+        throw std::invalid_argument("moe_experts: requires A16 or A8 and 1 <= T <= 16384");
 }
 
 } // namespace
@@ -687,11 +618,15 @@ std::size_t moe_experts_workspace_capacity_bytes(const MoeGeometry& geometry,
     require_profile(max_tokens, profile);
     if (geometry != kQwen4Moe || min_tokens < 1 || min_tokens > max_tokens)
         throw std::invalid_argument("moe_experts: invalid geometry or workspace interval");
-    // Contributions narrow after T=48; prefill drops appended shared slots.
-    auto bytes = scratch_layout(max_tokens).bytes;
-    for (const int boundary : {kFp32Max, kVerifyMax})
+    const bool a8 = profile == MoeActivationProfile::A8;
+    const auto size = [&](int t) {
+        return a8 || t > kVerifyMax ? prefill_layout(t, a8).bytes : scratch_layout(t).bytes;
+    };
+    // Check both sides of the compact/prefill, contribution and tile-width boundaries.
+    auto bytes = size(max_tokens);
+    for (const int boundary : {kFp32Max, kVerifyMax, 767, 2047})
         if (min_tokens <= boundary && max_tokens > boundary)
-            bytes = std::max(bytes, scratch_layout(boundary).bytes);
+            bytes = std::max(bytes, size(boundary));
     return bytes;
 }
 
@@ -717,9 +652,12 @@ void moe_experts(const Tensor& x, const Tensor& expert_ids, const Tensor& route_
         payload_range(bank.shared_up),
         payload_range(bank.shared_down)};
     const auto output  = detail::moe_tensor(y, DType::BF16, kHidden, tokens, shape_error);
-    const auto layout  = scratch_layout(tokens);
-    auto scope         = workspace.scope();
-    const auto storage = workspace.alloc_bytes(layout.bytes, kAlign);
+    const bool a8 = profile == MoeActivationProfile::A8;
+    const bool prefill = a8 || tokens > kVerifyMax;
+    const auto pf = prefill ? prefill_layout(tokens, a8) : PrefillLayout{};
+    const auto layout = prefill ? ScratchLayout{} : scratch_layout(tokens);
+    auto scope = workspace.scope();
+    const auto storage = workspace.alloc_bytes(prefill ? pf.bytes : layout.bytes, kAlign);
     const auto scratch = detail::moe_range(storage.data, storage.bytes, shape_error);
     detail::moe_disjoint(output, scratch, alias_error);
     for (auto input : inputs) {
@@ -733,13 +671,7 @@ void moe_experts(const Tensor& x, const Tensor& expert_ids, const Tensor& route_
                         static_cast<const float*>(bank.matrix_scales.data),
                         static_cast<const std::uint16_t*>(x.data),
                         reinterpret_cast<std::uint16_t*>(base),
-                        base + layout.phase};
-    Group group{};
-    if (tokens > kDecodeMax)
-        group = {reinterpret_cast<int*>(base + layout.hist),
-                 reinterpret_cast<Schedule*>(base + layout.schedule),
-                 reinterpret_cast<Job*>(base + layout.jobs),
-                 reinterpret_cast<int*>(base + layout.assignments)};
+                        base + (prefill ? pf.contributions : layout.phase)};
     const int entries = kIntermediate * tokens;
     Tensor gate(base, DType::FP32, {kIntermediate, tokens});
     Tensor up(base + static_cast<std::size_t>(entries) * sizeof(float), DType::FP32,
@@ -758,7 +690,12 @@ void moe_experts(const Tensor& x, const Tensor& expert_ids, const Tensor& route_
     };
     auto* shared_down = reinterpret_cast<float*>(base + layout.shared_down);
     const Compact p{routed, view(bank.shared_gate), view(bank.shared_up),
-                    view(bank.shared_down), tokens, shared_down};
+                    view(bank.shared_down), tokens, shared_down,
+                    static_cast<const float*>(shared_scale.data)};
+    if (prefill) {
+        launch_prefill(p, base, pf, a8, static_cast<std::uint16_t*>(y.data), stream);
+        return;
+    }
     if (tokens <= kDecodeMax) {
         const int groups = tokens * kTop + 1;
         const auto launch_dot = [&]<int T>() {
@@ -779,17 +716,10 @@ void moe_experts(const Tensor& x, const Tensor& expert_ids, const Tensor& route_
         }
         HIP_CHECK(hipGetLastError());
     } else {
-        launch_grouped(p, group, layout, stream);
-        if (tokens > kVerifyMax) {
-            linear(x, bank.shared_gate, gate, stream);
-            linear(x, bank.shared_up, up, stream);
-            hipLaunchKernelGGL(shared_gated, dim3(div_up(entries, kBlock)), dim3(kBlock), 0, stream,
-                               static_cast<const float*>(gate.data),
-                               static_cast<const float*>(up.data),
-                               static_cast<std::uint16_t*>(gated.data), entries);
-            HIP_CHECK(hipGetLastError());
-            linear(gated, bank.shared_down, down, stream);
-        }
+        Group group{nullptr, reinterpret_cast<Schedule*>(base + layout.schedule),
+                    reinterpret_cast<Job*>(base + layout.jobs),
+                    reinterpret_cast<int*>(base + layout.assignments)};
+        launch_verify(p, group, layout.max_jobs, stream);
     }
 
     const dim3 grid(kHidden / kBlock, tokens);
@@ -803,6 +733,22 @@ void moe_experts(const Tensor& x, const Tensor& expert_ids, const Tensor& route_
                            static_cast<std::uint16_t*>(y.data));
     }
     HIP_CHECK(hipGetLastError());
+}
+
+void moe_activation_quantize(const Tensor& x, Tensor& codes, Tensor& scales, hipStream_t stream) {
+    constexpr auto shape_error = "moe_activation_quantize: invalid shape, dtype or alignment";
+    constexpr auto alias_error = "moe_activation_quantize: overlapping input or outputs";
+    const int tokens = x.ne[1];
+    require_profile(tokens, MoeActivationProfile::A8);
+    const auto input = detail::moe_tensor(x, DType::BF16, kHidden, tokens, shape_error);
+    const auto c = detail::moe_tensor(codes, DType::FP8_E4M3FN, kHidden, tokens, shape_error);
+    const auto s = detail::moe_tensor(scales, DType::FP32, tokens, 1, shape_error);
+    detail::moe_disjoint(input, c, alias_error);
+    detail::moe_disjoint(input, s, alias_error);
+    detail::moe_disjoint(c, s, alias_error);
+    launch_quantize<kHidden>(static_cast<const std::uint16_t*>(x.data),
+                            {static_cast<std::uint8_t*>(codes.data), static_cast<float*>(scales.data)},
+                            tokens, stream);
 }
 
 } // namespace ninfer::ops

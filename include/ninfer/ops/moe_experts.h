@@ -13,7 +13,9 @@ namespace ninfer::ops {
 
 inline constexpr std::int32_t kMoeMaxTokens = 16384;
 
-enum class MoeActivationProfile : std::uint8_t { A16 };
+// A16 is the baseline for prefill and the only decode/verify profile. A8 prefill
+// is available by explicit Op selection; no runtime setting is exposed yet.
+enum class MoeActivationProfile : std::uint8_t { A16, A8 };
 
 /** Weights of one layer. Shapes below use Tensor order (first axis contiguous). */
 struct MoeExpertBank {
@@ -61,6 +63,12 @@ moe_experts_workspace_capacity_bytes(const MoeGeometry& geometry, std::int32_t m
  * for wider calls (implementation precision, not semantic casts). Each token then
  * sums them in slot order, shared last, without float atomics or cross-token dependence.
  *
+ * Opt-in A8 applies the row codec below at the gate/up input and again to the
+ * BF16 gated row at the down input, for both routed and shared experts. GEMMs
+ * consume code * row_scale as the represented activation. Routed G16 weight
+ * scales are applied in FP32 to each 16-K partial; matrix/row and route multipliers
+ * are applied after the dot product. A short prefill chunk may select A8 explicitly.
+ *
  * Tensor operands are contiguous and 16-byte aligned. Output and workspace are disjoint
  * from each other and all inputs (including the addressed records). The Op writes only y
  * and caller-owned workspace, reused in stream order; the scope is released on return.
@@ -72,5 +80,13 @@ void moe_experts(const Tensor& x, const Tensor& expert_ids, const Tensor& route_
                  const Tensor& shared_scale, const MoeExpertBank& bank,
                  MoeActivationProfile profile, Tensor& y, WorkspaceArena& workspace,
                  hipStream_t stream);
+
+/**
+ * Qwen4 A8 row codec for finite BF16 [2048,T] inputs. For each row, emit one FP32
+ * scale max(abs(x))/448 and FP8_E4M3FN [2048,T] codes RNE(saturate(x/scale)), with
+ * FP32 divisions and signed zero. All-zero rows emit +0 codes and scale +0.
+ * All operands are contiguous, 16-byte aligned and mutually disjoint.
+ */
+void moe_activation_quantize(const Tensor& x, Tensor& codes, Tensor& scales, hipStream_t stream);
 
 } // namespace ninfer::ops
