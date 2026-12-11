@@ -910,22 +910,23 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
             "), and wider than the other lanes' verify columns (" + std::to_string(verify_columns) +
             ")");
     }
-    impl->proposal_head            = inputs.proposal_head;
-    impl->features                 = inputs.features;
-    impl->use_device_graph         = inputs.use_device_graph;
-    impl->device                   = inputs.device;
-    impl->kv_ram_capacity_bytes    = inputs.kv_ram_capacity_bytes;
-    impl->kv_ram_system_prompts    = inputs.kv_ram_system_prompts;
-    impl->kv_disk_capacity_bytes   = inputs.kv_disk_capacity_bytes;
-    impl->kv_disk_location         = inputs.kv_disk_location;
-    impl->kv_disk_compress         = inputs.kv_disk_compress;
-    impl->kv_cache_format          = inputs.kv_cache_format;
-    impl->model_id                 = inputs.model_id;
-    impl->weights_id               = inputs.weights_id;
-    impl->artifact_tensor_identity = inputs.artifact_tensor_identity;
-    impl->context_checkpoint_marks = inputs.context_checkpoint_marks;
-    impl->persistent               = persistent_layout(*impl);
-    impl->workspace                = build_workspace_plan(*impl);
+    impl->proposal_head                  = inputs.proposal_head;
+    impl->features                       = inputs.features;
+    impl->use_device_graph               = inputs.use_device_graph;
+    impl->device                         = inputs.device;
+    impl->kv_ram_capacity_bytes          = inputs.kv_ram_capacity_bytes;
+    impl->kv_ram_system_prompts          = inputs.kv_ram_system_prompts;
+    impl->kv_disk_capacity_bytes         = inputs.kv_disk_capacity_bytes;
+    impl->kv_disk_location               = inputs.kv_disk_location;
+    impl->kv_disk_compress               = inputs.kv_disk_compress;
+    impl->kv_cache_format                = inputs.kv_cache_format;
+    impl->model_id                       = inputs.model_id;
+    impl->weights_id                     = inputs.weights_id;
+    impl->artifact_tensor_identity       = inputs.artifact_tensor_identity;
+    impl->context_checkpoint_marks       = inputs.context_checkpoint_marks;
+    impl->context_checkpoint_ladder_keep = inputs.context_checkpoint_ladder_keep;
+    impl->persistent                     = persistent_layout(*impl);
+    impl->workspace                      = build_workspace_plan(*impl);
     if (impl->features.vision) {
         constexpr std::uint32_t kFrontendMergedLimit = 32768;
         const std::uint32_t merged = std::min(impl->capacity, kFrontendMergedLimit);
@@ -1032,30 +1033,31 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
     validate_target_options(device, options);
 
     SequencePlanningInputs inputs{
-        .weights_profile          = weights_profile,
-        .capacity                 = options.max_context,
-        .max_concurrency          = options.max_concurrency,
-        .prefill_chunk            = std::min(options.prefill_chunk, options.max_context),
-        .mixed_forward            = options.mixed_forward,
-        .draft_window             = options.speculative.draft_tokens,
-        .dflash_verify_width      = options.speculative.dflash_verify_width,
-        .adaptive_draft           = options.speculative.adaptive_draft,
-        .p_less_draft_temperature = options.speculative.dflash_p_less_draft_temperature,
-        .speculative_backend      = options.speculative.backend,
-        .proposal_head            = options.speculative.proposal_head,
-        .features                 = qwen3::startup_features(options),
-        .use_device_graph         = options.use_device_graph,
-        .device                   = options.device,
-        .kv_ram_capacity_bytes    = options.kv_ram_capacity_bytes,
-        .kv_ram_system_prompts    = options.kv_ram_system_prompts,
-        .kv_disk_capacity_bytes   = options.kv_disk_capacity_bytes,
-        .kv_disk_location         = options.kv_disk_location,
-        .kv_disk_compress         = options.kv_disk_compress,
-        .kv_cache_format          = options.kv_cache_format,
-        .model_id                 = options.model_id,
-        .weights_id               = options.weights_id,
-        .artifact_tensor_identity = options.artifact_tensor_identity,
-        .context_checkpoint_marks = options.context_checkpoint_marks,
+        .weights_profile                = weights_profile,
+        .capacity                       = options.max_context,
+        .max_concurrency                = options.max_concurrency,
+        .prefill_chunk                  = std::min(options.prefill_chunk, options.max_context),
+        .mixed_forward                  = options.mixed_forward,
+        .draft_window                   = options.speculative.draft_tokens,
+        .dflash_verify_width            = options.speculative.dflash_verify_width,
+        .adaptive_draft                 = options.speculative.adaptive_draft,
+        .p_less_draft_temperature       = options.speculative.dflash_p_less_draft_temperature,
+        .speculative_backend            = options.speculative.backend,
+        .proposal_head                  = options.speculative.proposal_head,
+        .features                       = qwen3::startup_features(options),
+        .use_device_graph               = options.use_device_graph,
+        .device                         = options.device,
+        .kv_ram_capacity_bytes          = options.kv_ram_capacity_bytes,
+        .kv_ram_system_prompts          = options.kv_ram_system_prompts,
+        .kv_disk_capacity_bytes         = options.kv_disk_capacity_bytes,
+        .kv_disk_location               = options.kv_disk_location,
+        .kv_disk_compress               = options.kv_disk_compress,
+        .kv_cache_format                = options.kv_cache_format,
+        .model_id                       = options.model_id,
+        .weights_id                     = options.weights_id,
+        .artifact_tensor_identity       = options.artifact_tensor_identity,
+        .context_checkpoint_marks       = options.context_checkpoint_marks,
+        .context_checkpoint_ladder_keep = options.context_checkpoint_ladder_keep,
     };
     const std::uint32_t logical_pages = page_count(inputs.capacity);
     const std::uint32_t minimum_pages = std::max(logical_pages, inputs.max_concurrency);

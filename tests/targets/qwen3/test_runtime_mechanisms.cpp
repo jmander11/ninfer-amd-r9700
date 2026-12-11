@@ -1604,6 +1604,14 @@ void test_context_checkpoint_image_pool_capacity() {
            "the shared KV pool bounds how many marks all lanes reach at once");
     expect(context_checkpoint_image_pool_capacity(3, {}, 262144, 262144) == 3,
            "without marks each lane owns only its rollback image");
+    expect(context_checkpoint_image_pool_capacity(12, marks, 114688, 1039168, 1) == 24,
+           "a one-image cap leaves each lane a rollback plus one ladder image");
+    expect(context_checkpoint_image_pool_capacity(12, marks, 114688, 1039168, 2) == 36,
+           "a two-image cap bounds every lane at two ladder images");
+    expect(context_checkpoint_image_pool_capacity(12, marks, 114688, 1039168, 0) == 64,
+           "a zero cap keeps the uncapped bound");
+    expect(context_checkpoint_image_pool_capacity(6, marks, 262144, 262144, 9) == 20,
+           "a cap above the reachable marks changes nothing");
 }
 
 int main() {

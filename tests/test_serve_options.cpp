@@ -304,6 +304,17 @@ int main() {
     failures +=
         check(custom_marks.context_checkpoint_marks == std::vector<std::uint32_t>{8192u, 16384u},
               "--context-checkpoints custom list was not parsed");
+    const ServeOptions capped = parse({"ninfer-serve", "model.ninfer", "--context-checkpoints",
+                                       "on", "--context-checkpoint-keep", "1"});
+    failures += check(capped.context_checkpoint_ladder_keep == 1,
+                      "--context-checkpoint-keep with the ladder on was not parsed");
+    std::string keep_without_ladder;
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--context-checkpoint-keep", "1"});
+    } catch (const std::invalid_argument& error) { keep_without_ladder = error.what(); }
+    failures += check(keep_without_ladder.find("turned off by default") != std::string::npos &&
+                          keep_without_ladder.find("--context-checkpoints on") != std::string::npos,
+                      "--context-checkpoint-keep without a ladder did not fail at launch");
     bool bad_marks = false;
     try {
         (void)parse({"ninfer-serve", "model.ninfer", "--context-checkpoints", "16384,8192"});

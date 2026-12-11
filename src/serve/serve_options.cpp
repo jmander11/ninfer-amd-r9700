@@ -123,6 +123,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--default-max-tokens N] "
            "[--vision] [--no-device-graph] [--no-prefix-reuse] "
            "[--context-checkpoints off|on|a,b,c] "
+           "[--context-checkpoint-keep N] "
            "[--lm-head-draft|--no-lm-head-draft] [--no-thinking] [--preserve-thinking] "
            "[--default-reasoning-effort template|low|medium|xhigh] "
            "[--system-prepend TEXT] [--default-thinking-token-budget N|off] "
@@ -166,6 +167,9 @@ std::string serve_usage_text(const char* argv0) {
            "(both require --spec mtp or dflash). Marks at or above --max-context stay unused. "
            "Advertised freeze F is the committed chunk end at or past the mark. Turn-rollback "
            "checkpoints do not depend on the ladder.\n"
+           "       --context-checkpoint-keep N caps each lane at its N newest ladder images to "
+           "save pinned host memory; a rewrite older than them re-prefills (default 0: every "
+           "mark). Requires --context-checkpoints on or a,b,c\n"
            "       --default-reasoning-effort selects omitted request effort (default template); "
            "explicit request effort takes precedence\n"
            "       --default-thinking-token-budget defaults omitted request caps to N (default "
@@ -349,6 +353,10 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--context-checkpoints") {
             options.context_checkpoint_marks =
                 parse_context_checkpoint_marks_flag(require_value("--context-checkpoints"));
+        } else if (arg == "--context-checkpoint-keep") {
+            options.context_checkpoint_ladder_keep =
+                static_cast<std::uint32_t>(parse_nonnegative_int(
+                    require_value("--context-checkpoint-keep"), "context-checkpoint-keep"));
         } else if (arg == "--lm-head-draft") {
             options.speculative.proposal_head = ProposalHead::Optimized;
             proposal_head_explicit            = true;
@@ -469,6 +477,11 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         if (options.default_max_tokens <= 0) {
             throw std::invalid_argument("--default-max-tokens must be positive");
         }
+    }
+    if (options.context_checkpoint_ladder_keep != 0 && options.context_checkpoint_marks.empty()) {
+        throw std::invalid_argument(
+            "--context-checkpoint-keep: the context ladder is turned off by default; turn it on "
+            "with --context-checkpoints on (or a,b,c) to limit the number of ladder entries");
     }
     return options;
 }

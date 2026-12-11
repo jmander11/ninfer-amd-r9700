@@ -543,6 +543,7 @@ public:
     std::array<qwen3::AdaptiveBatchKState, kMaximumConcurrency> adaptive_batch_k_by_c{};
     const SpeculativeBackend speculative_backend;
     const std::vector<std::uint32_t> context_marks;
+    const std::uint32_t ladder_keep;
     const ProposalHead proposal_head;
     const bool vision_enabled;
     const bool use_device_graph;
@@ -646,6 +647,8 @@ private:
     execution_window(std::uint32_t prompt_tokens, std::uint32_t output_tokens,
                      std::size_t identity_extra_bytes, std::size_t checkpoint_count,
                      runtime::AdmissionResources minimum = {}) const;
+    void recycle_excess_ladder_heads(SequenceState& sequence, std::uint32_t keep,
+                                     std::uint32_t pinned_frontier) noexcept;
     [[nodiscard]] bool select_imported_checkpoint(std::uint32_t frontier,
                                                   qwen3::detail::ContextCheckpointKind kind,
                                                   std::span<std::uint8_t> selected) const;

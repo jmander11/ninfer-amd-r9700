@@ -113,6 +113,7 @@ struct SequencePlanningInputs {
     std::string weights_id;
     std::string artifact_tensor_identity;
     std::vector<std::uint32_t> context_checkpoint_marks;
+    std::uint32_t context_checkpoint_ladder_keep = 0;
 };
 
 } // namespace ninfer::targets::qwen3::detail::NINFER_QWEN3_RUNTIME_NS
@@ -148,6 +149,7 @@ struct SequencePlanImpl<NINFER_QWEN3_VARIANT> {
     std::string weights_id;
     std::string artifact_tensor_identity;
     std::vector<std::uint32_t> context_checkpoint_marks;
+    std::uint32_t context_checkpoint_ladder_keep = 0;
     NINFER_QWEN3_RUNTIME_NS::PersistentLayout persistent;
     NINFER_QWEN3_RUNTIME_NS::WorkspacePlan workspace;
     std::size_t request_transient_capacity_bytes = 0;

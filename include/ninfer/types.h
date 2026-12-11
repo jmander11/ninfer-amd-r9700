@@ -202,6 +202,9 @@ struct EngineOptions {
     // Automatic prefill-ladder marks; empty (the default) disables the ladder. Turn (rewrite)
     // checkpoints, turn-rollback heads, and exact-hit pins do not depend on it.
     std::vector<std::uint32_t> context_checkpoint_marks;
+    // Ladder images each lane keeps (newest first); older ones are recycled. 0 = every reached
+    // mark. Without marks there is no ladder to cap (serve rejects the combination).
+    std::uint32_t context_checkpoint_ladder_keep = 0;
     SpeculativeOptions speculative;
     bool enable_vision    = false;
     bool use_device_graph = true;

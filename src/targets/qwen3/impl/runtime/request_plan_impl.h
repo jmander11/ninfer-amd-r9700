@@ -165,10 +165,13 @@ ProgramImplCore::plan_request_base(const PreparedPromptData& prompt,
     initial_identity.assign(prompt);
     const std::size_t identity_extra =
         initial_identity.packed_bytes() - 13ULL * initial_identity.size();
+    // One rollback head plus the ladder heads this prompt can leave on the lane: one per crossed
+    // mark, at most `ladder_keep` of them under a cap.
+    const auto crossed_marks = static_cast<std::size_t>(
+        std::upper_bound(context_marks.begin(), context_marks.end(), base->summary.prompt_tokens) -
+        context_marks.begin());
     const std::size_t checkpoint_bound =
-        1 + static_cast<std::size_t>(std::upper_bound(context_marks.begin(), context_marks.end(),
-                                                      base->summary.prompt_tokens) -
-                                     context_marks.begin());
+        1 + (ladder_keep == 0 ? crossed_marks : std::min<std::size_t>(crossed_marks, ladder_keep));
     const auto lifetime =
         execution_window(base->summary.prompt_tokens, base->summary.effective_output_tokens,
                          identity_extra, checkpoint_bound);

@@ -354,7 +354,8 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
       draft_window(plan.draft_window), dflash_verify_width(plan.dflash_verify_width),
       adaptive_draft(plan.adaptive_draft), p_less_draft_temperature(plan.p_less_draft_temperature),
       captured_ks(plan.captured_ks), speculative_backend(plan.speculative_backend),
-      context_marks(plan.context_checkpoint_marks), proposal_head(plan.proposal_head),
+      context_marks(plan.context_checkpoint_marks),
+      ladder_keep(plan.context_checkpoint_ladder_keep), proposal_head(plan.proposal_head),
       vision_enabled(plan.features.vision), use_device_graph(plan.use_device_graph),
       kv_payload_bytes(plan.persistent.kv_payload_bytes),
       kv_ram_capacity_bytes(plan.kv_ram_capacity_bytes),
@@ -479,7 +480,7 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
         const std::size_t pool_heads =
             captures_context_checkpoints() && staging_hidden.data != nullptr
                 ? qwen3::detail::context_checkpoint_image_pool_capacity(
-                      max_concurrency, context_marks, capacity, kv_capacity)
+                      max_concurrency, context_marks, capacity, kv_capacity, ladder_keep)
                 : 0;
         const auto region = [](std::size_t bytes) {
             constexpr std::size_t alignment = qwen3::detail::kCheckpointImageAlignment;
@@ -2816,6 +2817,38 @@ void ProgramImplCore::clear_context_checkpoints(SequenceState& sequence) noexcep
     sequence.next_context_mark = qwen3::detail::first_prefill_context_mark(context_marks);
 }
 
+// Recycles the lane's oldest ladder heads until at most `keep` remain. The head at
+// `pinned_frontier` (the running prefill's base, which a cancel reverts to) goes last: it is
+// recycled only when no other ladder head is left, so the ladder keeps advancing at keep 1.
+void ProgramImplCore::recycle_excess_ladder_heads(SequenceState& sequence, std::uint32_t keep,
+                                                  std::uint32_t pinned_frontier) noexcept {
+    auto& heads          = sequence.context_checkpoints;
+    const auto is_ladder = [](const ContextCheckpointHead& head) {
+        return head.kind == qwen3::detail::ContextCheckpointKind::Ladder;
+    };
+    for (auto count =
+             static_cast<std::size_t>(std::count_if(heads.begin(), heads.end(), is_ladder));
+         count > keep; --count) {
+        // Oldest unpinned ladder head first; the pinned one only when it is the last left.
+        auto victim = heads.end();
+        for (auto it = heads.begin(); it != heads.end(); ++it) {
+            if (!is_ladder(*it)) { continue; }
+            if (victim == heads.end()) {
+                victim = it;
+                continue;
+            }
+            const bool pinned        = it->frontier == pinned_frontier;
+            const bool victim_pinned = victim->frontier == pinned_frontier;
+            if (pinned != victim_pinned ? victim_pinned : it->frontier < victim->frontier) {
+                victim = it;
+            }
+        }
+        // The pool refill waits on the head's copies_done fence like any recycled head.
+        recycle_context_checkpoint_head(std::move(*victim));
+        heads.erase(victim);
+    }
+}
+
 void ProgramImplCore::drop_context_checkpoints_after(SequenceState& sequence,
                                                      std::uint32_t frontier) noexcept {
     auto& heads = sequence.context_checkpoints;
@@ -2859,9 +2892,30 @@ void ProgramImplCore::install_ram_context_checkpoints(SequenceState& sequence,
     std::vector<hipEvent_t> fences;
     fences.reserve(host.ladder_images.size());
     try {
+        // A capped engine imports only the `ladder_keep` newest ladder images at or before the
+        // base (an entry written with another cap can carry more).
+        std::uint32_t ladder_floor = 0;
+        if (ladder_keep != 0) {
+            std::vector<std::uint32_t> frontiers;
+            for (const qwen3::detail::RamLadderImage& image : host.ladder_images) {
+                if (image.kind == qwen3::detail::ContextCheckpointKind::Ladder &&
+                    image.frontier <= reuse_base) {
+                    frontiers.push_back(image.frontier);
+                }
+            }
+            if (frontiers.size() > ladder_keep) {
+                std::nth_element(frontiers.begin(), frontiers.begin() + (ladder_keep - 1),
+                                 frontiers.end(), std::greater<>{});
+                ladder_floor = frontiers[ladder_keep - 1];
+            }
+        }
         for (const qwen3::detail::RamLadderImage& image : host.ladder_images) {
             // Occupy keeps only heads at or before the restored base.
             if (image.frontier > reuse_base) { continue; }
+            if (image.kind == qwen3::detail::ContextCheckpointKind::Ladder &&
+                image.frontier < ladder_floor) {
+                continue;
+            }
             if (!live_restore &&
                 !select_imported_checkpoint(image.frontier, image.kind, selected)) {
                 continue;
@@ -3329,6 +3383,11 @@ void ProgramImplCore::maybe_freeze_context_checkpoint(SequenceState& sequence,
     try {
         sequence.context_checkpoints.reserve(sequence.context_checkpoints.size() + 1);
     } catch (const std::bad_alloc&) { return; }
+    // At the per-lane cap, the lane's oldest ladder image is refilled in place of a pool head: a
+    // restore uses the newest image at or before the rewrite, so the oldest is the one to drop.
+    // The head this prefill started from goes last, so a cancel can still revert to it unless
+    // the cap leaves no other head to recycle (keep 1).
+    if (ladder_keep != 0) { recycle_excess_ladder_heads(sequence, ladder_keep - 1, staged.base); }
     std::optional<ContextCheckpointHead> acquired = acquire_context_checkpoint_head();
     if (!acquired) { return; }
     ContextCheckpointHead head = std::move(*acquired);
@@ -3684,6 +3743,25 @@ void ProgramImplCore::restore_disk_entry(std::uint32_t lane, std::uint64_t entry
         }
         for (const qwen3::detail::RamLadderIndex& ladder : host.ladders) {
             if (ladder.frontier < request_plan.reuse_base) { wanted.push_back(ladder); }
+        }
+        if (ladder_keep != 0) {
+            // Newest ladder images first, at most `ladder_keep` of them.
+            std::stable_sort(
+                wanted.begin(), wanted.end(),
+                [](const qwen3::detail::RamLadderIndex& a, const qwen3::detail::RamLadderIndex& b) {
+                    return a.frontier > b.frontier;
+                });
+            std::vector<qwen3::detail::RamLadderIndex> kept;
+            kept.reserve(wanted.size());
+            std::uint32_t ladders = 0;
+            for (const qwen3::detail::RamLadderIndex& ladder : wanted) {
+                if (ladder.kind == qwen3::detail::ContextCheckpointKind::Ladder &&
+                    ++ladders > ladder_keep) {
+                    continue;
+                }
+                kept.push_back(ladder);
+            }
+            wanted = std::move(kept);
         }
         std::vector<std::uint8_t> selected(context_marks.size() + 1, 0);
         for (const qwen3::detail::RamLadderIndex& ladder : wanted) {
