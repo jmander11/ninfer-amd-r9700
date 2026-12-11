@@ -1,5 +1,6 @@
 #include "ninfer/ops/grouped_dynamic_conv.h"
 
+#include "ninfer/ops/dflash_linear.h"
 #include "ninfer/ops/linear.h"
 #include "ops/r9700/dflash/grouped_dynamic_conv_launch.h"
 
@@ -129,7 +130,54 @@ bind_image(const Tensor& hidden, const Q4ActivationImageTarget* image) {
     return workspace;
 }
 
+void require_qwen4(const Tensor& hidden, const Tensor& base, const Tensor& dynamic,
+                   const Tensor& output) {
+    const auto matches = [](const Tensor& t, int a, int b, int c, int d) {
+        return t.dtype == DType::BF16 && t.data != nullptr && t.is_contiguous() &&
+               t.ne[0] == a && t.ne[1] == b && t.ne[2] == c && t.ne[3] == d;
+    };
+    const int width = hidden.ne[1], batch = hidden.ne[2];
+    if (width < 1 || width > 8 || batch < 1 || batch > 12 ||
+        !matches(hidden, 2048, width, batch, 1) || !matches(output, 2048, width, batch, 1) ||
+        !matches(base, 2048, 2, 2, 1) || !matches(dynamic, 128, 2, width, batch)) {
+        throw std::invalid_argument("grouped_dynamic_conv: invalid Qwen4 tensor geometry");
+    }
+}
+
 } // namespace
+
+std::size_t grouped_dynamic_conv_prepare_workspace_capacity_bytes(int width, int batch) {
+    if (width < 1 || width > 8 || batch < 1 || batch > 12)
+        throw std::invalid_argument("grouped_dynamic_conv: invalid Qwen4 token/batch extent");
+    return static_cast<std::size_t>(512) * width * batch * sizeof(std::uint16_t);
+}
+
+void grouped_dynamic_conv_prepare(const Tensor& hidden, const Tensor& base, const Weight& weight,
+                                  Tensor& prepared, Tensor& dynamic, WorkspaceArena& workspace,
+                                  hipStream_t stream) {
+    require_qwen4(hidden, base, dynamic, prepared);
+    require_pairwise_disjoint({&hidden, &base, &prepared, &dynamic}, nullptr);
+    auto scope = workspace.scope();
+    const int width = hidden.ne[1], columns = width * hidden.ne[2];
+    Tensor projection = workspace.alloc(DType::BF16, {512, columns});
+    linear_packed_sequences(hidden.view({2048, columns}), weight, projection, workspace, stream, width);
+    detail::qwen4_conv_prepare_launch(hidden, base, projection, prepared, dynamic, stream);
+}
+
+void grouped_dynamic_conv_finish_residual_rmsnorm(const Tensor& hidden, const Tensor& base,
+                                                  const Tensor& dynamic, Tensor& residual,
+                                                  const Tensor& norm, float eps, Tensor& normalized,
+                                                  hipStream_t stream) {
+    require_qwen4(hidden, base, dynamic, residual);
+    require_qwen4(hidden, base, dynamic, normalized);
+    if (norm.dtype != DType::BF16 || norm.data == nullptr || !norm.is_contiguous() ||
+        norm.ne[0] != 2048 || norm.numel() != 2048 || !(eps > 0) || !std::isfinite(eps)) {
+        throw std::invalid_argument("grouped_dynamic_conv: invalid Qwen4 normalization");
+    }
+    require_pairwise_disjoint({&hidden, &base, &dynamic, &residual, &norm, &normalized}, nullptr);
+    detail::qwen4_conv_finish_launch(hidden, base, dynamic, residual, &norm, eps, &normalized,
+                                     stream);
+}
 
 void grouped_dynamic_conv_prepare(const Tensor& hidden, const Tensor& base_kernel,
                                   const Tensor& projection, Tensor* prepared,
@@ -154,6 +202,13 @@ void grouped_dynamic_conv_prepare(const Tensor& hidden, const Tensor& base_kerne
 void grouped_dynamic_conv_finish(const Tensor& hidden, const Tensor& base_kernel,
                                  const Tensor& finish_dynamic, Tensor& residual,
                                  hipStream_t stream) {
+    if (hidden.ne[0] == 2048) {
+        require_qwen4(hidden, base_kernel, finish_dynamic, residual);
+        require_pairwise_disjoint({&hidden, &base_kernel, &finish_dynamic, &residual}, nullptr);
+        detail::qwen4_conv_finish_launch(hidden, base_kernel, finish_dynamic, residual, nullptr,
+                                         0, nullptr, stream);
+        return;
+    }
     require_hidden_layout(hidden, "hidden");
     require_matching_activation(hidden, residual, "residual");
     require_base_kernel(base_kernel);

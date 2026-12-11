@@ -11,6 +11,8 @@ namespace ninfer::ops::detail {
 
 void dflash2_column_topk_launch(const Tensor& logits, float* cand_val, int* cand_idx,
                                 const Tensor* logit_token_ids, hipStream_t stream);
+void qwen4_dflash2_column_topk_launch(const Tensor& logits, unsigned* partial,
+                                     float* cand_val, int* cand_idx, hipStream_t stream);
 void dflash2_path_select_launch(const float* cand_val, const int* cand_idx,
                                 const Tensor& hidden_proj, const Tensor& pred_bf16,
                                 const Tensor& succ_bf16, const Tensor& anchors,

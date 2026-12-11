@@ -88,4 +88,21 @@ void grouped_dynamic_conv_finish_normalized(const Tensor& hidden, const Tensor& 
                                             const Q4ActivationImageTarget* image,
                                             hipStream_t stream);
 
+// Qwen4 BF16 [2048,W,B], W=1..8, B=1..12. Same two-phase, group-16
+// convolution, with an NVFP4 [512,2048] projection computed in caller scratch.
+// Base [2048,2,2], finish_dynamic [128,2,W,B]. No Q4 activation image.
+[[nodiscard]] std::size_t grouped_dynamic_conv_prepare_workspace_capacity_bytes(int width, int batch);
+void grouped_dynamic_conv_prepare(const Tensor& hidden, const Tensor& base_kernel,
+                                  const Weight& projection, Tensor& prepared,
+                                  Tensor& finish_dynamic, WorkspaceArena& workspace,
+                                  hipStream_t stream);
+
+// Updates the residual in-place and normalizes the published BF16 result.
+// Retains the phase-1 convolution's BF16 staging in registers, as upstream.
+// For the final layer (without subsequent RMSNorm), use grouped_dynamic_conv_finish.
+void grouped_dynamic_conv_finish_residual_rmsnorm(const Tensor& hidden, const Tensor& base_kernel,
+                                                  const Tensor& finish_dynamic, Tensor& residual,
+                                                  const Tensor& norm, float eps, Tensor& normalized,
+                                                  hipStream_t stream);
+
 } // namespace ninfer::ops

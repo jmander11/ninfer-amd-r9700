@@ -23,4 +23,19 @@ void normalized_rope_kv_append(const Tensor& fused_kv, const Tensor& key_norm,
                                float eps, KVCacheAppendPrefixExecutionEnvelope envelope,
                                const CyclicKVCacheLayerView& cache, hipStream_t stream);
 
+// Qwen4 variant: separate contiguous K and V [128,2,W,B], B<=12,
+// W<=2048, fixed theta 1e7 and window 2048. Same prefix/state contract.
+void normalized_rope_kv_append(const Tensor& k, const Tensor& v, const Tensor& key_norm,
+                               const Tensor& positions, const Tensor& counts, const Tensor& lanes,
+                               float eps, KVCacheAppendPrefixExecutionEnvelope envelope,
+                               const CyclicKVCacheLayerView& cache, hipStream_t stream);
+
+// Qwen4 proposal front: BF16 [2560,W*B] fused Q|K|V, plain Q and K
+// RMS at D=128, full NeoX with theta 1e7 at I32 [W*B] positions, then
+// publish contiguous Q [128,16,W*B] and K/V [128,2,W*B]. V is exact.
+// No workspace; all tensors are disjoint; 1<=W*B<=96.
+void qwen4_dflash_qkv_norm_rope(const Tensor& fused, const Tensor& q_norm, const Tensor& k_norm,
+                                const Tensor& positions, float eps, Tensor& q, Tensor& k,
+                                Tensor& v, hipStream_t stream);
+
 } // namespace ninfer::ops

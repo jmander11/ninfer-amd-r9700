@@ -46,25 +46,25 @@ __device__ __forceinline__ void encode_image(const ImagePlanes& image, const flo
     a8g64_complete_status(nonfinite, overflow, image.status, image.completion);
 }
 
+template <unsigned RowVectors = kRowVectors>
 __device__ __forceinline__ uint4 load_vector(const hip_bfloat16* rows, std::int32_t column,
                                              std::uint32_t slot) {
     return reinterpret_cast<const uint4*>(
-        rows)[static_cast<std::size_t>(column) * kRowVectors + slot];
+        rows)[static_cast<std::size_t>(column) * RowVectors + slot];
 }
 
 // The represented conv values BF16((base[d,0,p] + dynamic_current) * x[d,t] +
 // (base[d,1,p] + dynamic_previous) * x[d,t-1]) of one vector, with x[d,-1] = 0 inside each block.
-template <int Phase>
+template <int Phase, unsigned RowVectors = kRowVectors>
 __device__ __forceinline__ void
 conv_vector(const hip_bfloat16* hidden, const hip_bfloat16* base_kernel, float dynamic_current,
             float dynamic_previous, std::int32_t column, std::int32_t token, std::uint32_t slot,
             float (&value)[8]) {
-    const uint4 current_words       = load_vector(hidden, column, slot);
-    const uint4 previous_words      = token == 0 ? uint4{} : load_vector(hidden, column - 1, slot);
-    const uint4* base               = reinterpret_cast<const uint4*>(base_kernel) +
-                                      static_cast<std::size_t>(Phase) * 2U * kRowVectors;
+    const uint4 current_words  = load_vector<RowVectors>(hidden, column, slot);
+    const uint4 previous_words = token == 0 ? uint4{} : load_vector<RowVectors>(hidden, column - 1, slot);
+    const uint4* base = reinterpret_cast<const uint4*>(base_kernel) + Phase * 2U * RowVectors;
     const uint4 base_current_words  = base[slot];
-    const uint4 base_previous_words = base[kRowVectors + slot];
+    const uint4 base_previous_words = base[RowVectors + slot];
     const std::uint32_t current[4]{current_words.x, current_words.y, current_words.z,
                                    current_words.w};
     const std::uint32_t previous[4]{previous_words.x, previous_words.y, previous_words.z,
@@ -75,11 +75,11 @@ conv_vector(const hip_bfloat16* hidden, const hip_bfloat16* base_kernel, float d
                                          base_previous_words.z, base_previous_words.w};
 #pragma unroll
     for (std::uint32_t element = 0; element < 8U; ++element) {
-        value[element] = static_cast<float>(
-            hip_bfloat16((bf16_word_element(base_current, element) + dynamic_current) *
-                             bf16_word_element(current, element) +
-                         (bf16_word_element(base_previous, element) + dynamic_previous) *
-                             bf16_word_element(previous, element)));
+        const float sum = (bf16_word_element(base_current, element) + dynamic_current) *
+                              bf16_word_element(current, element) +
+                          (bf16_word_element(base_previous, element) + dynamic_previous) *
+                              bf16_word_element(previous, element);
+        value[element] = static_cast<float>(hip_bfloat16(sum));
     }
 }
 
@@ -229,6 +229,53 @@ __global__ void grouped_dynamic_conv_finish_kernel(const hip_bfloat16* hidden,
         hip_bfloat16(static_cast<float>(residual[hidden_index]) + static_cast<float>(result));
 }
 
+// Qwen4 has 256 vectors per row: one vector per thread, four distinct stages
+// of the dynamic projection (phase then tap), with two vectors sharing one group.
+constexpr unsigned kQ4Vectors = 256;
+constexpr int kQ4Groups = 128;
+
+template <bool Prepare, bool Normalize>
+__global__ __launch_bounds__(kQ4Vectors) void qwen4_conv_kernel(
+    const hip_bfloat16* hidden, const hip_bfloat16* base, const hip_bfloat16* dynamic,
+    hip_bfloat16* output, hip_bfloat16* stash, const hip_bfloat16* norm, float eps,
+    hip_bfloat16* normalized, int width) {
+    const unsigned slot = threadIdx.x;
+    const auto column = static_cast<int>(blockIdx.x);
+    const int group = static_cast<int>(slot / 2);
+    const auto* taps = dynamic + column * (Prepare ? 4 : 2) * kQ4Groups;
+    float values[8];
+    conv_vector<Prepare ? 0 : 1, kQ4Vectors>(
+        hidden, base, static_cast<float>(taps[group]), static_cast<float>(taps[group + kQ4Groups]),
+        column, column % width, slot, values);
+    if constexpr (Prepare) {
+        if (slot % 2 == 0) {
+            stash[column * 2 * kQ4Groups + group] = taps[group + 2 * kQ4Groups];
+            stash[column * 2 * kQ4Groups + group + kQ4Groups] = taps[group + 3 * kQ4Groups];
+        }
+    } else {
+        const uint4 old = load_vector<kQ4Vectors>(output, column, slot);
+        const std::uint32_t words[4]{old.x, old.y, old.z, old.w};
+#pragma unroll
+        for (unsigned i = 0; i < 8; ++i)
+            values[i] = static_cast<float>(hip_bfloat16(bf16_word_element(words, i) + values[i]));
+    }
+    const std::size_t index = static_cast<std::size_t>(column) * kQ4Vectors + slot;
+    reinterpret_cast<uint4*>(output)[index] = pack_vector(values);
+    if constexpr (Normalize) {
+        __shared__ float sums[kQ4Vectors / kWave];
+        const float sum = vector_wave_sumsq(values);
+        if (slot % kWave == 0) sums[slot / kWave] = sum;
+        __syncthreads();
+        float total = 0;
+#pragma unroll
+        for (unsigned i = 0; i < kQ4Vectors / kWave; ++i) total += sums[i];
+        float result[8];
+        normalized_vector(values, reinterpret_cast<const uint4*>(norm)[slot],
+                          rsqrtf(total * (1.0F / 2048) + eps), result);
+        reinterpret_cast<uint4*>(normalized)[index] = pack_vector(result);
+    }
+}
+
 ImagePlanes image_planes(const r9700::linear::A8G64ActivationWorkspace* image,
                          std::uint32_t* completion) {
     if (image == nullptr) return {};
@@ -283,6 +330,34 @@ void grouped_dynamic_conv_finish_normalized_launch(
         static_cast<hip_bfloat16*>(residual_out.data), static_cast<const hip_bfloat16*>(norm.data),
         eps, static_cast<hip_bfloat16*>(normalized.data), image_planes(image, completion),
         hidden.ne[1]);
+    HIP_CHECK(hipGetLastError());
+}
+
+void qwen4_conv_prepare_launch(const Tensor& hidden, const Tensor& base, const Tensor& projection,
+                               Tensor& prepared, Tensor& dynamic, hipStream_t stream) {
+    qwen4_conv_kernel<true, false><<<hidden.ne[1] * hidden.ne[2], kQ4Vectors, 0, stream>>>(
+        static_cast<const hip_bfloat16*>(hidden.data), static_cast<const hip_bfloat16*>(base.data),
+        static_cast<const hip_bfloat16*>(projection.data), static_cast<hip_bfloat16*>(prepared.data),
+        static_cast<hip_bfloat16*>(dynamic.data), nullptr, 0, nullptr, hidden.ne[1]);
+    HIP_CHECK(hipGetLastError());
+}
+
+void qwen4_conv_finish_launch(const Tensor& hidden, const Tensor& base, const Tensor& dynamic,
+                              Tensor& residual, const Tensor* norm, float eps, Tensor* normalized,
+                              hipStream_t stream) {
+    const int columns = hidden.ne[1] * hidden.ne[2];
+    if (norm != nullptr) {
+        qwen4_conv_kernel<false, true><<<columns, kQ4Vectors, 0, stream>>>(
+            static_cast<const hip_bfloat16*>(hidden.data), static_cast<const hip_bfloat16*>(base.data),
+            static_cast<const hip_bfloat16*>(dynamic.data), static_cast<hip_bfloat16*>(residual.data),
+            nullptr, static_cast<const hip_bfloat16*>(norm->data), eps,
+            static_cast<hip_bfloat16*>(normalized->data), hidden.ne[1]);
+    } else {
+        qwen4_conv_kernel<false, false><<<columns, kQ4Vectors, 0, stream>>>(
+            static_cast<const hip_bfloat16*>(hidden.data), static_cast<const hip_bfloat16*>(base.data),
+            static_cast<const hip_bfloat16*>(dynamic.data), static_cast<hip_bfloat16*>(residual.data),
+            nullptr, nullptr, 0, nullptr, hidden.ne[1]);
+    }
     HIP_CHECK(hipGetLastError());
 }
 

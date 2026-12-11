@@ -2,6 +2,7 @@
 #include "ops/r9700/dflash/dflash2_path_select_launch.h"
 
 #include "ops/r9700/dflash/dflash2_path_select_kernels.h"
+#include "ops/r9700/dflash/qwen4_dflash_topk.h"
 #include "core/device.h"
 
 #include <cstdint>
@@ -18,6 +19,16 @@ void dflash2_column_topk_launch(const Tensor& logits, float* cand_val, int* cand
         logit_token_ids != nullptr ? static_cast<const std::int32_t*>(logit_token_ids->data)
                                    : nullptr,
         vocab, columns);
+    HIP_CHECK(hipGetLastError());
+}
+
+void qwen4_dflash2_column_topk_launch(const Tensor& logits, unsigned* partial,
+                                     float* cand_val, int* cand_idx, hipStream_t stream) {
+    const int columns = logits.ne[1] * logits.ne[2];
+    qwen4_topk_split<<<dim3(kQwen4TopkSplits, columns), kQwen4TopkThreads, 0, stream>>>(
+        static_cast<const std::uint16_t*>(logits.data), partial);
+    HIP_CHECK(hipGetLastError());
+    qwen4_topk_merge<<<columns, kQwen4TopkThreads, 0, stream>>>(partial, cand_val, cand_idx);
     HIP_CHECK(hipGetLastError());
 }
 

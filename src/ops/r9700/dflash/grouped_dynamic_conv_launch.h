@@ -25,4 +25,10 @@ void grouped_dynamic_conv_finish_normalized_launch(
     Tensor& normalized, const r9700::linear::A8G64ActivationWorkspace* image,
     std::uint32_t* completion, hipStream_t stream);
 
+void qwen4_conv_prepare_launch(const Tensor& hidden, const Tensor& base, const Tensor& projection,
+                               Tensor& prepared, Tensor& dynamic, hipStream_t stream);
+void qwen4_conv_finish_launch(const Tensor& hidden, const Tensor& base, const Tensor& dynamic,
+                              Tensor& residual, const Tensor* norm, float eps, Tensor* normalized,
+                              hipStream_t stream);
+
 } // namespace ninfer::ops::detail

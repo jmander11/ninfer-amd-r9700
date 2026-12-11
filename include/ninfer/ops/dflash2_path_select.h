@@ -14,6 +14,12 @@ namespace ninfer::ops {
 
 inline constexpr std::int32_t kDflash2PathSelectTopK          = 16;
 inline constexpr std::int32_t kDflash2PathSelectRank          = 256;
+// Qwen4 chain selection also admits D=2048 with a block-scaled NVFP4
+// hidden projection [256,2048]; its codebooks remain BF16.
+[[nodiscard]] std::size_t dflash2_path_select_workspace_capacity_bytes(
+    QType qtype, std::int32_t hidden, std::int32_t min_tokens, std::int32_t max_tokens,
+    std::int32_t batch);
+
 inline constexpr std::int32_t kDflash2PathSelectHidden        = 5120;
 inline constexpr std::int32_t kDflash2PathSelectCodebookRows  = 248320;
 inline constexpr std::int32_t kDflash2PathSelectShortlistRows = 131072;
@@ -29,12 +35,12 @@ inline constexpr std::int32_t kDflash2VerifyWidth                   = 12;
  * Op: dflash2_path_select
  *
  * Math / indexing:
- *   For each column (t,b), let rows[0..15] be the unsorted top-16 logit rows of logits[:,t,b]:
- *   the 16 largest represented logits, with lower row index winning logit ties.
+ *   For each column (t,b), let rows[0..15] be the top-16 eligible logit rows, in descending
+ *   represented logit order with lower row index first on ties.
  *   candidates[c] = logit_token_ids[rows[c]] when logit_token_ids is non-null, else rows[c].
  *   unary[c] = logits[rows[c], t, b]. Project the hidden state
  *
- *     h[r,t,b] = sum_{k=0}^{5119} W_h[r,k] * hidden[k,t,b],   r in [0,256).
+ *     h[r,t,b] = sum_{k=0}^{D-1} W_h[r,k] * hidden[k,t,b],   r in [0,256).
  *
  *   prev[-1,b] = anchors[b]. Anchors are vocabulary ids (not shortlist rows). For t = 0..T-1
  *   and each candidate c,
@@ -56,7 +62,8 @@ inline constexpr std::int32_t kDflash2VerifyWidth                   = 12;
  *   keyed by the round's first position and the hop so a later round never reuses a draft
  *   uniform.
  *
- *   Then prev[t,b] = path[t,b]. Candidate order does not affect the selected token.
+ *   Then prev[t,b] = path[t,b]. Greedy is independent of shortlist order; the inverse CDF
+ *   traverses the shortlist in rank order, which is significant for a seeded pick.
  *   An internal force_greedy call may override temperature for an intermediate refinement pass.
  *   When selector_ids / selector_q are non-null they receive the 16 candidate token ids and
  *   the proposal distribution q: one-hot at a greedy pick, else the 16-way softmax the draft
@@ -65,25 +72,24 @@ inline constexpr std::int32_t kDflash2VerifyWidth                   = 12;
  *   Null selectors imply one-hot at path[t,b].
  *
  * Logical shapes:
- *   logits is contiguous BF16 [V,T] or [V,T,B] with V>=16. hidden is contiguous BF16 [5120,T] or
- *   [5120,T,B]. pred_code and succ_code are contiguous BF16 [256, codebook_rows] (rank fastest).
- *   When logit_token_ids is null, codebook_rows >= V (identity: logit row is the token id).
- *   When logit_token_ids is non-null it is contiguous I32 [V] mapping each logit row to a token
- *   id; codebook_rows >= 248320 and is not required to be >= V. Product uses codebook_rows=248320
- *   and V in {131072, 248320}. anchors and logical_positions are contiguous I32 [B], or scalars
+ *   logits is contiguous BF16 [V,T,B], hidden is contiguous BF16 [D,T,B]. Predecessor and
+ *   successor codebooks are contiguous token-indexed BF16 [256, codebook_rows] (rank fastest).
+ *   Qwen4 (D=2048) reads a 16-byte-aligned BF16 head panel with V=248320,
+ *   codebook_rows >= 248320, and identity token rows. Only IDs [0,248077) are eligible:
+ *   mask token 248077 and subsequent padding are excluded.
+ *   For 27B (D=5120), V>=16 and every row is eligible. With non-null logit_token_ids, that I32
+ *   [V] maps rows to tokens and codebook_rows >= 248320. With identity rows, codebook_rows must
+ *   cover the full candidate domain. anchors and logical_positions are contiguous I32 [B], or scalars
  *   for B=1. logical_positions[b] is the current anchor position. path is contiguous I32 [T] or
  *   [T,B]. selector_ids is contiguous I32 [16,T] or [16,T,B] and
  *   selector_q is contiguous FP32 of the same shape; both null or both non-null. Every anchor
  *   and every selected token id is in [0, codebook_rows).
- *   T is any positive value at B=1; B=2..12 admits T=1..16.
  *
  * Supported domain:
- *   Projection preserves each sequence's C=1 Linear arithmetic route, independent of B.
- *   hidden_projection is BF16_CTRL Contiguous [256,5120], or a Linear-registered
- *   W8G32_F16S RowSplit or Q4G64_F16S Q4N16K16 problem of that logical shape. Quantized routes
- *   call ops::linear with the caller-owned workspace.
- *
- *   pred_code and succ_code are contiguous BF16 [256, codebook_rows] (rank fastest).
+ *   Qwen4: T=1..7 at B=1..12, NVFP4 [256,2048] blockscale-k16-m128x4-v1 projection.
+ *   27B: any positive T at B=1; T=1..16 at B=2..12. The [256,5120] projection is BF16_CTRL
+ *   Contiguous, W8G32_F16S RowSplit, or Q4G64_F16S Q4N16K16. It preserves each sequence's
+ *   C=1 Linear arithmetic route, independent of B.
  *
  * Numeric:
  *   Top-k and greedy path ids are exact functions of the represented BF16 logits/scores. The
@@ -98,7 +104,8 @@ inline constexpr std::int32_t kDflash2VerifyWidth                   = 12;
  *
  * Workspace:
  *   Caller-owned transient storage sized by dflash2_path_select_workspace_capacity_bytes() holds
- *   the [256,T*B] hidden projection, per-column top-16 scratch, and any Linear child scratch.
+ *   the [256,T*B] projection, per-column top-16 scratch (including split partials on Qwen4),
+ *   and any Linear child scratch.
  */
 [[nodiscard]] std::size_t dflash2_path_select_workspace_capacity_bytes(QType qtype,
                                                                        std::int32_t min_tokens,

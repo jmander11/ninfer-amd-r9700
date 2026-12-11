@@ -62,4 +62,19 @@ void swa(const Tensor& q, const Tensor& query_k, const Tensor& query_v, const Te
                                                        std::int32_t max_tokens,
                                                        std::int32_t batch_size);
 
+// Causal D=128, Hq=16, Hkv=2 (Qwen4). The cyclic window is 2048;
+// a live column t sees the committed positions >= max(0,L+t-2047)
+// and only temporary keys in [0,t]. The block width is 1..8, B=1..12,
+// and max_context<=1048576. BF16 input planes must be 16-byte aligned.
+// The rest of the tensor and execution-envelope contract above applies.
+void causal_swa(const Tensor& q, const Tensor& query_k, const Tensor& query_v,
+                const Tensor& positions, const Tensor& valid_columns, const Tensor& lanes,
+                float scale, const CyclicKVCacheLayerView& context,
+                SwaContextExecutionEnvelope envelope, WorkspaceArena& workspace, Tensor& out,
+                hipStream_t stream);
+
+[[nodiscard]] std::size_t causal_swa_workspace_capacity_bytes(
+    SwaContextExecutionEnvelope envelope, std::int32_t min_tokens, std::int32_t max_tokens,
+    std::int32_t batch_size);
+
 } // namespace ninfer::ops

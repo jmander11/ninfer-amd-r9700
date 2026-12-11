@@ -46,9 +46,9 @@ void validate_profile(SwaContextExecutionEnvelope envelope, std::int32_t min_tok
     }
 }
 
-void validate_context(const CyclicKVCacheLayerView& context) {
-    if (context.num_kv_heads != kKvHeads || context.head_dim != kHeadDim ||
-        (context.capacity != 2048 && context.capacity != 4096) ||
+void validate_context(const CyclicKVCacheLayerView& context, int kv_heads) {
+    if (context.num_kv_heads != kv_heads || context.head_dim != kHeadDim ||
+        (context.capacity != 2048 && (kv_heads == 2 || context.capacity != 4096)) ||
         context.padded_capacity < context.capacity || context.lane_capacity < 1 ||
         context.padded_capacity >
             static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
@@ -57,18 +57,18 @@ void validate_context(const CyclicKVCacheLayerView& context) {
     const auto padded = static_cast<std::int32_t>(context.padded_capacity);
     require_tensor(context.k, DType::BF16, "context K");
     require_tensor(context.v, DType::BF16, "context V");
-    require_shape(context.k, kHeadDim, padded, kKvHeads, context.lane_capacity, "context K");
-    require_shape(context.v, kHeadDim, padded, kKvHeads, context.lane_capacity, "context V");
+    require_shape(context.k, kHeadDim, padded, kv_heads, context.lane_capacity, "context K");
+    require_shape(context.v, kHeadDim, padded, kv_heads, context.lane_capacity, "context V");
 }
 
 detail::SwaLaunchPlan resolve_plan(SwaContextExecutionEnvelope envelope, std::int32_t tokens,
-                                   std::int32_t batch) {
+                                   std::int32_t batch, bool causal = false) {
     // Long windows always split, at every compact-batch width: at 56-64 columns (C8 K6/K7) the
     // direct kernel took 3.2-3.3 ms against 0.36 ms split (4096-token windows, swa_qual).
     const std::int32_t columns = tokens * batch;
     if (envelope.max_context <= kDirectContextLimit) { return {.direct = true, .splits = 1}; }
     std::int32_t splits       = 1;
-    const std::int32_t target = (96 + columns - 1) / columns;
+    const std::int32_t target = causal ? (64 + batch - 1) / batch : (96 + columns - 1) / columns;
     while (splits < target && splits < kMaximumSplits) splits *= 2;
     return {.direct = false, .splits = splits};
 }
@@ -81,12 +81,13 @@ struct PartialWorkspace {
 
 template <class Allocator>
 PartialWorkspace allocate_workspace(Allocator& workspace, std::int32_t tokens, std::int32_t batch,
-                                    detail::SwaLaunchPlan plan) {
+                                    detail::SwaLaunchPlan plan, int q_heads = kQHeads) {
     if (plan.direct) return {};
     return {
-        workspace.alloc(DType::BF16, {kHeadDim, kQHeads, tokens, plan.splits * batch}),
-        workspace.alloc(DType::FP32, {kQHeads, tokens, plan.splits * batch}),
-        workspace.alloc(DType::FP32, {kQHeads, tokens, plan.splits * batch}),
+        workspace.alloc(q_heads == 16 ? DType::FP32 : DType::BF16,
+                        {kHeadDim, q_heads, tokens, plan.splits * batch}),
+        workspace.alloc(DType::FP32, {q_heads, tokens, plan.splits * batch}),
+        workspace.alloc(DType::FP32, {q_heads, tokens, plan.splits * batch}),
     };
 }
 
@@ -106,7 +107,8 @@ std::size_t swa_workspace_capacity_bytes(SwaContextExecutionEnvelope envelope,
     return capacity;
 }
 
-void swa(const Tensor& q, const Tensor& query_k, const Tensor& query_v, const Tensor& positions,
+namespace {
+void run_swa(bool causal, const Tensor& q, const Tensor& query_k, const Tensor& query_v, const Tensor& positions,
          const Tensor& valid_columns, const Tensor& lanes, float scale,
          const CyclicKVCacheLayerView& context, SwaContextExecutionEnvelope envelope,
          WorkspaceArena& workspace, Tensor& out, hipStream_t stream) {
@@ -120,14 +122,32 @@ void swa(const Tensor& q, const Tensor& query_k, const Tensor& query_v, const Te
     require_tensor(valid_columns, DType::I32, "valid columns");
     require_tensor(lanes, DType::I32, "lanes");
     require_tensor(out, DType::BF16, "output");
-    require_shape(q, kHeadDim, kQHeads, tokens, batch, "q");
-    require_shape(query_k, kHeadDim, kKvHeads, tokens, batch, "query K");
-    require_shape(query_v, kHeadDim, kKvHeads, tokens, batch, "query V");
+    const int q_heads = causal ? 16 : kQHeads;
+    const int kv_heads = causal ? 2 : kKvHeads;
+    if (causal && tokens > 8) throw std::invalid_argument("causal_swa: W must be 1..8");
+    require_shape(q, kHeadDim, q_heads, tokens, batch, "q");
+    require_shape(query_k, kHeadDim, kv_heads, tokens, batch, "query K");
+    require_shape(query_v, kHeadDim, kv_heads, tokens, batch, "query V");
     require_shape(positions, tokens, batch, 1, 1, "positions");
     require_shape(valid_columns, batch, 1, 1, 1, "valid columns");
     require_shape(lanes, batch, 1, 1, 1, "lanes");
-    require_shape(out, kHeadDim, kQHeads, tokens, batch, "output");
-    validate_context(context);
+    require_shape(out, kHeadDim, q_heads, tokens, batch, "output");
+    validate_context(context, kv_heads);
+    if (causal) {
+        if (context.lane_capacity < batch || context.lane_capacity > 12 ||
+            envelope.max_context > 1048576U) {
+            throw std::invalid_argument("causal_swa: invalid Qwen4 execution envelope");
+        }
+        const auto output = reinterpret_cast<std::uintptr_t>(out.data);
+        for (const auto* operand : {&q, &query_k, &query_v, &positions, &valid_columns,
+                                    &lanes, &context.k, &context.v}) {
+            const auto input = reinterpret_cast<std::uintptr_t>(operand->data);
+            if (operand->dtype == DType::BF16 && input % 16 != 0)
+                throw std::invalid_argument("causal_swa: BF16 input is not 16-byte aligned");
+            if (input <= output ? output - input < operand->bytes() : input - output < out.bytes())
+                throw std::invalid_argument("causal_swa: output overlaps input");
+        }
+    }
     if (!std::isfinite(scale) || std::abs(scale - kExpectedScale) > 1.0e-7F) {
         throw std::invalid_argument("swa: scale must be 1/sqrt(128)");
     }
@@ -137,11 +157,46 @@ void swa(const Tensor& q, const Tensor& query_k, const Tensor& query_v, const Te
         throw std::invalid_argument("swa: output aliases an input");
     }
 
-    const detail::SwaLaunchPlan plan = resolve_plan(envelope, tokens, batch);
+    const detail::SwaLaunchPlan plan = resolve_plan(envelope, tokens, batch, causal);
     auto scope                       = workspace.scope();
-    const PartialWorkspace partial   = allocate_workspace(workspace, tokens, batch, plan);
+    const PartialWorkspace partial   = allocate_workspace(workspace, tokens, batch, plan, q_heads);
     detail::swa_launch(q, query_k, query_v, positions, valid_columns, lanes, scale, context,
                        envelope, plan, partial.acc, partial.m, partial.l, out, stream);
+}
+
+} // namespace
+
+std::size_t causal_swa_workspace_capacity_bytes(SwaContextExecutionEnvelope envelope,
+                                               std::int32_t min_tokens, std::int32_t max_tokens,
+                                               std::int32_t batch_size) {
+    validate_profile(envelope, min_tokens, max_tokens, batch_size);
+    if (max_tokens > 8 || envelope.max_context > 1048576U)
+        throw std::invalid_argument("causal_swa: invalid Qwen4 execution envelope");
+    std::size_t capacity = 0;
+    for (int b = 1; b <= batch_size; ++b) {
+        WorkspaceLayoutBuilder layout;
+        (void)allocate_workspace(layout, max_tokens, b, resolve_plan(envelope, max_tokens, b, true),
+                                 16);
+        capacity = std::max(capacity, layout.peak_bytes(1));
+    }
+    return capacity;
+}
+
+void swa(const Tensor& q, const Tensor& query_k, const Tensor& query_v, const Tensor& positions,
+         const Tensor& valid_columns, const Tensor& lanes, float scale,
+         const CyclicKVCacheLayerView& context, SwaContextExecutionEnvelope envelope,
+         WorkspaceArena& workspace, Tensor& out, hipStream_t stream) {
+    run_swa(false, q, query_k, query_v, positions, valid_columns, lanes, scale, context, envelope,
+            workspace, out, stream);
+}
+
+void causal_swa(const Tensor& q, const Tensor& query_k, const Tensor& query_v,
+                const Tensor& positions, const Tensor& valid_columns, const Tensor& lanes,
+                float scale, const CyclicKVCacheLayerView& context,
+                SwaContextExecutionEnvelope envelope, WorkspaceArena& workspace, Tensor& out,
+                hipStream_t stream) {
+    run_swa(true, q, query_k, query_v, positions, valid_columns, lanes, scale, context, envelope,
+            workspace, out, stream);
 }
 
 } // namespace ninfer::ops

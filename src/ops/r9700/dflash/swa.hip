@@ -6,16 +6,14 @@
 #include <hip/hip_runtime.h>
 
 #include <cstdint>
+#include <type_traits>
 
 namespace ninfer::ops::detail {
 namespace {
 
 constexpr int kHeadDim = 128;
-constexpr int kQHeads  = 32;
-constexpr int kKvHeads = 8;
-constexpr int kGroup   = 4;
 constexpr int kWave    = 32;
-constexpr int kBlock   = kGroup * kWave;
+constexpr int kBlock   = 4 * kWave;
 
 __device__ __forceinline__ float wave_sum(float value) {
 #pragma unroll
@@ -47,7 +45,8 @@ __device__ __forceinline__ void consume_key(const float (&query)[4], const hip_b
     maximum = next_maximum;
 }
 
-__global__ __launch_bounds__(kBlock, 2) void swa_direct_kernel(
+template <bool Causal>
+__global__ __launch_bounds__(Causal ? 256 : kBlock, 2) void swa_direct_kernel(
     const hip_bfloat16* __restrict__ q, const hip_bfloat16* __restrict__ query_k,
     const hip_bfloat16* __restrict__ query_v, const std::int32_t* __restrict__ positions,
     const std::int32_t* __restrict__ valid_columns, const std::int32_t* __restrict__ lanes,
@@ -59,6 +58,9 @@ __global__ __launch_bounds__(kBlock, 2) void swa_direct_kernel(
     const int batch   = static_cast<int>(blockIdx.z);
     const int wave    = static_cast<int>(threadIdx.x) / kWave;
     const int lane    = static_cast<int>(threadIdx.x) & (kWave - 1);
+    constexpr int kGroup = Causal ? 8 : 4;
+    constexpr int kQHeads = Causal ? 16 : 32;
+    constexpr int kKvHeads = Causal ? 2 : 8;
     const int q_head  = kv_head * kGroup + wave;
     const std::int64_t q_base =
         static_cast<std::int64_t>(kHeadDim) * (q_head + kQHeads * (token + tokens * batch));
@@ -96,7 +98,8 @@ __global__ __launch_bounds__(kBlock, 2) void swa_direct_kernel(
         consume_key(query, context_k + key_base, context_v + key_base, scale, maximum, denominator,
                     accumulator);
     }
-    for (int key_token = 0; key_token < valid; ++key_token) {
+    const int block_keys = Causal ? token + 1 : valid;
+    for (int key_token = 0; key_token < block_keys; ++key_token) {
         const std::int64_t key_base = static_cast<std::int64_t>(kHeadDim) *
                                       (kv_head + kKvHeads * (key_token + tokens * batch));
         consume_key(query, query_k + key_base, query_v + key_base, scale, maximum, denominator,
@@ -109,17 +112,19 @@ __global__ __launch_bounds__(kBlock, 2) void swa_direct_kernel(
     }
 }
 
+template <int QueryHeads>
 __device__ __forceinline__ std::int64_t partial_index(int d, int q_head, int token, int split,
                                                       int batch, int tokens, int splits) {
     return static_cast<std::int64_t>(d) +
            static_cast<std::int64_t>(kHeadDim) *
-               (q_head + kQHeads * (token + tokens * (split + splits * batch)));
+               (q_head + QueryHeads * (token + tokens * (split + splits * batch)));
 }
 
+template <int QueryHeads>
 __device__ __forceinline__ std::int64_t statistic_index(int q_head, int token, int split, int batch,
                                                         int tokens, int splits) {
     return q_head +
-           static_cast<std::int64_t>(kQHeads) * (token + tokens * (split + splits * batch));
+           static_cast<std::int64_t>(QueryHeads) * (token + tokens * (split + splits * batch));
 }
 
 // Split-context partials with BF16 WMMA. One CTA per (KV head, split, batch) and one wave per
@@ -127,8 +132,10 @@ __device__ __forceinline__ std::int64_t statistic_index(int q_head, int token, i
 // context K/V block is read once per KV head instead of once per token and query head. For each
 // 16-key block, S^T = K Q^T (eight BF16 WMMAs over the head dimension, keys straight from the
 // cyclic cache) leaves each lane's eight scores of its query row in the A layout of P; the online
-// Softmax runs in the log2 domain and O += P V (BF16 probabilities, BF16 V staged transposed in
-// LDS, FP32 accumulation). Each row masks keys outside its own sliding window; the CTA covers the
+// Softmax runs in the log2 domain and O += P V (BF16 V staged transposed in LDS). Qwen4 uses
+// two BF16 terms for P and keeps the partial numerator FP32 through the split merge: truncating
+// P and the partials to BF16 amplified drift through the drafter's repeated conv/RMS layers.
+// The 27B route keeps its original single BF16 term and BF16 partials. The CTA covers the
 // union of the rows' windows split evenly, and the last split also consumes the query block's own
 // keys. Partials keep the reduce kernel's layout.
 using SwaBf16x8               = short __attribute__((ext_vector_type(8)));
@@ -141,14 +148,21 @@ __device__ __forceinline__ std::uint16_t swa_bf16_bits(float value) {
     return static_cast<hip_bfloat16>(value).data;
 }
 
+template <bool Causal>
+using SwaPartial = std::conditional_t<Causal, float, hip_bfloat16>;
+
+template <bool Causal>
 __global__ __launch_bounds__(kSwaWmmaThreads) void swa_partial_kernel(
     const hip_bfloat16* __restrict__ q, const hip_bfloat16* __restrict__ query_k,
     const hip_bfloat16* __restrict__ query_v, const std::int32_t* __restrict__ positions,
     const std::int32_t* __restrict__ valid_columns, const std::int32_t* __restrict__ lanes,
     const hip_bfloat16* __restrict__ context_k, const hip_bfloat16* __restrict__ context_v,
-    hip_bfloat16* __restrict__ partial_acc, float* __restrict__ partial_m,
+    SwaPartial<Causal>* __restrict__ partial_acc, float* __restrict__ partial_m,
     float* __restrict__ partial_l, int tokens, int padded_capacity, int window, int lane_capacity,
     int minimum_context, int maximum_context, int splits, float scale) {
+    constexpr int kGroup = Causal ? 8 : 4;
+    constexpr int kQHeads = Causal ? 16 : 32;
+    constexpr int kKvHeads = Causal ? 2 : 8;
     __shared__ std::uint16_t staged_values[kHeadDim * kSwaValuePitch];
     const int kv_head = static_cast<int>(blockIdx.x);
     const int split   = static_cast<int>(blockIdx.y);
@@ -251,15 +265,20 @@ __global__ __launch_bounds__(kSwaWmmaThreads) void swa_partial_kernel(
         const float rescale = raise ? __builtin_amdgcn_exp2f(reference - next) : 1.0F;
         const float origin  = next == -INFINITY ? 0.0F : next;
         if (raise) denominator *= rescale;
-        SwaBf16x8 probabilities;
+        SwaBf16x8 probabilities, correction;
 #pragma unroll
         for (int item = 0; item < 8; ++item) {
             const float probability =
                 __builtin_amdgcn_exp2f(__builtin_fmaf(scores[item], scale_log2, -origin));
             const std::uint16_t bits = swa_bf16_bits(probability);
             probabilities[item]      = static_cast<short>(bits);
-            // The denominator sums the represented BF16 probabilities, like the numerator.
-            denominator += __uint_as_float(static_cast<std::uint32_t>(bits) << 16);
+            const float rounded = __uint_as_float(static_cast<std::uint32_t>(bits) << 16);
+            if constexpr (Causal) {
+                correction[item] = static_cast<short>(swa_bf16_bits(probability - rounded));
+                denominator += probability;
+            } else {
+                denominator += rounded;
+            }
         }
         if (__builtin_amdgcn_ballot_w32(raise) != 0U) {
             float row_rescale[8];
@@ -278,6 +297,9 @@ __global__ __launch_bounds__(kSwaWmmaThreads) void swa_partial_kernel(
                 &staged_values[(tile * 16 + axis) * kSwaValuePitch + half * 8]);
             numerator[tile] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(
                 probabilities, values, numerator[tile]);
+            if constexpr (Causal)
+                numerator[tile] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(
+                    correction, values, numerator[tile]);
         }
     };
     // Context blocks of this split. Key rows and value rows share the slot address.
@@ -306,7 +328,7 @@ __global__ __launch_bounds__(kSwaWmmaThreads) void swa_partial_kernel(
                                           (kv_head + kKvHeads * (key + tokens * batch));
                 return (values ? query_v : query_k) + base;
             },
-            [&](int key) { return key < valid; }, true);
+            [&](int key) { return key < valid && (!Causal || key <= token); }, true);
     }
     if (!wave_active) return;
     const float row_denominator = denominator + __shfl_xor(denominator, 16, 32);
@@ -319,19 +341,20 @@ __global__ __launch_bounds__(kSwaWmmaThreads) void swa_partial_kernel(
         const int out_head = kv_head * kGroup + out_row % kGroup;
 #pragma unroll
         for (int tile = 0; tile < kHeadDim / 16; ++tile)
-            partial_acc[partial_index(tile * 16 + axis, out_head, out_token, split, batch, tokens,
-                                      splits)] = hip_bfloat16(numerator[tile][item]);
+            partial_acc[partial_index<kQHeads>(tile * 16 + axis, out_head, out_token, split, batch, tokens,
+                                      splits)] = static_cast<SwaPartial<Causal>>(numerator[tile][item]);
     }
     if (half == 0 && row_exists) {
-        const std::int64_t stats = statistic_index(q_head, token, split, batch, tokens, splits);
+        const std::int64_t stats = statistic_index<kQHeads>(q_head, token, split, batch, tokens, splits);
         // The reduce kernel merges natural-exponent maxima.
         partial_m[stats] = reference == -INFINITY ? -INFINITY : reference / 1.4426950408889634F;
         partial_l[stats] = row_active ? row_denominator : 0.0F;
     }
 }
 
+template <int kQHeads, typename Partial>
 __global__ __launch_bounds__(kHeadDim, 2) void swa_reduce_kernel(
-    const hip_bfloat16* __restrict__ partial_acc, const float* __restrict__ partial_m,
+    const Partial* __restrict__ partial_acc, const float* __restrict__ partial_m,
     const float* __restrict__ partial_l, const std::int32_t* __restrict__ valid_columns,
     hip_bfloat16* __restrict__ output, int tokens, int splits) {
     const int q_head = static_cast<int>(blockIdx.x);
@@ -348,34 +371,35 @@ __global__ __launch_bounds__(kHeadDim, 2) void swa_reduce_kernel(
     float maximum = -INFINITY;
     for (int split = 0; split < splits; ++split) {
         maximum =
-            fmaxf(maximum, partial_m[statistic_index(q_head, token, split, batch, tokens, splits)]);
+            fmaxf(maximum, partial_m[statistic_index<kQHeads>(q_head, token, split, batch, tokens, splits)]);
     }
     float denominator = 0.0F;
     float numerator   = 0.0F;
     for (int split = 0; split < splits; ++split) {
-        const std::int64_t stats = statistic_index(q_head, token, split, batch, tokens, splits);
+        const std::int64_t stats = statistic_index<kQHeads>(q_head, token, split, batch, tokens, splits);
         const float local_m      = partial_m[stats];
         const float factor       = isinf(local_m) ? 0.0F : expf(local_m - maximum);
         denominator += factor * partial_l[stats];
         numerator +=
             factor *
             static_cast<float>(
-                partial_acc[partial_index(d, q_head, token, split, batch, tokens, splits)]);
+                partial_acc[partial_index<kQHeads>(d, q_head, token, split, batch, tokens, splits)]);
     }
     output[output_index] = hip_bfloat16(denominator > 0.0F ? numerator / denominator : 0.0F);
 }
 
-} // namespace
-
-void swa_launch(const Tensor& q, const Tensor& query_k, const Tensor& query_v,
+template <bool Causal>
+void launch(const Tensor& q, const Tensor& query_k, const Tensor& query_v,
                 const Tensor& positions, const Tensor& valid_columns, const Tensor& lanes,
                 float scale, const CyclicKVCacheLayerView& context,
                 SwaContextExecutionEnvelope envelope, SwaLaunchPlan plan, const Tensor& partial_acc,
                 const Tensor& partial_m, const Tensor& partial_l, Tensor& out, hipStream_t stream) {
+    constexpr int kKvHeads = Causal ? 2 : 8;
+    constexpr int kQHeads = Causal ? 16 : 32;
     const dim3 grid(kKvHeads, static_cast<unsigned int>(q.ne[2]),
                     static_cast<unsigned int>(q.ne[3]));
     if (plan.direct) {
-        swa_direct_kernel<<<grid, kBlock, 0, stream>>>(
+        swa_direct_kernel<Causal><<<grid, Causal ? 256 : kBlock, 0, stream>>>(
             static_cast<const hip_bfloat16*>(q.data),
             static_cast<const hip_bfloat16*>(query_k.data),
             static_cast<const hip_bfloat16*>(query_v.data),
@@ -393,7 +417,7 @@ void swa_launch(const Tensor& q, const Tensor& query_k, const Tensor& query_v,
 
     const dim3 partial_grid(kKvHeads, static_cast<unsigned int>(plan.splits),
                             static_cast<unsigned int>(q.ne[3]));
-    swa_partial_kernel<<<partial_grid, kSwaWmmaThreads, 0, stream>>>(
+    swa_partial_kernel<Causal><<<partial_grid, kSwaWmmaThreads, 0, stream>>>(
         static_cast<const hip_bfloat16*>(q.data), static_cast<const hip_bfloat16*>(query_k.data),
         static_cast<const hip_bfloat16*>(query_v.data),
         static_cast<const std::int32_t*>(positions.data),
@@ -401,7 +425,7 @@ void swa_launch(const Tensor& q, const Tensor& query_k, const Tensor& query_v,
         static_cast<const std::int32_t*>(lanes.data),
         static_cast<const hip_bfloat16*>(context.k.data),
         static_cast<const hip_bfloat16*>(context.v.data),
-        static_cast<hip_bfloat16*>(partial_acc.data), static_cast<float*>(partial_m.data),
+        static_cast<SwaPartial<Causal>*>(partial_acc.data), static_cast<float*>(partial_m.data),
         static_cast<float*>(partial_l.data), q.ne[2], static_cast<int>(context.padded_capacity),
         static_cast<int>(context.capacity), context.lane_capacity,
         static_cast<int>(envelope.min_context), static_cast<int>(envelope.max_context), plan.splits,
@@ -409,12 +433,24 @@ void swa_launch(const Tensor& q, const Tensor& query_k, const Tensor& query_v,
     HIP_CHECK(hipGetLastError());
     const dim3 reduce_grid(kQHeads, static_cast<unsigned int>(q.ne[2]),
                            static_cast<unsigned int>(q.ne[3]));
-    swa_reduce_kernel<<<reduce_grid, kHeadDim, 0, stream>>>(
-        static_cast<const hip_bfloat16*>(partial_acc.data),
+    swa_reduce_kernel<kQHeads, SwaPartial<Causal>><<<reduce_grid, kHeadDim, 0, stream>>>(
+        static_cast<const SwaPartial<Causal>*>(partial_acc.data),
         static_cast<const float*>(partial_m.data), static_cast<const float*>(partial_l.data),
         static_cast<const std::int32_t*>(valid_columns.data), static_cast<hip_bfloat16*>(out.data),
         q.ne[2], plan.splits);
     HIP_CHECK(hipGetLastError());
+}
+
+} // namespace
+
+void swa_launch(const Tensor& q, const Tensor& query_k, const Tensor& query_v,
+                const Tensor& positions, const Tensor& valid_columns, const Tensor& lanes,
+                float scale, const CyclicKVCacheLayerView& context,
+                SwaContextExecutionEnvelope envelope, SwaLaunchPlan plan, const Tensor& partial_acc,
+                const Tensor& partial_m, const Tensor& partial_l, Tensor& out, hipStream_t stream) {
+    const auto run = q.ne[1] == 16 ? launch<true> : launch<false>;
+    run(q, query_k, query_v, positions, valid_columns, lanes, scale, context, envelope, plan,
+        partial_acc, partial_m, partial_l, out, stream);
 }
 
 } // namespace ninfer::ops::detail

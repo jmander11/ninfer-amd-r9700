@@ -171,6 +171,17 @@ if(NINFER_R9700_KV_VALUE_GROUP STREQUAL "16")
   set_tests_properties(ninfer_qwen4_qsa_attention_plan_test PROPERTIES LABELS "host")
 endif()
 
+ninfer_add_r9700_test(ninfer_r9700_qwen4_dflash_qual
+  SOURCES ops/test_qwen4_dflash.cpp
+  LIBRARIES ninfer_r9700_core)
+set_tests_properties(ninfer_r9700_qwen4_dflash_qual PROPERTIES
+  LABELS "r9700" RESOURCE_LOCK r9700_device TIMEOUT 180)
+
+add_executable(ninfer_r9700_qwen4_dflash_forward ops/test_qwen4_dflash_forward.cpp)
+ninfer_r9700_internal_includes(ninfer_r9700_qwen4_dflash_forward)
+target_link_libraries(ninfer_r9700_qwen4_dflash_forward PRIVATE
+  ninfer_qwen4_35b_a3b_bindings ninfer_artifact ninfer_r9700_core)
+
 ninfer_add_r9700_test(ninfer_qwen4_resident_plan_test
   SOURCES targets/qwen4_35b_a3b/test_resident_plan.cpp
   LIBRARIES ninfer_qwen4_resident_experts)
