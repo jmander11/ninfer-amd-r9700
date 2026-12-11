@@ -72,6 +72,15 @@ ninfer_add_r9700_test(ninfer_speculative_stats_test
 ninfer_add_r9700_test(ninfer_artifact_reader_test
   SOURCES test_ninfer_artifact_reader.cpp
   LIBRARIES ninfer_artifact)
+set_tests_properties(ninfer_artifact_reader_test PROPERTIES LABELS "host")
+ninfer_add_r9700_test(ninfer_qwen4_bind_real_test
+  SOURCES targets/qwen4_35b_a3b/test_bind_real.cpp
+  LIBRARIES ninfer_qwen4_35b_a3b_bindings)
+# The GPU test reads NINFER_QWEN4_35B_A3B_{WEIGHTS,DFLASH_WEIGHTS} from the environment.
+set_tests_properties(ninfer_qwen4_bind_real_test PROPERTIES
+  LABELS "r9700" RESOURCE_LOCK r9700_device SKIP_RETURN_CODE 77 TIMEOUT 180)
+add_test(NAME ninfer_qwen4_bind_host_test COMMAND ninfer_qwen4_bind_real_test --host-only)
+set_tests_properties(ninfer_qwen4_bind_host_test PROPERTIES LABELS "host")
 ninfer_add_r9700_test(ninfer_tensor_test
   SOURCES test_tensor.cpp
   LIBRARIES ninfer_r9700_core)

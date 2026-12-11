@@ -126,7 +126,10 @@ target_link_libraries(ninfer_artifact PUBLIC ninfer_r9700_core hip::host PRIVATE
 # inventories. It performs no runtime repacking: every matrix view points directly into artifact
 # storage.
 add_library(ninfer_r9700_target_bindings STATIC
-  targets/qwen3/impl/frontend/resources.cpp
+add_library(ninfer_qwen_frontend_resources STATIC targets/qwen3/impl/frontend/resources.cpp)
+ninfer_r9700_internal_includes(ninfer_qwen_frontend_resources)
+target_link_libraries(ninfer_qwen_frontend_resources PUBLIC ninfer_artifact)
+
   targets/qwen3/impl/vision/bindings.cpp
   targets/qwen3_8_27b/impl/package_identity.cpp
   targets/qwen3_8_27b/impl/load/bindings.cpp
@@ -136,10 +139,10 @@ if(NINFER_R9700_XATTENTION_QUALIFICATION)
     NINFER_R9700_XATTENTION_QUALIFICATION=1)
 endif()
 ninfer_r9700_internal_includes(ninfer_r9700_target_bindings)
-target_link_libraries(ninfer_r9700_target_bindings PUBLIC ninfer_artifact hip::host)
+target_link_libraries(ninfer_r9700_target_bindings PUBLIC
+  ninfer_artifact hip::host PRIVATE ninfer_qwen_frontend_resources)
 
-# CPU text/frontend support used by the one exact Qwen runtime. Keeping utf8proc in this closed
-# target avoids depending on the removed legacy Engine graph for tokenizer linkage.
+# CPU text/frontend support, including Unicode operations for the shared tokenizer.
 add_library(ninfer_r9700_text STATIC
   text/json_input.cpp
   text/json_schema.cpp
@@ -155,6 +158,15 @@ target_link_libraries(ninfer_r9700_text PRIVATE ninfer_token_grammar)
 find_package(PkgConfig REQUIRED)
 if(NINFER_BUILD_APPS)
   pkg_check_modules(NINFER_LIBCURL REQUIRED IMPORTED_TARGET libcurl)
+
+# Shared host tokenizer and digest; artifact validation does not need the 27B runtime.
+add_library(ninfer_qwen_tokenizer STATIC
+  targets/qwen3/impl/frontend/digest.cpp
+  targets/qwen3/impl/frontend/tokenizer.cpp)
+ninfer_r9700_internal_includes(ninfer_qwen_tokenizer)
+target_link_libraries(ninfer_qwen_tokenizer PRIVATE ninfer_r9700_text)
+
+add_subdirectory(targets/qwen4_35b_a3b)
 
   # Product-side acquisition owns paths, data URIs, and HTTP. Target/front-end code consumes only
   # already-owned bytes and cannot reach this library.
@@ -192,13 +204,11 @@ target_link_libraries(ninfer_media_decode PUBLIC PkgConfig::NINFER_FFMPEG)
 add_library(ninfer_r9700_qwen3_8_27b_runtime STATIC
   targets/qwen3_8_27b/impl/runtime.hip
   targets/qwen3/impl/frontend/chat_template.cpp
-  targets/qwen3/impl/frontend/digest.cpp
   targets/qwen3/impl/frontend/encoded_history_cache.cpp
   targets/qwen3/impl/frontend/frontend.cpp
   targets/qwen3/impl/frontend/generation_recovery.cpp
   targets/qwen3/impl/frontend/token_grammar.cpp
   targets/qwen3/impl/frontend/processor.cpp
-  targets/qwen3/impl/frontend/tokenizer.cpp
   targets/qwen3/impl/state/round_state.cpp
   targets/qwen3/impl/runtime/visual_scatter.cpp
   targets/qwen3/impl/runtime/token_masks.hip
@@ -231,6 +241,7 @@ add_executable(ninfer_r9700_runtime_planner_qual
 ninfer_r9700_internal_includes(ninfer_r9700_runtime_planner_qual)
 set_target_properties(ninfer_r9700_runtime_planner_qual PROPERTIES
   HIP_ARCHITECTURES gfx1201
+  ninfer_qwen_tokenizer
   LINKER_LANGUAGE HIP)
 target_link_libraries(ninfer_r9700_runtime_planner_qual PRIVATE
   "$<LINK_LIBRARY:WHOLE_ARCHIVE,ninfer_r9700_qwen3_8_27b_runtime>"

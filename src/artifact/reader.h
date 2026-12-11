@@ -29,6 +29,8 @@ enum class NumericFormat {
     W8G32_F16S,
     F8E4M3_ROW_F32S,
     LQ4,
+    E2M1G16_E4M3FN,
+    NVFP4,
 };
 
 enum class StorageLayout {
@@ -38,6 +40,8 @@ enum class StorageLayout {
     R9700Q4G64N16K16V1,
     R9700W8G32N16K16V1,
     R9700Lq4N16K64V1,
+    MoeExpertTilesV1,
+    BlockScaleK16M128x4V1,
 };
 
 enum class ResourceEncoding {
@@ -103,6 +107,25 @@ struct CodebookGeometry {
 
 CodebookGeometry r9700_lq4_geometry(std::span<const std::uint64_t> shape);
 
+struct ExpertTilesGeometry {
+    std::uint64_t gate_up_chunks;
+    std::uint64_t down_chunks;
+    std::uint64_t record_bytes;
+    std::uint64_t encoded_bytes;
+};
+
+ExpertTilesGeometry expert_tiles_geometry(std::span<const std::uint64_t> shape);
+
+struct BlockScaleGeometry {
+    std::uint64_t code_plane_bytes;
+    std::uint64_t scale_plane_offset;
+    std::uint64_t scale_plane_bytes;
+    std::uint64_t weight_divisor_offset;
+    std::uint64_t encoded_bytes;
+};
+
+BlockScaleGeometry block_scale_geometry(std::span<const std::uint64_t> shape);
+
 struct TensorDescriptor {
     std::string name;
     std::vector<std::uint64_t> shape;
@@ -153,6 +176,26 @@ class Reader {
 public:
     static constexpr std::size_t direct_io_alignment = 4096;
 
+    // An owned direct-I/O handle to the same open file, without keeping the mapping or
+    // directory alive. Reads use the same alignment and short-read contract as Reader.
+    class DirectFile {
+    public:
+        ~DirectFile();
+        DirectFile(DirectFile&& other) noexcept;
+        DirectFile(const DirectFile&)            = delete;
+        DirectFile& operator=(const DirectFile&) = delete;
+
+        std::size_t read_direct(std::uint64_t absolute_offset,
+                                std::span<std::byte> destination) const;
+
+    private:
+        friend class Reader;
+        explicit DirectFile(int fd) noexcept : fd_(fd) {}
+        int fd_;
+    };
+
+    [[nodiscard]] DirectFile retain_direct_file() const;
+
     explicit Reader(const std::filesystem::path& path);
     ~Reader();
 
@@ -165,9 +208,11 @@ public:
     const std::vector<ObjectDescriptor>& objects() const noexcept;
     const ObjectDescriptor* find(std::string_view name) const noexcept;
 
+    const std::filesystem::path& path() const noexcept;
     std::uint64_t file_bytes() const noexcept;
     // Stable digest of selected tensor descriptors and encoded bytes. Native tiled row ranges
-    // align to N16; file metadata, resources and unselected bytes are excluded.
+    // align to N16 and NVFP4 to N128; expert banks are whole-tensor only. File metadata,
+    // resources and unselected bytes are excluded.
     [[nodiscard]] std::string
     tensor_content_identity(std::span<const TensorContentSelection> selections) const;
     std::uint64_t payload_offset() const noexcept;

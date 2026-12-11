@@ -37,15 +37,17 @@ enum class QType : std::uint16_t {
     I32_CTRL        = 6,
     F8E4M3_ROW_F32S = 7,
     LQ4             = 8,
+    NVFP4           = 9,
 };
 
 enum class QuantLayout : std::uint16_t {
-    RowSplit   = 0,
-    Contiguous = 1,
-    RowScaled  = 2,
-    Q4N16K16   = 3,
-    W8N16K16   = 4,
-    Lq4N16K64  = 5,
+    RowSplit           = 0,
+    Contiguous         = 1,
+    RowScaled          = 2,
+    Q4N16K16           = 3,
+    W8N16K16           = 4,
+    Lq4N16K64          = 5,
+    BlockScaleK16M128x4 = 6,
 };
 
 struct Weight {
@@ -70,6 +72,8 @@ struct Weight {
     DType scale_dtype         = DType::FP32;
     std::int32_t scale_ne[4]  = {1, 1, 1, 1};
     std::int64_t scale_nb[4]  = {0, 0, 0, 0};
+    // NVFP4 only: divide the group-scaled value by this stored FP32 scalar.
+    float weight_scale_divisor = 0.0F;
 };
 
 } // namespace ninfer

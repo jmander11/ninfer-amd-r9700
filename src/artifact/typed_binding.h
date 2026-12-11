@@ -40,4 +40,10 @@ class MaterializedArtifact;
                                          std::int32_t rows, std::int32_t columns,
                                          StorageLayout layout);
 
+// Read the companion matrix's divisor and validate its scale words and padding before upload.
+[[nodiscard]] float nvfp4_weight_divisor(const Binder& binder, ObjectHandle handle);
+[[nodiscard]] Weight materialized_nvfp4_weight(const MaterializedArtifact& materialized,
+                                               ObjectHandle handle, std::int32_t rows,
+                                               std::int32_t columns, float weight_divisor);
+
 } // namespace ninfer::artifact

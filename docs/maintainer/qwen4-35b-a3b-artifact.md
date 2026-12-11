@@ -302,15 +302,22 @@ converter environment, inventory and byte summaries, timings, peak RSS and valid
 ## 9. Binding requirements
 
 The C++ binder requires the exact model and weights IDs and closes the inventory by name,
-format, layout and shape before allocation. Dense FP8 uses the existing FP32-scale view and
-requires the stored words to be exact widenings of nonnegative finite BF16 values. The BF16
-embedding is mapped host memory; the other dense weights and routed multiplier table are device
-tensors. The routed bank is a streamable file range: binding checks its geometry and the
-separate multipliers, without reading record bytes. The n-gram hash constants are host words
-for comparison with the external table header. No runtime repack is permitted.
+format, layout and shape before device allocation. It requires the Qwen4 template SHA-256
+`33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0` and an exact tokenizer
+ID domain of `[0,248077)`. Dense FP8 uses the existing FP32-scale view, requires exact widenings
+of nonnegative finite BF16 scale words, and rejects both E4M3FN NaN codes (`0x7f`, `0xff`).
 
-The `ninfer_qwen4_bind_real_test` diagnostic takes the explicit base path and, optionally, an
-explicit companion bundle path. Run it under the shared GPU lock.
+The BF16 embedding, including the DFlash mask row, is held in device-mapped pinned host memory
+owned by the loaded model. The remaining dense weights and routed multiplier table are device
+tensors. The routed bank is a streamable range on a retained direct-I/O descriptor to the
+original file, independent of later pathname changes. Binding checks the range geometry and
+separate multipliers without reading the routed records. The n-gram hash constants are host
+words for comparison with the external table header. No runtime repack is permitted.
+
+The `ninfer_qwen4_bind_real_test` CTest binds both artifacts. Set `NINFER_QWEN4_35B_A3B_WEIGHTS`
+to the base path and `NINFER_QWEN4_35B_A3B_DFLASH_WEIGHTS` to the companion bundle path, and
+run under the shared GPU lock. The `ninfer_qwen4_bind_host_test` CTest checks partial companion
+rejection without a GPU or external artifacts.
 
 The [placement-prior generator](../../tools/convert/qwen4_35b_a3b/generate_expert_placement_prior.py)
 produces the C++ table of route counts for choosing a fixed mapped-host tail in a later stage.

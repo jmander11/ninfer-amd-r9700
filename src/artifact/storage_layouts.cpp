@@ -82,6 +82,10 @@ std::string_view format_name(NumericFormat format) noexcept {
         return "F8E4M3_ROW_F32S";
     case NumericFormat::LQ4:
         return "LQ4";
+    case NumericFormat::E2M1G16_E4M3FN:
+        return "E2M1G16_E4M3FN";
+    case NumericFormat::NVFP4:
+        return "NVFP4";
     }
     return {};
 }
@@ -100,6 +104,10 @@ std::string_view layout_name(StorageLayout layout) noexcept {
         return "r9700-w8g32-n16-k16-v1";
     case StorageLayout::R9700Lq4N16K64V1:
         return "r9700-lq4-n16k64-v1";
+    case StorageLayout::MoeExpertTilesV1:
+        return "moe-expert-tiles-v1";
+    case StorageLayout::BlockScaleK16M128x4V1:
+        return "blockscale-k16-m128x4-v1";
     }
     return {};
 }
@@ -160,7 +168,46 @@ std::uint64_t tensor_encoded_size(StorageLayout layout, NumericFormat format,
         }
         return r9700_w8g32_n16k16_geometry(shape).encoded_bytes;
     }
+    if (layout == StorageLayout::MoeExpertTilesV1) {
+        if (format != NumericFormat::E2M1G16_E4M3FN) {
+            throw ArtifactError("moe-expert-tiles-v1 requires E2M1G16_E4M3FN");
+        }
+        return expert_tiles_geometry(shape).encoded_bytes;
+    }
+    if (layout == StorageLayout::BlockScaleK16M128x4V1) {
+        if (format != NumericFormat::NVFP4) {
+            throw ArtifactError("blockscale-k16-m128x4-v1 requires NVFP4");
+        }
+        return block_scale_geometry(shape).encoded_bytes;
+    }
     throw ArtifactError("unknown tensor layout");
+}
+
+ExpertTilesGeometry expert_tiles_geometry(std::span<const std::uint64_t> shape) {
+    if (shape.size() != 3 || shape[0] == 0 || shape[1] == 0 || shape[2] == 0 ||
+        shape[1] % 128 != 0 || shape[2] % 128 != 0) {
+        throw ArtifactError("moe-expert-tiles-v1 requires positive [E,H,I] with H and I divisible by 128");
+    }
+    const auto gate_up = checked_mul(shape[2] / 16, shape[1] / 128, "gate/up chunks");
+    const auto down = checked_mul(shape[1] / 32, shape[2] / 128, "down chunks");
+    // 32 x 128 elements per chunk, one nibble per element and one scale per 16.
+    constexpr std::uint64_t kChunkBytes = 32 * 128 / 2 + 32 * 128 / 16;
+    const auto chunks = checked_add(gate_up, down, "expert chunks per record");
+    const auto stride = align_up(checked_mul(chunks, kChunkBytes, "expert record bytes"),
+                                 kTensorAlignment, "expert record stride");
+    return {gate_up, down, stride, checked_mul(shape[0], stride, "expert bank bytes")};
+}
+
+BlockScaleGeometry block_scale_geometry(std::span<const std::uint64_t> shape) {
+    if (shape.size() != 2 || shape[0] == 0 || shape[1] == 0 || shape[0] % 128 != 0 ||
+        shape[1] % 64 != 0) {
+        throw ArtifactError("blockscale-k16-m128x4-v1 requires positive [N,K] with N divisible by 128 and K by 64");
+    }
+    const auto codes = checked_mul(shape[0], shape[1] / 2, "NVFP4 code bytes");
+    const auto scale_offset = align_up(codes, kTensorAlignment, "NVFP4 scale offset");
+    const auto scales = checked_mul(shape[0], shape[1] / 16, "NVFP4 scale bytes");
+    const auto divisor = checked_add(scale_offset, scales, "NVFP4 divisor offset");
+    return {codes, scale_offset, scales, divisor, checked_add(divisor, 4, "NVFP4 tensor bytes")};
 }
 
 RowSplitGeometry r9700_w8g32_n16k16_geometry(std::span<const std::uint64_t> shape) {

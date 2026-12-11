@@ -97,4 +97,8 @@ The layout preserves the code and scale words and the divisor exactly. See the
 
 ## `raw-bytes-v1`
 
-Resources are exact nonempty byte strings with alignment one. The target inventory uses it for the six frontend tokenizer/template/preprocessor resources. Resource bytes are retained on the host; tensor bytes are materialized to the device arena.
+Resources are exact nonempty byte strings with alignment one. Target inventories use this encoding
+for the six frontend tokenizer/template/preprocessor resources, which are retained on the host.
+Tensor placement is target-owned. For example, the [Qwen4 binding contract](qwen4-35b-a3b-artifact.md#9-binding-requirements)
+keeps the BF16 embedding in mapped host memory and streams the routed expert bank from the
+original open file rather than materializing it in the dense device arena.

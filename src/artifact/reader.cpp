@@ -99,6 +99,8 @@ NumericFormat parse_format(std::string_view name) {
     if (name == "W8G32_F16S") { return NumericFormat::W8G32_F16S; }
     if (name == "F8E4M3_ROW_F32S") { return NumericFormat::F8E4M3_ROW_F32S; }
     if (name == "LQ4") { return NumericFormat::LQ4; }
+    if (name == "E2M1G16_E4M3FN") { return NumericFormat::E2M1G16_E4M3FN; }
+    if (name == "NVFP4") { return NumericFormat::NVFP4; }
     throw ArtifactError("unknown tensor format: " + std::string(name));
 }
 
@@ -109,6 +111,8 @@ StorageLayout parse_layout(std::string_view name) {
     if (name == "row-scaled-k128-v1") { return StorageLayout::RowScaledK128V1; }
     if (name == "r9700-lq4-n16k64-v1") { return StorageLayout::R9700Lq4N16K64V1; }
     if (name == "r9700-q4g64-n16-k16-v1") { return StorageLayout::R9700Q4G64N16K16V1; }
+    if (name == "moe-expert-tiles-v1") { return StorageLayout::MoeExpertTilesV1; }
+    if (name == "blockscale-k16-m128x4-v1") { return StorageLayout::BlockScaleK16M128x4V1; }
     throw ArtifactError("unknown tensor layout: " + std::string(name));
 }
 
@@ -182,6 +186,29 @@ struct TransparentStringHash {
     }
 };
 
+std::size_t read_direct_file(int fd, std::uint64_t absolute_offset,
+                             std::span<std::byte> destination) {
+    constexpr std::size_t alignment = Reader::direct_io_alignment;
+    if (absolute_offset % alignment != 0 || destination.size() % alignment != 0 ||
+        reinterpret_cast<std::uintptr_t>(destination.data()) % alignment != 0) {
+        throw ArtifactError("direct artifact read is not 4096-byte aligned");
+    }
+    if (absolute_offset > static_cast<std::uint64_t>(std::numeric_limits<off_t>::max()) ||
+        destination.size() > static_cast<std::size_t>(std::numeric_limits<ssize_t>::max())) {
+        throw ArtifactError("direct artifact read exceeds platform I/O limits");
+    }
+
+    ssize_t bytes = -1;
+    do {
+        bytes = ::pread(fd, destination.data(), destination.size(),
+                        static_cast<off_t>(absolute_offset));
+    } while (bytes < 0 && errno == EINTR);
+    if (bytes < 0) {
+        throw std::system_error(errno, std::generic_category(), "direct artifact read");
+    }
+    return static_cast<std::size_t>(bytes);
+}
+
 class MappedFile {
 public:
     explicit MappedFile(const std::filesystem::path& path) {
@@ -230,27 +257,7 @@ public:
 
     std::size_t size() const noexcept { return size_; }
 
-    std::size_t read_direct(std::uint64_t absolute_offset, std::span<std::byte> destination) const {
-        constexpr std::size_t alignment = Reader::direct_io_alignment;
-        if (absolute_offset % alignment != 0 || destination.size() % alignment != 0 ||
-            reinterpret_cast<std::uintptr_t>(destination.data()) % alignment != 0) {
-            throw ArtifactError("direct artifact read is not 4096-byte aligned");
-        }
-        if (absolute_offset > static_cast<std::uint64_t>(std::numeric_limits<off_t>::max()) ||
-            destination.size() > static_cast<std::size_t>(std::numeric_limits<ssize_t>::max())) {
-            throw ArtifactError("direct artifact read exceeds platform I/O limits");
-        }
-
-        ssize_t bytes = -1;
-        do {
-            bytes = ::pread(fd_, destination.data(), destination.size(),
-                            static_cast<off_t>(absolute_offset));
-        } while (bytes < 0 && errno == EINTR);
-        if (bytes < 0) {
-            throw std::system_error(errno, std::generic_category(), "direct artifact read");
-        }
-        return static_cast<std::size_t>(bytes);
-    }
+    int fd() const noexcept { return fd_; }
 
 private:
     int fd_                = -1;
@@ -279,7 +286,8 @@ std::uint64_t object_bytes(const ObjectDescriptor& object) noexcept {
 }
 
 struct Reader::Impl {
-    explicit Impl(const std::filesystem::path& path) : file(path) {
+    explicit Impl(const std::filesystem::path& input_path)
+        : path(std::filesystem::absolute(input_path)), file(path) {
         if (file.size() < kPrefixBytes) {
             throw ArtifactError("artifact is shorter than the v2 prefix");
         }
@@ -358,6 +366,7 @@ struct Reader::Impl {
         }
     }
 
+    std::filesystem::path path;
     MappedFile file;
     ArtifactIdentity identity;
     std::vector<ObjectDescriptor> entries;
@@ -379,6 +388,8 @@ const ObjectDescriptor* Reader::find(std::string_view name) const noexcept {
     const auto it = impl_->index.find(name);
     return it == impl_->index.end() ? nullptr : &impl_->entries[it->second];
 }
+
+const std::filesystem::path& Reader::path() const noexcept { return impl_->path; }
 
 std::uint64_t Reader::file_bytes() const noexcept { return impl_->file.size(); }
 
@@ -467,6 +478,20 @@ Reader::tensor_content_identity(std::span<const TensorContentSelection> selectio
             ranges.push_back({geometry.scale_plane_offset + first * 4, rows * 4});
             break;
         }
+        case StorageLayout::BlockScaleK16M128x4V1: {
+            if (first % 128 || rows % 128) {
+                throw ArtifactError("NVFP4 content rows must align to N128: " + tensor->name);
+            }
+            const auto geometry = block_scale_geometry(tensor->shape);
+            const auto codes = tensor->shape[1] / 2;
+            const auto scales = tensor->shape[1] / 16;
+            ranges.push_back({first * codes, rows * codes});
+            ranges.push_back({geometry.scale_plane_offset + first * scales, rows * scales});
+            ranges.push_back({geometry.weight_divisor_offset, 4});
+            break;
+        }
+        case StorageLayout::MoeExpertTilesV1:
+            throw ArtifactError("expert records have no row selection: " + tensor->name);
         }
     }
     const std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> context(EVP_MD_CTX_new(),
@@ -541,7 +566,26 @@ PayloadSpan Reader::payload(std::string_view name) const {
 
 std::size_t Reader::read_direct(std::uint64_t absolute_offset,
                                 std::span<std::byte> destination) const {
-    return impl_->file.read_direct(absolute_offset, destination);
+    return read_direct_file(impl_->file.fd(), absolute_offset, destination);
+}
+
+Reader::DirectFile Reader::retain_direct_file() const {
+    const int fd = ::fcntl(impl_->file.fd(), F_DUPFD_CLOEXEC, 0);
+    if (fd < 0) {
+        throw std::system_error(errno, std::generic_category(), "duplicate artifact descriptor");
+    }
+    return DirectFile(fd);
+}
+
+Reader::DirectFile::~DirectFile() {
+    if (fd_ >= 0) { ::close(fd_); }
+}
+
+Reader::DirectFile::DirectFile(DirectFile&& other) noexcept : fd_(std::exchange(other.fd_, -1)) {}
+
+std::size_t Reader::DirectFile::read_direct(std::uint64_t absolute_offset,
+                                            std::span<std::byte> destination) const {
+    return read_direct_file(fd_, absolute_offset, destination);
 }
 
 } // namespace ninfer::artifact

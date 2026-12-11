@@ -2,7 +2,10 @@
 
 #include "artifact/materializer.h"
 
+#include <algorithm>
 #include <array>
+#include <bit>
+#include <cmath>
 #include <cstddef>
 #include <span>
 #include <stdexcept>
@@ -25,6 +28,10 @@ StorageLayout storage_layout_for(NumericFormat format) {
         return StorageLayout::RowScaledK128V1;
     case NumericFormat::LQ4:
         return StorageLayout::R9700Lq4N16K64V1;
+    case NumericFormat::E2M1G16_E4M3FN:
+        return StorageLayout::MoeExpertTilesV1;
+    case NumericFormat::NVFP4:
+        return StorageLayout::BlockScaleK16M128x4V1;
     }
     throw std::logic_error("unhandled numeric format");
 }
@@ -50,6 +57,10 @@ QType qtype_for(NumericFormat format) {
         return QType::F8E4M3_ROW_F32S;
     case NumericFormat::LQ4:
         return QType::LQ4;
+    case NumericFormat::NVFP4:
+        return QType::NVFP4;
+    case NumericFormat::E2M1G16_E4M3FN:
+        throw std::logic_error("expert banks are not matrix weights");
     }
     throw std::logic_error("unhandled numeric format");
 }
@@ -275,7 +286,70 @@ Weight materialized_weight(const MaterializedArtifact& materialized, ObjectHandl
     if (layout == StorageLayout::R9700Lq4N16K64V1) {
         return r9700_lq4_weight(materialized, handle, rows, columns);
     }
-    return row_split_weight(materialized, handle, format, rows, columns);
+    if (layout == StorageLayout::RowSplitK128V1) {
+        return row_split_weight(materialized, handle, format, rows, columns);
+    }
+    throw std::logic_error("layout requires a dedicated materialized weight binder");
+}
+
+float nvfp4_weight_divisor(const Binder& binder, ObjectHandle handle) {
+    const auto* tensor = std::get_if<TensorDescriptor>(&binder.descriptor(handle));
+    if (tensor == nullptr || tensor->format != NumericFormat::NVFP4 ||
+        tensor->layout != StorageLayout::BlockScaleK16M128x4V1) {
+        throw ArtifactError("expected a block-scaled NVFP4 tensor");
+    }
+    const auto geometry = block_scale_geometry(tensor->shape);
+    const auto data = binder.payload(handle).data;
+    const auto padding = data.subspan(geometry.code_plane_bytes,
+                                      geometry.scale_plane_offset - geometry.code_plane_bytes);
+    if (std::ranges::any_of(padding, [](std::byte word) { return word != std::byte{0}; })) {
+        throw ArtifactError(tensor->name + ": NVFP4 padding must be zero");
+    }
+    const auto scales = data.subspan(geometry.scale_plane_offset, geometry.scale_plane_bytes);
+    if (std::ranges::any_of(scales, [](std::byte word) { return word > std::byte{0x7e}; })) {
+        throw ArtifactError(tensor->name + ": invalid NVFP4 E4M3FN group scale");
+    }
+    std::uint32_t word = 0;
+    for (unsigned int i = 0; i < 4; ++i) {
+        word |= std::to_integer<std::uint32_t>(data[geometry.weight_divisor_offset + i]) << (8 * i);
+    }
+    const float divisor = std::bit_cast<float>(word);
+    if (!std::isfinite(divisor) || divisor <= 0.0F) {
+        throw ArtifactError(tensor->name + ": NVFP4 divisor must be finite and positive");
+    }
+    return divisor;
+}
+
+Weight materialized_nvfp4_weight(const MaterializedArtifact& materialized, ObjectHandle handle,
+                                 std::int32_t rows, std::int32_t columns, float weight_divisor) {
+    if (rows <= 0 || columns <= 0 || !std::isfinite(weight_divisor) || weight_divisor <= 0.0F) {
+        throw ArtifactError("invalid NVFP4 matrix dimensions or divisor");
+    }
+    const std::array<std::uint64_t, 2> shape{static_cast<std::uint64_t>(rows),
+                                             static_cast<std::uint64_t>(columns)};
+    const auto geometry = block_scale_geometry(shape);
+    const auto* bytes = static_cast<const std::byte*>(materialized.device_data(handle));
+    Weight out{};
+    out.payload              = bytes;
+    out.payload_bytes        = geometry.encoded_bytes;
+    out.qtype                = QType::NVFP4;
+    out.group_size           = 16;
+    out.shape[0]             = rows;
+    out.shape[1]             = columns;
+    out.padded_shape[0]      = rows;
+    out.padded_shape[1]      = columns;
+    out.ndim                 = 2;
+    out.qdata                = bytes;
+    out.qdata_bytes          = geometry.code_plane_bytes;
+    out.scales               = bytes + geometry.scale_plane_offset;
+    out.scale_bytes          = geometry.scale_plane_bytes;
+    out.n                    = rows;
+    out.k                    = columns;
+    out.group                = 16;
+    out.layout               = QuantLayout::BlockScaleK16M128x4;
+    out.scale_dtype          = DType::FP8_E4M3FN;
+    out.weight_scale_divisor = weight_divisor;
+    return out;
 }
 
 } // namespace ninfer::artifact
