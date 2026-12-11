@@ -246,6 +246,15 @@ target_include_directories(ninfer_r9700_linear_qual PRIVATE
 set_target_properties(ninfer_r9700_linear_qual PROPERTIES HIP_ARCHITECTURES gfx1201)
 target_link_libraries(ninfer_r9700_linear_qual PRIVATE ninfer_r9700_core hip::host)
 
+add_executable(ninfer_r9700_qwen4_dense_projection_qual
+  ${PROJECT_SOURCE_DIR}/tools/r9700/qwen4_dense_projection_qual.cpp
+  ops/test_qwen4_dense_projection.cpp)
+target_include_directories(ninfer_r9700_qwen4_dense_projection_qual PRIVATE
+  ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/tests)
+target_compile_options(ninfer_r9700_qwen4_dense_projection_qual PRIVATE
+  -fno-fast-math -ffp-contract=off)
+target_link_libraries(ninfer_r9700_qwen4_dense_projection_qual PRIVATE ninfer_r9700_core)
+
 # The registry probe is declared with the core qualifiers and becomes a linked observable test
 # only when the public Engine target is available.
 target_link_libraries(ninfer_r9700_registry_qual PRIVATE ninfer_engine)
@@ -365,6 +374,7 @@ set(ninfer_r9700_qualifiers
   ninfer_r9700_instruction_qual
   ninfer_r9700_kv_qual
   ninfer_r9700_linear_qual
+  ninfer_r9700_qwen4_dense_projection_qual
   ninfer_r9700_vision_bf16_linear_qual
   ninfer_r9700_state_qual
   ninfer_r9700_dflash_state_qual

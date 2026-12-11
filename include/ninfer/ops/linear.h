@@ -7,11 +7,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 
 namespace ninfer::ops {
 
 /**
- * Applies the sole R9700 bias-free matrix projection.
+ * Applies a bias-free matrix projection.
  *
  * The mathematical result is out[n,t] = sum_k dequantize(w[n,k]) * x[k,t].
  * `x` is contiguous BF16 [K,T], `w` is contiguous BF16_CTRL or canonical
@@ -32,6 +33,22 @@ namespace ninfer::ops {
  * exact BF16xW8 below them and for shapes outside the qualified mixed-artifact inventory. BF16 and
  * the default exact W8 route use no workspace. No route performs hidden allocation or runtime
  * weight repacking. Inputs, output, workspace, and weight planes must not overlap.
+ *
+ * Row-scaled FP8 A16: additionally accepts F8E4M3_ROW_F32S, row-scaled-k128-v1,
+ * (N,K) in {(12288,2048), (9216,2048), (2048,4096), (256,8192), (8192,256),
+ * (512,2048), (2048,512), (248320,2048)} and 1 <= T <= 16384. Uses represented
+ * BF16 activations without quantizing them: out[n,t] = scale[n] * sum_k(E4M3FN(w[n,k]) * x[k,t]).
+ * Codes and BF16 activations must be finite; stored FP32 row scales must be finite and
+ * nonnegative. Every unscaled product and partial sum in the FP32 reduction (including the
+ * complete dot product) must lie in [-FLT_MAX, FLT_MAX]. A small row scale cannot rescue an
+ * overflowing reduction: the multiplier is applied only after the dot, never folded into BF16
+ * operands. The scaled result must be finite in the output dtype. BF16 out is rounded to
+ * nearest-even; FP32 out is also supported for consumers that own a later cast.
+ * All bases are 16-byte aligned. This route uses no workspace.
+ *
+ * The HC down/up shapes are supported here for isolated BF16-input linear checks. The complete
+ * HyperConnection read projects FP32 normalized residuals (down) and FP32 SiLU values (up);
+ * those paths must preserve FP32 input semantics and are not provided by this A16 boundary.
  */
 [[nodiscard]] std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t tokens,
                                                           std::int32_t columns);
@@ -41,15 +58,26 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, WorkspaceArena& works
 // Executes an integer linear against caller-owned serialized workspace. The span may
 // be larger than the exact requirement for this shape; the activation image consumes the
 // required prefix; no partial-sum storage follows it.
-// BF16 and exact-W8 routes ignore the span. This boundary lets a Program keep graph addresses
-// stable without reserving private activation storage inside each schedule's WorkspaceArena.
+// BF16, row-scaled FP8 A16 and exact W8 ignore the span. This boundary lets a Program keep graph
+// addresses stable without reserving private activation storage inside each schedule's
+// WorkspaceArena.
 void linear(const Tensor& x, const Weight& w, Tensor& out, const DeviceSpan& activation_workspace,
             hipStream_t stream);
 
-// Workspace-free boundary retained for BF16/exact-W8 control and qualification routes. It rejects
+// Workspace-free boundary for BF16, row-scaled FP8 A16 and exact W8 routes. It rejects
 // Q4 rather than allocating hidden activation storage; product execution uses the DeviceSpan
 // overload while isolated qualifiers may use the arena overload.
 void linear(const Tensor& x, const Weight& w, Tensor& out, hipStream_t stream);
+
+/**
+ * Row-scaled FP8 A16 linear with split output. The disjoint contiguous BF16 out[i][Ni,T]
+ * are consecutive row ranges of the same parent result, in span order. Use two to four outputs,
+ * with each Ni a positive multiple of 64 and sum(Ni) == N. No full parent output is materialized.
+ * For Q|K|V|Z use {2048,2048,4096,4096}, or {8192,4096} to keep QKV contiguous for
+ * convolution. For attention Q|K|gate|V use {4096,512,4096,512}. The input, weight, numeric
+ * and workspace contracts are as above.
+ */
+void linear(const Tensor& x, const Weight& w, std::span<const Tensor> out, hipStream_t stream);
 
 /**
  * Q4 activation image: the exact signed-A8G64 code planes, FP16 group scales, and status word of a

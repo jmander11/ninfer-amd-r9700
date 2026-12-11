@@ -1,0 +1,441 @@
+#include "ops/r9700/linear/a16_projection.h"
+
+#include "core/device.h"
+#include "ninfer/ops/bf16_projection.h"
+#include "ops/r9700/linear/fp8_small_t_linear.h"
+
+#include <hip/hip_bfloat16.h>
+#include <hip/hip_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <stdexcept>
+
+namespace ninfer::ops {
+namespace {
+
+using r9700::linear::Fp8RowScaledWeight;
+
+constexpr unsigned kWave       = 32;
+constexpr unsigned kSplitK     = 4;
+constexpr unsigned kMaxOutputs = 4;
+
+struct Plane {
+    void* data;
+    unsigned rows;
+};
+
+struct Projection {
+    const std::uint16_t* x;
+    const std::uint16_t* bf16;
+    Fp8RowScaledWeight fp8;
+    unsigned columns;
+    unsigned rows;
+    unsigned tokens;
+    unsigned count;
+    Plane output[kMaxOutputs];
+};
+
+using Bf16Fragment = short __attribute__((ext_vector_type(8)));
+using F32Fragment  = float __attribute__((ext_vector_type(8)));
+using PackedBf16   = unsigned __attribute__((ext_vector_type(4)));
+using PackedFp8    = unsigned __attribute__((ext_vector_type(2)));
+
+__device__ __forceinline__ float widen_bf16(unsigned short word) {
+    return __builtin_bit_cast(float, static_cast<unsigned>(word) << 16U);
+}
+
+__device__ __forceinline__ Bf16Fragment load_bf16(const std::uint16_t* ptr) {
+    return *reinterpret_cast<const Bf16Fragment*>(ptr);
+}
+
+// E4M3FN (including subnormals) widens exactly to BF16. ROCm 10's gfx1201 lowering of
+// __builtin_amdgcn_cvt_pk_f32_fp8 can use the first result register for both elements.
+// Declare the instruction's two-VGPR result explicitly and pack both high halfwords.
+template <bool Upper>
+__device__ __forceinline__ unsigned fp8_pair_to_bf16(unsigned code) {
+    unsigned long long fp32;
+    if constexpr (Upper) {
+        asm("v_cvt_pk_f32_fp8_e64 %0, %1 op_sel:[1,0]" : "=v"(fp32) : "v"(code));
+    } else {
+        asm("v_cvt_pk_f32_fp8_e32 %0, %1" : "=v"(fp32) : "v"(code));
+    }
+    return __builtin_amdgcn_perm(static_cast<unsigned>(fp32 >> 32U), static_cast<unsigned>(fp32),
+                                 0x07060302U);
+}
+
+template <bool Fp8>
+__device__ __forceinline__ Bf16Fragment load_weight(const Projection& p, std::size_t offset) {
+    if constexpr (!Fp8) {
+        return load_bf16(p.bf16 + offset);
+    } else {
+        const auto code = *reinterpret_cast<const PackedFp8*>(p.fp8.codes + offset);
+        const PackedBf16 w{fp8_pair_to_bf16<false>(code[0]), fp8_pair_to_bf16<true>(code[0]),
+                           fp8_pair_to_bf16<false>(code[1]), fp8_pair_to_bf16<true>(code[1])};
+        return __builtin_bit_cast(Bf16Fragment, w);
+    }
+}
+
+struct Destination {
+    void* data;
+    unsigned rows;
+    unsigned first_row;
+};
+
+// Each store tile is wholly in one plane, including the physical Q|K|gate|V split. Select
+// the plane by the uniform CTA row base, not by per-element stores or a later scatter.
+template <bool Split>
+__device__ __forceinline__ Destination destination(const Projection& p, unsigned row_base) {
+    unsigned first = 0;
+    if constexpr (Split) {
+        for (unsigned i = 0; i + 1U < p.count; ++i) {
+            const Plane plane = p.output[i];
+            if (row_base < first + plane.rows) return {plane.data, plane.rows, first};
+            first += plane.rows;
+        }
+        const Plane last = p.output[p.count - 1U];
+        return {last.data, last.rows, first};
+    } else {
+        return {p.output[0].data, p.rows, 0U};
+    }
+}
+
+template <bool Fp8>
+__device__ __forceinline__ float row_scale(const Projection& p, unsigned row) {
+    if constexpr (Fp8) return p.fp8.scales[row];
+    return 1.0F;
+}
+
+template <bool Fp32>
+__device__ __forceinline__ void store(Destination out, unsigned row, unsigned token, float value) {
+    const std::size_t i = static_cast<std::size_t>(token) * out.rows + (row - out.first_row);
+    if constexpr (Fp32) {
+        static_cast<float*>(out.data)[i] = value;
+    } else {
+        static_cast<hip_bfloat16*>(out.data)[i] = hip_bfloat16(value);
+    }
+}
+
+// GEMV with one wave per output row; T=2 reuses each weight fragment for both columns.
+template <bool Fp8, bool Fp32, bool Split, unsigned Tokens>
+__global__ __launch_bounds__(4 * kWave) void gemv(Projection p) {
+    const unsigned row_base = blockIdx.x * 4U;
+    const unsigned row      = row_base + threadIdx.x / kWave;
+    const unsigned lane     = threadIdx.x % kWave;
+    float sum[Tokens]{};
+    for (unsigned k = lane * 8U; k < p.columns; k += kWave * 8U) {
+        const auto w = load_weight<Fp8>(p, static_cast<std::size_t>(row) * p.columns + k);
+#pragma unroll
+        for (unsigned t = 0; t < Tokens; ++t) {
+            const auto x = load_bf16(p.x + t * p.columns + k);
+#pragma unroll
+            for (unsigned i = 0; i < 8U; ++i)
+                sum[t] = fmaf(widen_bf16(w[i]), widen_bf16(x[i]), sum[t]);
+        }
+    }
+#pragma unroll
+    for (unsigned t = 0; t < Tokens; ++t) {
+#pragma unroll
+        for (unsigned delta = kWave / 2U; delta > 0; delta /= 2U)
+            sum[t] += __shfl_down(sum[t], delta, kWave);
+    }
+    if (lane != 0U) return;
+    const auto out    = destination<Split>(p, row_base);
+    const float scale = row_scale<Fp8>(p, row);
+#pragma unroll
+    for (unsigned t = 0; t < Tokens; ++t) store<Fp32>(out, row, t, sum[t] * scale);
+}
+
+// Like the existing row-scaled small-T tile, each wave independently covers one K quarter.
+// Here the WMMA operands are A16 (BF16 activations and exactly widened codes), not an A8 image.
+template <bool Fp8, bool Fp32, bool Split>
+__global__ __launch_bounds__(kSplitK* kWave) void small_tile(Projection p) {
+    __shared__ F32Fragment partial[kSplitK - 1U][kWave];
+    const unsigned lane     = threadIdx.x % kWave;
+    const unsigned wave     = threadIdx.x / kWave;
+    const unsigned axis     = lane % 16U;
+    const unsigned half     = lane / 16U;
+    const unsigned row_base = blockIdx.x * 16U;
+    const unsigned row      = row_base + axis;
+    const auto* x_row       = p.x + (axis < p.tokens ? axis * p.columns : 0U);
+    const std::size_t w_row = static_cast<std::size_t>(row) * p.columns;
+    const unsigned length   = p.columns / kSplitK;
+    const unsigned end      = (wave + 1U) * length;
+    F32Fragment accum{};
+    for (unsigned base = wave * length; base < end; base += 64U) {
+#pragma unroll
+        for (unsigned step = 0; step < 4U; ++step) {
+            const unsigned k = base + step * 16U + half * 8U;
+            const auto x     = axis < p.tokens ? load_bf16(x_row + k) : Bf16Fragment{};
+            const auto w     = load_weight<Fp8>(p, w_row + k);
+            accum            = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(x, w, accum);
+        }
+    }
+    if (wave > 0U) partial[wave - 1U][lane] = accum;
+    __syncthreads();
+    if (wave != 0U) return;
+    const auto out    = destination<Split>(p, row_base);
+    const float scale = row_scale<Fp8>(p, row);
+#pragma unroll
+    for (unsigned j = 0; j < 8U; ++j) {
+        const unsigned token = half * 8U + j;
+        if (token < p.tokens) {
+            float sum = accum[j];
+#pragma unroll
+            for (unsigned q = 0; q < kSplitK - 1U; ++q) sum += partial[q][lane][j];
+            store<Fp32>(out, row, token, sum * scale);
+        }
+    }
+}
+
+// Same wave32 BF16 fragment map and padded K64 LDS layout as the Vision BF16 tile.
+// Stage each input/weight once per tile; share decoded weights across token waves.
+template <bool Fp8, bool Fp32, bool Split, unsigned TileT>
+__global__ __launch_bounds__(TileT / 16U * 4U * kWave) void tiled(Projection p) {
+    constexpr unsigned TileN   = 64;
+    constexpr unsigned TileK   = 64;
+    constexpr unsigned Chunks  = TileK / 8U;
+    constexpr unsigned Threads = TileT / 16U * 4U * kWave;
+    __shared__ Bf16Fragment input_tile[TileT][Chunks + 1U];
+    __shared__ Bf16Fragment weight_tile[TileN][Chunks + 1U];
+    const unsigned thread     = threadIdx.x;
+    const unsigned wave       = thread / kWave;
+    const unsigned axis       = thread % 16U;
+    const unsigned half       = thread % kWave / 16U;
+    const unsigned row_base   = blockIdx.x * TileN;
+    const unsigned token_base = blockIdx.y * TileT;
+    const unsigned row        = wave % 4U * 16U + axis;
+    const unsigned input_row  = wave / 4U * 16U;
+    F32Fragment accum{};
+    for (unsigned base = 0; base < p.columns; base += TileK) {
+        for (unsigned i = thread; i < TileN * Chunks; i += Threads) {
+            const unsigned r = i / Chunks;
+            const unsigned k = base + i % Chunks * 8U;
+            weight_tile[r][i % Chunks] =
+                row_base + r < p.rows
+                    ? load_weight<Fp8>(p, static_cast<std::size_t>(row_base + r) * p.columns + k)
+                    : Bf16Fragment{};
+        }
+        for (unsigned i = thread; i < TileT * Chunks; i += Threads) {
+            const unsigned t = i / Chunks;
+            const unsigned k = base + i % Chunks * 8U;
+            input_tile[t][i % Chunks] =
+                token_base + t < p.tokens
+                    ? load_bf16(p.x + static_cast<std::size_t>(token_base + t) * p.columns + k)
+                    : Bf16Fragment{};
+        }
+        __syncthreads();
+#pragma unroll
+        for (unsigned step = 0; step < TileK / 16U; ++step) {
+            const unsigned k = step * 2U + half;
+            accum            = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(
+                input_tile[input_row + axis][k], weight_tile[row][k], accum);
+        }
+        __syncthreads();
+    }
+    const unsigned n = row_base + row;
+    if (n >= p.rows) return;
+    const auto out    = destination<Split>(p, row_base);
+    const float scale = row_scale<Fp8>(p, n);
+#pragma unroll
+    for (unsigned j = 0; j < 8U; ++j) {
+        const unsigned t = token_base + input_row + half * 8U + j;
+        if (t < p.tokens) store<Fp32>(out, n, t, accum[j] * scale);
+    }
+}
+
+template <bool Fp8, bool Fp32, bool Split, unsigned TileT>
+void launch_tiled(const Projection& p, hipStream_t stream) {
+    hipLaunchKernelGGL((tiled<Fp8, Fp32, Split, TileT>),
+                       dim3((p.rows + 63U) / 64U, (p.tokens + TileT - 1U) / TileT),
+                       dim3(TileT / 16U * 4U * kWave), 0, stream, p);
+}
+
+template <bool Fp8, bool Fp32, bool Split, bool QualifyTile64 = false>
+void launch(const Projection& p, hipStream_t stream) {
+    if constexpr (QualifyTile64) {
+        if (p.tokens != 64U)
+            throw std::invalid_argument("64-token tile qualification requires T=64");
+        launch_tiled<Fp8, Fp32, Split, 64>(p, stream);
+    } else if (p.tokens == 1U) {
+        hipLaunchKernelGGL((gemv<Fp8, Fp32, Split, 1>), dim3(p.rows / 4U), dim3(4U * kWave), 0,
+                           stream, p);
+    } else if (p.tokens == 2U) {
+        hipLaunchKernelGGL((gemv<Fp8, Fp32, Split, 2>), dim3(p.rows / 4U), dim3(4U * kWave), 0,
+                           stream, p);
+    } else if (p.tokens <= 16U) {
+        hipLaunchKernelGGL((small_tile<Fp8, Fp32, Split>), dim3(p.rows / 16U),
+                           dim3(kSplitK * kWave), 0, stream, p);
+    } else if (p.tokens <= 96U) {
+        launch_tiled<Fp8, Fp32, Split, 32>(p, stream);
+    } else {
+        launch_tiled<Fp8, Fp32, Split, 64>(p, stream);
+    }
+    HIP_CHECK(hipGetLastError());
+}
+
+struct Range {
+    std::uintptr_t begin;
+    std::uintptr_t end;
+};
+
+Range aligned_range(const void* pointer, std::size_t bytes) {
+    const auto begin = reinterpret_cast<std::uintptr_t>(pointer);
+    if (pointer == nullptr || begin % 16U != 0U ||
+        bytes > std::numeric_limits<std::uintptr_t>::max() - begin) {
+        throw std::invalid_argument("A16 projection: invalid or unaligned storage");
+    }
+    return {begin, begin + bytes};
+}
+
+bool overlaps(Range a, Range b) { return a.begin < b.end && b.begin < a.end; }
+
+Range matrix(const Tensor& t, DType dtype, std::int32_t ne0, std::int32_t ne1) {
+    if (t.dtype != dtype || t.ne[0] != ne0 || t.ne[1] != ne1 || t.ne[2] != 1 || t.ne[3] != 1 ||
+        !t.is_contiguous()) {
+        throw std::invalid_argument("A16 projection: shape, dtype or contiguous-layout mismatch");
+    }
+    return aligned_range(t.data, t.bytes());
+}
+
+unsigned token_count(const Tensor& x) {
+    if (x.ne[1] < 1 || x.ne[1] > 16384)
+        throw std::invalid_argument("A16 projection: expected 1 <= T <= 16384");
+    return static_cast<unsigned>(x.ne[1]);
+}
+
+bool fp8_shape(std::int32_t n, std::int32_t k) {
+    switch (k) {
+    case 2048:
+        return n == 12288 || n == 9216 || n == 512 || n == 248320;
+    case 4096:
+        return n == 2048;
+    case 8192:
+        return n == 256;
+    case 256:
+        return n == 8192;
+    case 512:
+        return n == 2048;
+    default:
+        return false;
+    }
+}
+
+Projection bind_fp8(const Tensor& x, const Weight& w, std::span<const Tensor> outputs) {
+    if (w.qtype != QType::F8E4M3_ROW_F32S || w.layout != QuantLayout::RowScaled || w.ndim != 2U ||
+        !fp8_shape(w.n, w.k) || w.shape[0] != w.n || w.shape[1] != w.k ||
+        w.padded_shape[0] != w.n || w.padded_shape[1] != w.k || w.group != 0 ||
+        w.group_size != 0U || w.qhigh != nullptr || w.high_plane_bytes != 0U ||
+        w.scale_dtype != DType::FP32 || w.scale_ne[0] != w.n || w.scale_nb[0] != sizeof(float) ||
+        outputs.empty() || outputs.size() > kMaxOutputs) {
+        throw std::invalid_argument("linear: unsupported row-scaled FP8 A16 projection");
+    }
+    const unsigned n              = static_cast<unsigned>(w.n);
+    const unsigned k              = static_cast<unsigned>(w.k);
+    const unsigned tokens         = token_count(x);
+    const std::size_t code_bytes  = static_cast<std::size_t>(n) * k;
+    const std::size_t scale_bytes = static_cast<std::size_t>(n) * sizeof(float);
+    // At the admitted K extents the canonical 256-byte-aligned scale offset is exactly N*K.
+    const Range weight = aligned_range(w.payload, code_bytes + scale_bytes);
+    if (w.qdata != w.payload || w.qdata_bytes != code_bytes || w.scale_bytes != scale_bytes ||
+        w.payload_bytes != code_bytes + scale_bytes ||
+        reinterpret_cast<std::uintptr_t>(w.scales) != weight.begin + code_bytes) {
+        throw std::invalid_argument("linear: invalid row-scaled FP8 planes");
+    }
+    const Range input = matrix(x, DType::BF16, w.k, x.ne[1]);
+    if (overlaps(weight, input)) throw std::invalid_argument("linear: input overlaps FP8 weight");
+    Projection p{
+        static_cast<const std::uint16_t*>(x.data),
+        nullptr,
+        {static_cast<const std::uint8_t*>(w.qdata), static_cast<const float*>(w.scales), n},
+        k,
+        n,
+        tokens,
+        static_cast<unsigned>(outputs.size()),
+        {}};
+    const bool split = outputs.size() > 1U;
+    const auto dtype = !split && outputs[0].dtype == DType::FP32 ? DType::FP32 : DType::BF16;
+    unsigned rows    = 0;
+    Range ranges[kMaxOutputs]{};
+    for (unsigned i = 0; i < p.count; ++i) {
+        const auto& y = outputs[i];
+        if (y.ne[0] <= 0 || static_cast<unsigned>(y.ne[0]) > n - rows ||
+            (split && y.ne[0] % 64 != 0)) {
+            throw std::invalid_argument("linear: invalid FP8 output row range");
+        }
+        ranges[i] = matrix(y, dtype, y.ne[0], x.ne[1]);
+        if (overlaps(ranges[i], input) || overlaps(ranges[i], weight))
+            throw std::invalid_argument("linear: FP8 output overlaps input or weights");
+        for (unsigned j = 0; j < i; ++j) {
+            if (overlaps(ranges[i], ranges[j]))
+                throw std::invalid_argument("linear: overlapping FP8 outputs");
+        }
+        p.output[i] = {y.data, static_cast<unsigned>(y.ne[0])};
+        rows += p.output[i].rows;
+    }
+    if (rows != n) throw std::invalid_argument("linear: FP8 outputs must cover all parent rows");
+    return p;
+}
+
+template <bool QualifyTile64 = false>
+void project_fp8(const Tensor& x, const Weight& w, std::span<const Tensor> outputs,
+                 hipStream_t stream) {
+    const auto p = bind_fp8(x, w, outputs);
+    if (p.count > 1U)
+        launch<true, false, true, QualifyTile64>(p, stream);
+    else if (outputs.front().dtype == DType::FP32)
+        launch<true, true, false, QualifyTile64>(p, stream);
+    else
+        launch<true, false, false, QualifyTile64>(p, stream);
+}
+
+template <bool QualifyTile64 = false>
+void project_bf16(const Tensor& x, const Tensor& w, Tensor& y, hipStream_t stream) {
+    const auto rows = w.ne[1];
+    const bool bf16 = rows == 128 || rows == 512;
+    if (w.ne[0] != 2048 || !(bf16 || rows == 64 || rows == 288 || rows == 2048 || rows == 8192))
+        throw std::invalid_argument("bf16_projection: unsupported matrix shape");
+    const unsigned tokens = token_count(x);
+    const Range weight    = matrix(w, DType::BF16, 2048, rows);
+    const Range input     = matrix(x, DType::BF16, 2048, x.ne[1]);
+    const Range output    = matrix(y, bf16 ? DType::BF16 : DType::FP32, rows, x.ne[1]);
+    if (overlaps(output, weight) || overlaps(output, input))
+        throw std::invalid_argument("bf16_projection: output overlaps input or weight");
+    const auto n = static_cast<unsigned>(rows);
+    const Projection p{static_cast<const std::uint16_t*>(x.data),
+                       static_cast<const std::uint16_t*>(w.data),
+                       {},
+                       2048,
+                       n,
+                       tokens,
+                       1,
+                       {{y.data, n}}};
+    if (bf16)
+        launch<false, false, false, QualifyTile64>(p, stream);
+    else
+        launch<false, true, false, QualifyTile64>(p, stream);
+}
+
+} // namespace
+
+void r9700::linear::fp8_a16_projection(const Tensor& x, const Weight& w,
+                                       std::span<const Tensor> outputs, hipStream_t stream) {
+    project_fp8(x, w, outputs, stream);
+}
+
+void r9700::linear::fp8_a16_projection_tile64(const Tensor& x, const Weight& w,
+                                              std::span<const Tensor> outputs, hipStream_t stream) {
+    project_fp8<true>(x, w, outputs, stream);
+}
+
+void bf16_projection(const Tensor& x, const Tensor& w, Tensor& y, hipStream_t stream) {
+    project_bf16(x, w, y, stream);
+}
+
+void r9700::linear::bf16_projection_tile64(const Tensor& x, const Tensor& w, Tensor& y,
+                                           hipStream_t stream) {
+    project_bf16<true>(x, w, y, stream);
+}
+
+} // namespace ninfer::ops

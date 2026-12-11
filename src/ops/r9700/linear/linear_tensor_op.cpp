@@ -4,6 +4,7 @@
 #include "ninfer/ops/rmsnorm.h"
 
 #include "core/device.h"
+#include "ops/r9700/linear/a16_projection.h"
 #include "ops/r9700/linear/lq4_linear.h"
 #include "ops/r9700/linear/fp8_activation.h"
 #include "ops/r9700/linear/r9700_linear.h"
@@ -532,7 +533,16 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, const DeviceSpan& act
     linear_with_workspace(x, w, out, activation_workspace, stream);
 }
 
+void linear(const Tensor& x, const Weight& w, std::span<const Tensor> out, hipStream_t stream) {
+    if (out.size() < 2U) throw std::invalid_argument("linear: expected at least two output planes");
+    r9700::linear::fp8_a16_projection(x, w, out, stream);
+}
+
 void linear(const Tensor& x, const Weight& w, Tensor& out, hipStream_t stream) {
+    if (w.qtype == QType::F8E4M3_ROW_F32S) {
+        r9700::linear::fp8_a16_projection(x, w, std::span{&out, 1U}, stream);
+        return;
+    }
     if (x.dtype != DType::BF16 || out.dtype != DType::BF16 || x.ne[2] != 1 || x.ne[3] != 1 ||
         out.ne[2] != 1 || out.ne[3] != 1) {
         throw std::invalid_argument("linear: expected BF16 x[K,T] and output[N,T]");
