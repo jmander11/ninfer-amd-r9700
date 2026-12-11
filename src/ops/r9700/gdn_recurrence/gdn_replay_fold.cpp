@@ -86,15 +86,18 @@ void require_pairwise_disjoint(const Ranges& ranges, const char* message) {
 }
 
 bool is_registered_fold_geometry(const GdnReplayRecordSpec& spec) {
-    return spec.layers == 48 && spec.qk_heads == 16 && spec.value_heads == 48 &&
-           spec.conv_channels == 10240;
+    return spec.qk_heads == 16 &&
+           ((spec.layers == 48 && spec.value_heads == 48 && spec.conv_channels == 10240) ||
+            (spec.layers == 30 && spec.value_heads == 32 && spec.conv_channels == 8192));
 }
 
 void validate_fold_records(const GdnReplayRecords& records) {
     constexpr const char* kOp       = "gdn_replay_fold";
     const GdnReplayRecordSpec& spec = records.spec;
+    const bool qwen4 = spec.value_heads == 32;
     if (!is_registered_fold_geometry(spec) || spec.record_capacity <= 0 ||
-        spec.record_capacity > kMaximumRows || spec.width < 2 || spec.width > 16 ||
+        spec.record_capacity > (qwen4 ? 12 : kMaximumRows) || spec.width < (qwen4 ? 1 : 2) ||
+        spec.width > (qwen4 ? 8 : 16) ||
         spec.key_dim != kStateDim || spec.value_dim != kStateDim) {
         throw std::invalid_argument(std::string(kOp) + ": unsupported record geometry");
     }
@@ -204,7 +207,8 @@ validate_fold_rows(const GdnReplayRecords& records, LinearAttentionStateAllLayer
         if (rows[row].commit_columns < 0 || rows[row].commit_columns > records.spec.width) {
             throw std::invalid_argument("gdn_replay_fold: commit extent is out of range");
         }
-        if (rows[row].path_length > records.spec.width || rows[row].path_length > 16) {
+        if (rows[row].path_length > records.spec.width || rows[row].path_length > 16 ||
+            (records.spec.value_heads == 32 && rows[row].path_length > 0)) {
             throw std::invalid_argument("gdn_replay_fold: path length is out of range");
         }
         if (rows[row].path_length > 0) {
@@ -257,8 +261,7 @@ fold::LayerArgs replay_fold_layer_args(const GdnLayerFold& layer_fold) {
     const GdnReplayRecords& records = *layer_fold.records;
     validate_fold_records(records);
     const auto& spec = records.spec;
-    if (spec.qk_heads != fold::kQkHeads || spec.value_heads != fold::kValueHeads ||
-        spec.conv_channels != fold::kConvChannels || layer_fold.layer < 0 ||
+    if (layer_fold.layer < 0 ||
         layer_fold.layer >= spec.layers || layer_fold.batch < 1 ||
         layer_fold.batch > spec.record_capacity ||
         layer_fold.batch > static_cast<std::int32_t>(GdnDeferredFoldRows{}.row.size()) ||
@@ -290,19 +293,36 @@ fold::LayerArgs replay_fold_layer_args(const GdnLayerFold& layer_fold) {
 } // namespace detail::gated_delta_net
 
 void gdn_replay_fold_layer(const GdnLayerFold& fold, hipStream_t stream) {
-    detail::gated_delta_net::launch_replay_fold_layer(
-        detail::gated_delta_net::replay_fold_layer_args(fold), stream);
+    const auto args = detail::gated_delta_net::replay_fold_layer_args(fold);
+    detail::gated_delta_net::fold::Qwen4DeferredArgs checked;
+    if (fold.records->spec.value_heads == 32) {
+        constexpr const char* op = "gdn_replay_fold_layer";
+        require_tensor(fold.status, DType::I32, {args.batch}, 4, op, "row status");
+        auto status = tensor_range(fold.status, op);
+        for (const Tensor* operand : {&fold.recurrent, &fold.conv, &fold.records->key,
+                                      &fold.records->value, &fold.records->gate, &fold.records->conv}) {
+            if (overlaps(status, tensor_range(*operand, op))) {
+                throw std::invalid_argument("gdn_replay_fold_layer: overlapping row status");
+            }
+        }
+        if (overlaps(status, make_range(fold.rows, sizeof(*fold.rows), op))) {
+            throw std::invalid_argument("gdn_replay_fold_layer: overlapping descriptors");
+        }
+        checked = {fold.recurrent.ne[3], static_cast<int*>(fold.status.data)};
+    }
+    detail::gated_delta_net::launch_replay_fold_layer(args, checked, stream);
 }
 
 void gdn_replay_prepare_layer(const GdnLayerFold& fold, GdnRecordFold& staged, hipStream_t stream) {
     const auto args          = detail::gated_delta_net::replay_fold_layer_args(fold);
     constexpr const char* op = "gdn_replay_prepare_layer";
     const auto width         = args.planes.width;
-    require_tensor(staged.key, DType::BF16, {128, 16, width, args.batch}, 256, op, "key staging");
-    require_tensor(staged.value, DType::BF16, {128, 48, width, args.batch}, 256, op,
-                   "value staging");
-    require_tensor(staged.gate, DType::FP32, {2, 48, width, args.batch}, 256, op, "gate staging");
     const auto& records = *fold.records;
+    const auto heads = records.spec.value_heads;
+    require_tensor(staged.key, DType::BF16, {128, 16, width, args.batch}, 256, op, "key staging");
+    require_tensor(staged.value, DType::BF16, {128, heads, width, args.batch}, 256, op,
+                   "value staging");
+    require_tensor(staged.gate, DType::FP32, {2, heads, width, args.batch}, 256, op, "gate staging");
     const std::array<MemoryRange, 9> ranges{
         tensor_range(staged.key, op),    tensor_range(staged.value, op),
         tensor_range(staged.gate, op),   tensor_range(records.key, op),
@@ -310,6 +330,25 @@ void gdn_replay_prepare_layer(const GdnLayerFold& fold, GdnRecordFold& staged, h
         tensor_range(records.conv, op),  tensor_range(fold.recurrent, op),
         tensor_range(fold.conv, op)};
     require_pairwise_disjoint(ranges, "gdn_replay_prepare_layer: overlapping operands");
+    detail::gated_delta_net::fold::Qwen4DeferredArgs checked;
+    if (heads == 32) {
+        require_tensor(fold.status, DType::I32, {args.batch}, 4, op, "row status");
+        require_tensor(staged.initial_state_slots, DType::I32, {args.batch}, 4, op, "current slots");
+        const std::array metadata{tensor_range(fold.status, op),
+                                  tensor_range(staged.initial_state_slots, op),
+                                  make_range(fold.rows, sizeof(*fold.rows), op)};
+        require_pairwise_disjoint(metadata, "gdn_replay_prepare_layer: overlapping metadata");
+        for (const auto operand : ranges) {
+            for (const auto meta : metadata) {
+                if (overlaps(operand, meta)) {
+                    throw std::invalid_argument("gdn_replay_prepare_layer: overlapping metadata");
+                }
+            }
+        }
+        checked = {fold.recurrent.ne[3], static_cast<int*>(fold.status.data),
+                   static_cast<const int*>(staged.initial_state_slots.data)};
+        staged.status = fold.status;
+    }
     if (stream == nullptr) throw std::invalid_argument("gdn_replay_prepare_layer: null stream");
     staged.rows = fold.rows;
     detail::gated_delta_net::launch_replay_prepare_layer(
@@ -317,7 +356,7 @@ void gdn_replay_prepare_layer(const GdnLayerFold& fold, GdnRecordFold& staged, h
         {static_cast<const hip_bfloat16*>(staged.key.data),
          static_cast<const hip_bfloat16*>(staged.value.data),
          static_cast<const float*>(staged.gate.data), nullptr, args.batch, width},
-        stream);
+        checked, stream);
 }
 
 } // namespace ninfer::ops

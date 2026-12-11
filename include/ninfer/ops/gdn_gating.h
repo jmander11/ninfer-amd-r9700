@@ -12,14 +12,19 @@ namespace ninfer::ops {
  *   g[h,t]    = -exp(A_log[h]) * softplus(a[h,t] + dt_bias[h])
  *   beta[h,t] = sigmoid(b[h,t]).
  *
- * `a` and `b` are contiguous BF16 [48,T], `A_log` and `dt_bias` are contiguous FP32 [48], and
- * `g` and `beta` are contiguous FP32 [48,T]. The oracle evaluates the formula naively in FP64;
+ * `a` and `b` are contiguous BF16 [Hv,T], `A_log` and `dt_bias` are contiguous FP32 [Hv], and
+ * `g` and `beta` are contiguous FP32 [Hv,T]. Hv is 48 for 27B and 32 for Qwen4. The oracle evaluates the formula naively in FP64;
  * transcendental implementation and intermediate precision are private kernel choices. Inputs and
  * the two outputs must be mutually non-overlapping. There is no workspace or persistent state side
  * effect.
  */
 void gdn_gating(const Tensor& a, const Tensor& b, const Tensor& A_log, const Tensor& dt_bias,
                 Tensor& g, Tensor& beta, hipStream_t stream);
+
+// Same formula for Qwen4's packed FP32 projection [64,T]: a rows [0,32), b rows [32,64).
+// A_log/dt_bias and both outputs have 32 heads. There is no intermediate BF16 cast.
+void gdn_gating_packed(const Tensor& ab, const Tensor& A_log, const Tensor& dt_bias,
+                       Tensor& g, Tensor& beta, hipStream_t stream);
 
 /**
  * Op: BF16 projected Gated DeltaNet controls.

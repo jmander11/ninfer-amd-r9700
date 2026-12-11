@@ -132,6 +132,10 @@ namespace ninfer::ops::r9700::gdn {
 // `a_log`/`dt_bias` are FP32 [value_heads]. Outputs g/beta are FP32 [tokens, value_heads]:
 // g=-exp(a_log)*softplus(a+dt_bias), beta=sigmoid(b), where softplus(x)=x for x>20 and otherwise
 // log1p(exp(x)). All output elements are independently defined.
+[[nodiscard]] hipError_t control_gates_packed_qwen4(const float* ab, const float* a_log,
+                                                   const float* dt_bias, float* g, float* beta,
+                                                   std::uint32_t tokens, hipStream_t stream) noexcept;
+
 [[nodiscard]] hipError_t control_gates_bf16(const hip_bfloat16* a, const hip_bfloat16* b,
                                             const float* a_log, const float* dt_bias, float* g,
                                             float* beta, std::uint32_t value_heads,

@@ -34,6 +34,7 @@ add_library(ninfer_r9700_core STATIC
   ops/r9700/eager/embedding_staging.cpp
   ops/r9700/eager/eager_ops.hip
   ops/r9700/gdn/causal_conv1d_silu.cpp
+  ops/r9700/gdn/causal_conv1d_silu_split.hip
   ops/r9700/gdn/gdn_gating.cpp
   ops/r9700/gdn/gdn_ops.hip
   ops/r9700/gdn_recurrence/gated_delta_net.hip
@@ -652,6 +653,12 @@ ninfer_r9700_internal_includes(ninfer_r9700_gdn_qual)
 set_target_properties(ninfer_r9700_gdn_qual PROPERTIES
   HIP_ARCHITECTURES gfx1201)
 target_link_libraries(ninfer_r9700_gdn_qual PRIVATE ninfer_r9700_core hip::host)
+
+add_executable(ninfer_r9700_qwen4_gdn_qual
+  ${PROJECT_SOURCE_DIR}/tools/r9700/qwen4_gdn_qual.hip)
+ninfer_r9700_internal_includes(ninfer_r9700_qwen4_gdn_qual)
+set_target_properties(ninfer_r9700_qwen4_gdn_qual PROPERTIES HIP_ARCHITECTURES gfx1201)
+target_link_libraries(ninfer_r9700_qwen4_gdn_qual PRIVATE ninfer_r9700_core hip::host)
 
 # Target-leaf qualification: the Qwen3.8 D256/Hq24/Hkv4 bridge consumes the canonical typed
 # cache view and publication state, then runs the admitted finite WMMA/score-streaming crossover.

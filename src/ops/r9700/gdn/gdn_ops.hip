@@ -488,6 +488,19 @@ __global__ __launch_bounds__(32U * kPairConvSplit) void gdn_pair_conv_record_ker
     }
 }
 
+__global__ void control_gates_packed_qwen4_kernel(const float* ab, const float* a_log,
+                                                  const float* dt_bias, float* g, float* beta,
+                                                  std::size_t count) {
+    constexpr std::size_t heads = 32;
+    const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= count) return;
+    const std::size_t head = index % heads;
+    const std::size_t row = (index / heads) * (2 * heads) + head;
+    const float a = ab[row] + dt_bias[head];
+    g[index] = -expf(a_log[head]) * (a > 20.0F ? a : log1pf(expf(a)));
+    beta[index] = 1.0F / (1.0F + expf(-ab[row + heads]));
+}
+
 __global__ void control_gates_kernel(const hip_bfloat16* a, const hip_bfloat16* b,
                                      const float* a_log, const float* dt_bias, float* g,
                                      float* beta, std::size_t count, std::uint32_t value_heads) {
@@ -1101,6 +1114,16 @@ hipError_t gdn_lq4_pair_conv_record_bf16(
     });
 }
 
+hipError_t control_gates_packed_qwen4(const float* ab, const float* a_log, const float* dt_bias,
+                                      float* g, float* beta, std::uint32_t tokens,
+                                      hipStream_t stream) noexcept {
+    const std::size_t count = static_cast<std::size_t>(tokens) * 32;
+    return checked_launch(valid_count(count), [&] {
+        hipLaunchKernelGGL(control_gates_packed_qwen4_kernel, linear_grid(count), dim3(kBlock),
+                           0, stream, ab, a_log, dt_bias, g, beta, count);
+    });
+}
+
 hipError_t control_gates_bf16(const hip_bfloat16* a, const hip_bfloat16* b, const float* a_log,
                               const float* dt_bias, float* g, float* beta,
                               std::uint32_t value_heads, std::uint32_t tokens,
@@ -1233,6 +1256,9 @@ hipError_t fp8_gdn_normalized_front(const hip_bfloat16* residual, const hip_bflo
     const std::uint32_t tokens = image.tokens;
     FrontFold front_fold{};
     if (layer_fold != nullptr) {
+        if (layer_fold->records == nullptr || layer_fold->records->spec.value_heads != 48) {
+            return hipErrorInvalidValue;
+        }
         try {
             front_fold.args = detail::gated_delta_net::replay_fold_layer_args(*layer_fold);
         } catch (...) { return hipErrorInvalidValue; }

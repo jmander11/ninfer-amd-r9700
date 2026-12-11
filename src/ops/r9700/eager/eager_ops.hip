@@ -549,6 +549,26 @@ __global__ void l2norm_dump_kernel(const hip_bfloat16* input, hip_bfloat16* outp
     }
 }
 
+__global__ __launch_bounds__(kBlock) void gated_rmsnorm_sigmoid_kernel(
+    const hip_bfloat16* input, const hip_bfloat16* weight, const hip_bfloat16* gate,
+    hip_bfloat16* output, std::uint32_t features, std::uint32_t rows, float eps) {
+    const std::uint32_t lane = threadIdx.x & 31U;
+    const std::uint32_t row = blockIdx.x * (kBlock / 32U) + threadIdx.x / 32U;
+    if (row >= rows) return;
+    const std::size_t base = static_cast<std::size_t>(row) * features;
+    float sum = 0.0F;
+    for (std::uint32_t d = lane; d < features; d += 32U) {
+        const float x = float(input[base + d]);
+        sum = fmaf(x, x, sum);
+    }
+    const float inv = rsqrtf(wave_sum(sum) / static_cast<float>(features) + eps);
+    for (std::uint32_t d = lane; d < features; d += 32U) {
+        const float z = float(gate[base + d]);
+        const float sigmoid = 1.0F / (1.0F + expf(-z));
+        output[base + d] = hip_bfloat16(float(input[base + d]) * inv * float(weight[d]) * sigmoid);
+    }
+}
+
 __global__ void gated_rmsnorm_kernel(const hip_bfloat16* input, const hip_bfloat16* weight,
                                      const hip_bfloat16* gate, hip_bfloat16* output,
                                      std::uint32_t features, float eps) {
@@ -1291,6 +1311,17 @@ hipError_t l2norm_bf16_dump(const hip_bfloat16* input, hip_bfloat16* output, std
             hipLaunchKernelGGL(l2norm_dump_kernel, dim3(rows), dim3(kBlock), 0, stream, input,
                                output, features, eps, sumsq, inverse);
         });
+}
+
+hipError_t gated_rmsnorm_sigmoid_bf16(const hip_bfloat16* input, const hip_bfloat16* weight,
+                                      const hip_bfloat16* gate, hip_bfloat16* output,
+                                      std::uint32_t features, std::uint32_t rows, float eps,
+                                      hipStream_t stream) noexcept {
+    if (stream == nullptr) return hipErrorInvalidValue;
+    constexpr std::uint32_t rows_per_block = kBlock / 32U;
+    hipLaunchKernelGGL(gated_rmsnorm_sigmoid_kernel, dim3((rows - 1U) / rows_per_block + 1U),
+                       dim3(kBlock), 0, stream, input, weight, gate, output, features, rows, eps);
+    return hipGetLastError();
 }
 
 hipError_t gated_rmsnorm_bf16(const hip_bfloat16* input, const hip_bfloat16* weight,

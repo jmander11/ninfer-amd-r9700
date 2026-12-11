@@ -12,37 +12,43 @@ def fail(message: str) -> None:
     raise RuntimeError(message)
 
 
-def section(text: str, symbol_fragment: str) -> str:
-    pattern = re.compile(
-        rf"(?ms)^\s*\.section\s+\.text\.[^\n]*{re.escape(symbol_fragment)}[^\n]*\n"
-        rf".*?(?=^\s*\.section\s+\.text\.|\Z)"
-    )
-    match = pattern.search(text)
-    if match is None:
-        fail(f"missing assembly section: {symbol_fragment}")
-    return match.group(0)
+def exactly_one(matches: list[str], label: str) -> str:
+    if len(matches) != 1:
+        fail(f"expected one {label}, got {len(matches)}")
+    return matches[0]
 
 
-def metadata(text: str, symbol_fragment: str) -> tuple[int, int, int, int]:
-    name = re.search(rf"(?m)^\s*\.name:\s+.*{re.escape(symbol_fragment)}.*$", text)
-    if name is None:
-        fail(f"missing metadata name: {symbol_fragment}")
-    groups = list(
-        re.finditer(r"(?m)^\s*\.group_segment_fixed_size:\s+(\d+)\s*$", text[: name.start()])
+def section(text: str, kernel: str) -> str:
+    # clang may re-enter the text section after emitting the kernel descriptor. Match the
+    # function label and its own .size directive rather than counting section switches.
+    matches = [
+        m.group(0)
+        for m in re.finditer(
+            rf"(?ms)^(?P<name>_Z\w*{kernel}\w*):[^\n]*\n"
+            rf".*?^[ \t]*\.size[ \t]+(?P=name),[^\n]*$",
+            text,
+        )
+    ]
+    return exactly_one(matches, f"assembly body for {kernel}")
+
+
+def metadata(text: str, kernel: str) -> tuple[int, ...]:
+    # Select the entire YAML entry, never fields belonging to the previous/next kernel.
+    entries = re.split(r"(?m)^  - \.", text)
+    block = exactly_one(
+        [e for e in entries if re.search(rf"(?m)^[ \t]*\.name:[ \t]+_Z\w*{kernel}\w*[ \t]*$", e)],
+        f"metadata entry for {kernel}",
     )
-    if not groups:
-        fail(f"missing group_segment_fixed_size: {symbol_fragment}")
-    values = [int(groups[-1].group(1))]
-    block = text[name.end() :]
-    next_name = re.search(r"(?m)^\s*\.name:", block)
-    if next_name is not None:
-        block = block[: next_name.start()]
-    for field in ("private_segment_fixed_size", "sgpr_count", "vgpr_count"):
-        match = re.search(rf"(?m)^\s*\.{field}:\s+(\d+)\s*$", block)
-        if match is None:
-            fail(f"missing {field}: {symbol_fragment}")
-        values.append(int(match.group(1)))
-    return tuple(values)  # type: ignore[return-value]
+    fields = ("group_segment_fixed_size", "private_segment_fixed_size", "sgpr_count", "vgpr_count")
+    return tuple(
+        int(exactly_one(re.findall(rf"(?m)^[ \t]*\.{field}:[ \t]+(\d+)[ \t]*$", block),
+                        f"{field} for {kernel}"))
+        for field in fields
+    )
+
+
+def instruction_count(asm: str, mnemonic: str) -> int:
+    return len(re.findall(rf"(?m)^[ \t]+{mnemonic}\b", asm))
 
 
 def main() -> int:
@@ -53,29 +59,44 @@ def main() -> int:
     off = args.off.read_text(encoding="utf-8")
     on = args.on.read_text(encoding="utf-8")
 
-    ordinary_true = "ordinary_kernelILb1EE"
-    ordinary_false = "ordinary_kernelILb0EE"
-    snapshot_false = "snapshot_kernelILb0EE"
+    # The candidate selector and its resource budget apply only to the 48-head instantiation.
+    ordinary_true = "15ordinary_kernelILb1ELi48EE"
+    ordinary_false = "15ordinary_kernelILb0ELi48EE"
+    snapshot_false = "15snapshot_kernelILb0EE"
     for symbol in (ordinary_true, ordinary_false, snapshot_false):
         if section(off, symbol) != section(on, symbol):
             fail(f"selector changed an excluded kernel: {symbol}")
 
     expected = {
-        ("off", "snapshot_kernelILb1EE"): (1536, 0, 44, 59),
-        ("on", "snapshot_kernelILb1EE"): (1032, 0, 48, 60),
-        ("off", "record_kernelILb1EE"): (18560, 0, 48, 65),
-        ("on", "record_kernelILb1EE"): (18560, 0, 48, 63),
-        ("off", "record_kernelILb0EE"): (18560, 0, 36, 56),
-        ("on", "record_kernelILb0EE"): (18560, 0, 36, 59),
+        ("off", "15snapshot_kernelILb1EE"): (1536, 0, 44, 58),
+        ("on", "15snapshot_kernelILb1EE"): (1032, 0, 48, 60),
+        ("off", "13record_kernelILb1ELi48EE"): (18560, 0, 50, 60),
+        ("on", "13record_kernelILb1ELi48EE"): (18560, 0, 50, 60),
+        ("off", "13record_kernelILb0ELi48EE"): (18560, 0, 40, 54),
+        ("on", "13record_kernelILb0ELi48EE"): (18560, 0, 40, 58),
     }
     for (arm, symbol), wanted in expected.items():
         actual = metadata(off if arm == "off" else on, symbol)
         if actual != wanted:
             fail(f"{arm} {symbol} resources {actual} != {wanted}")
-    if on.count("ds_bpermute_b32") <= off.count("ds_bpermute_b32"):
-        fail("candidate does not add the canonical wave32 permutation reduction")
-    if on.count("s_barrier") >= off.count("s_barrier"):
-        fail("candidate does not remove shared-tree synchronization")
+    snapshot = "15snapshot_kernelILb1EE"
+    incumbent, candidate = section(off, snapshot), section(on, snapshot)
+    if instruction_count(candidate, "ds_bpermute_b32") <= instruction_count(
+        incumbent, "ds_bpermute_b32"
+    ):
+        fail(f"{snapshot}: candidate does not add the wave32 permutation reduction")
+    if instruction_count(candidate, "s_barrier_signal") >= instruction_count(
+        incumbent, "s_barrier_signal"
+    ):
+        fail(f"{snapshot}: candidate does not remove shared-tree synchronization")
+
+    # Both record profiles already normalize in the wave. Changing the association must not
+    # add workgroup synchronization. The fold-record body is intentionally not selected.
+    for record in ("13record_kernelILb1ELi48EE", "13record_kernelILb0ELi48EE"):
+        incumbent, candidate = section(off, record), section(on, record)
+        for mnemonic in ("ds_bpermute_b32", "s_barrier_signal"):
+            if instruction_count(candidate, mnemonic) != instruction_count(incumbent, mnemonic):
+                fail(f"{record}: candidate changes {mnemonic} count")
     print("gdn verify wave-Q/K static checks: PASS")
     return 0
 

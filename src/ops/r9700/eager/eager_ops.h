@@ -167,6 +167,11 @@ static_assert(!rmsnorm_k5120_row_cta_selected(256U, 4U));
                                           std::uint32_t features, std::uint32_t rows, float eps,
                                           float* sumsq, float* inverse,
                                           hipStream_t stream) noexcept;
+[[nodiscard]] hipError_t gated_rmsnorm_sigmoid_bf16(
+    const hip_bfloat16* input, const hip_bfloat16* weight, const hip_bfloat16* gate,
+    hip_bfloat16* output, std::uint32_t features, std::uint32_t rows, float eps,
+    hipStream_t stream) noexcept;
+
 [[nodiscard]] hipError_t gated_rmsnorm_bf16(const hip_bfloat16* input, const hip_bfloat16* weight,
                                             const hip_bfloat16* gate, hip_bfloat16* output,
                                             std::uint32_t features, std::uint32_t rows, float eps,

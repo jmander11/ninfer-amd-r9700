@@ -535,6 +535,22 @@ void gated_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor& z, float
         static_cast<std::uint32_t>(x.ne[0]), rows_for(x, elements, operation), eps, stream));
 }
 
+void gated_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor& z, RmsNormGate gate,
+                   float eps, Tensor& out, hipStream_t stream) {
+    if (gate == RmsNormGate::Silu) {
+        gated_rmsnorm(x, weight, z, eps, out, stream);
+        return;
+    }
+    constexpr const char* operation = "gated_rmsnorm";
+    if (gate != RmsNormGate::Sigmoid) throw std::invalid_argument("gated_rmsnorm: unknown gate");
+    require_norm(x, out, &weight, nullptr, &z, eps, operation);
+    const std::size_t elements = checked_numel(x, operation, "input");
+    HIP_CHECK(r9700::eager::gated_rmsnorm_sigmoid_bf16(
+        static_cast<const hip_bfloat16*>(x.data), static_cast<const hip_bfloat16*>(weight.data),
+        static_cast<const hip_bfloat16*>(z.data), static_cast<hip_bfloat16*>(out.data),
+        static_cast<std::uint32_t>(x.ne[0]), rows_for(x, elements, operation), eps, stream));
+}
+
 void l2norm(const Tensor& x, float eps, Tensor& out, hipStream_t stream) {
     constexpr const char* operation = "l2norm";
     require_norm(x, out, nullptr, nullptr, nullptr, eps, operation);

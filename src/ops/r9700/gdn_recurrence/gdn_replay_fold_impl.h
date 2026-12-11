@@ -22,7 +22,7 @@ constexpr int kValuesPerItem   = kItemThreads / kThreadsPerValue;
 constexpr int kKeysPerLane     = kStateDim / kThreadsPerValue;
 constexpr int kStateTiles      = kStateDim / kValuesPerItem;
 constexpr float kL2NormEpsilon = 1.0e-6F;
-// The sole Qwen3.8-27B geometry.
+// Default geometry for the Qwen3.8-27B fused/persistent callers.
 constexpr int kQkHeads          = 16;
 constexpr int kValueHeads       = 48;
 constexpr int kConvChannels     = 10240;
@@ -70,6 +70,7 @@ __device__ __forceinline__ float group_sum(float value) {
 }
 
 // Convolution history of the item's 128 channels: tail_3(old history || committed conv records).
+template <int kConvChannels = 10240>
 __device__ __forceinline__ void publish_conv_history(const Planes& planes, std::int32_t layer,
                                                      const Row& row, hip_bfloat16* conv_layer,
                                                      std::int32_t value_head,
@@ -114,7 +115,7 @@ __device__ __forceinline__ void publish_conv_history(const Planes& planes, std::
 // `reduction` are this item's 128-float LDS arrays; `sync` is the CTA barrier. An inactive item
 // (a CTA's spare 128-thread slot) touches no memory but executes every barrier of the same row.
 // Every state element and history channel takes the same arithmetic for any Tiles.
-template <int Tiles = 1, class Sync>
+template <int Tiles = 1, int kValueHeads = 48, int kConvChannels = 10240, class Sync>
 __device__ __forceinline__ void fold_item(const Planes& planes, std::int32_t layer, const Row& row,
                                           float* recurrent_layer, hip_bfloat16* conv_layer,
                                           std::int32_t value_head, std::int32_t state_tile, int tid,
@@ -186,7 +187,8 @@ __device__ __forceinline__ void fold_item(const Planes& planes, std::int32_t lay
         for (int item = 0; item < kKeysPerLane; ++item)
             recurrent[value_row(tile) * kStateDim + sublane + item * kThreadsPerValue] =
                 lane_state[tile][item];
-        publish_conv_history(planes, layer, row, conv_layer, value_head, state_tile + tile, tid);
+        publish_conv_history<kConvChannels>(planes, layer, row, conv_layer, value_head,
+                                            state_tile + tile, tid);
     }
 }
 
@@ -197,7 +199,7 @@ struct DeferredRow {
     std::int32_t slot;
     std::int32_t columns;
     std::int32_t record_row;
-    std::int32_t reserved;
+    std::int32_t writer_width;
 };
 
 // One layer's deferred fold for `batch` device rows.
@@ -210,26 +212,53 @@ struct LayerArgs {
     std::int32_t batch       = 0;
 };
 
+// Only the Qwen4 launchers carry checked, graph-resident metadata.
+struct Qwen4DeferredArgs {
+    int slots = 0;
+    int* status = nullptr;
+    const int* initial_slots = nullptr; // Prepare only; standalone fold uses the descriptor slot.
+};
+
+#if defined(__HIPCC__)
+__device__ __forceinline__ bool validate_qwen4_row(const LayerArgs& args,
+                                                   const Qwen4DeferredArgs& checked,
+                                                   const DeferredRow& row, int batch,
+                                                   bool report) {
+    if (row.columns == 0) return false;
+    const bool valid = row.writer_width >= 1 && row.writer_width <= args.planes.width &&
+                       row.columns > 0 && row.columns <= row.writer_width &&
+                       row.record_row >= 0 && row.record_row < args.planes.record_capacity &&
+                       row.slot >= 0 && row.slot < checked.slots &&
+                       (checked.initial_slots == nullptr || row.slot == checked.initial_slots[batch]);
+    // One designated thread per row latches the error. The next launch (not another CTA of this
+    // launch) consumes status, so validation itself cannot introduce an inter-CTA race.
+    if (!valid && report) checked.status[batch] = 1;
+    return valid;
+}
+#endif
+
 // CTAs of `threads` threads folding a layer with `tiles` state tiles per 128-thread item: per
 // row, ceil(items / (threads / 128)) CTAs.
+template <int ValueHeads = kValueHeads>
 constexpr std::uint32_t layer_ctas_per_row(std::uint32_t threads, std::uint32_t tiles = 1U) {
     const std::uint32_t items_per_cta = threads / kItemThreads;
-    const std::uint32_t items         = kItemsPerLayerRow / tiles;
+    const std::uint32_t items         = ValueHeads * kStateTiles / tiles;
     return (items + items_per_cta - 1U) / items_per_cta;
 }
 
 #if defined(__HIPCC__)
 // CTA `cta` of the layer fold grid (rows-major) run on CTA context `context` of `Threads`
 // threads (persistent_cta.h), LDS key/reduction arrays of Threads/128 items.
-template <std::uint32_t Threads, int Tiles = 1, class Context>
+template <std::uint32_t Threads, int Tiles = 1, int ValueHeads = kValueHeads,
+          int ConvChannels = kConvChannels, class Context>
 __device__ __forceinline__ void
 fold_layer_cta(const Context& context, const LayerArgs& args, std::uint32_t cta,
                float (&key)[Threads / kItemThreads][kStateDim],
                float (&reduction)[Threads / kItemThreads][kStateDim]) {
     static_assert(kStateTiles % Tiles == 0);
     constexpr std::uint32_t kItems      = Threads / kItemThreads;
-    constexpr std::uint32_t kCtasPerRow = layer_ctas_per_row(Threads, Tiles);
-    constexpr std::uint32_t kRowItems   = kItemsPerLayerRow / Tiles;
+    constexpr std::uint32_t kCtasPerRow = layer_ctas_per_row<ValueHeads>(Threads, Tiles);
+    constexpr std::uint32_t kRowItems   = ValueHeads * kStateTiles / Tiles;
     constexpr std::int32_t kHeadItems   = kStateTiles / Tiles;
     const std::uint32_t batch           = cta / kCtasPerRow;
     const DeferredRow source            = args.rows[batch];
@@ -241,7 +270,7 @@ fold_layer_cta(const Context& context, const LayerArgs& args, std::uint32_t cta,
     const std::int32_t value_head = active ? static_cast<std::int32_t>(item) / kHeadItems : 0;
     const std::int32_t state_tile =
         active ? static_cast<std::int32_t>(item) % kHeadItems * Tiles : 0;
-    fold_item<Tiles>(args.planes, args.layer, row, args.recurrent_layer, args.conv_layer,
+    fold_item<Tiles, ValueHeads, ConvChannels>(args.planes, args.layer, row, args.recurrent_layer, args.conv_layer,
                      value_head, state_tile, static_cast<int>(context.thread() % kItemThreads),
                      active, key[sub], reduction[sub], [&] { context.sync(); });
 }

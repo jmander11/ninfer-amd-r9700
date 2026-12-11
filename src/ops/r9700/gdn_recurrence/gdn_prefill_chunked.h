@@ -27,17 +27,18 @@ inline constexpr std::int32_t kChunkedMaximumWidth = 0x7fffffff / (48 * 128);
 // Per chunk and value head: 20 FP16 16x16 tiles and four FP32 per-token scalars.
 inline constexpr std::size_t kPreparedRecordBytes = 20 * 16 * 16 * 2 + 4 * 64 * 4;
 
-[[nodiscard]] constexpr std::size_t prefill_workspace_bytes(std::int32_t width) noexcept {
+[[nodiscard]] constexpr std::size_t prefill_workspace_bytes(std::int32_t width, std::int32_t value_heads) noexcept {
     if (width < kPreparedMinimumWidth) return 0;
     const auto chunks = static_cast<std::size_t>((width + 63) / 64);
     return chunks * 16 * (64 * 128 * sizeof(_Float16) + 64 * sizeof(float)) +
-           chunks * 48 * kPreparedRecordBytes;
+           chunks * static_cast<std::size_t>(value_heads) * kPreparedRecordBytes;
 }
 
 [[nodiscard]] hipError_t prefill_chunked(const hip_bfloat16* query, const hip_bfloat16* key,
                                          const hip_bfloat16* value, const float* g,
                                          const float* beta, const float* state_in, float* state_out,
                                          hip_bfloat16* output, std::int32_t width, float scale,
-                                         void* workspace, hipStream_t stream) noexcept;
+                                         void* workspace, hipStream_t stream,
+                                         std::int32_t value_heads) noexcept;
 
 } // namespace ninfer::ops::r9700::gdn_recurrence
