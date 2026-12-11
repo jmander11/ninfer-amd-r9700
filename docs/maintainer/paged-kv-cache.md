@@ -169,6 +169,42 @@ The plane layout then maps `(feature-or-group, token_offset, head, physical_page
 
 The layout sweep may instantiate all eight independent plane-order combinations and G16/G32 in qualification tools. Production startup instantiates only one compile-time profile, currently the provisional G16 profile above. After the real model gate, losing groups and layout-dispatch branches must be removed.
 
+### Qwen4 QSA append (in development)
+
+The Qwen4 port uses ten QSA layers in one pool, with two 256-feature KV heads per layer. Its
+core uses the same NVFP4 or TQ G16 planes and orders described above. Three additional planes per
+layer follow the core plane range: BF16 raw index keys `[128,64]`, I32 MRoPE positions `[64,3]`,
+and FP32 sealed index keys `[128,16]` per physical page (first dimension fastest). Each logical
+page image includes all planes. The payload is 9,720 bytes/token for NVFP4 or 8,520 for TQ before
+alignment and tables (10,192,158,720 or 8,933,867,520 bytes at 1,048,576 tokens, respectively).
+Qwen4 does not use FP8-K/INT4-V.
+
+A QSA lane owns its allocation and committed frontier. Callers get mapping metadata, not the
+allocation or its upload methods. The cache orders table uploads, appends, and page copies on one
+explicit stream. Trimming and unbinding drain prior work before recycling pages or table rows.
+At a settled boundary, `resize_entitlement` can fund later materialization or return both trailing
+pages and their claim. Neither trim nor resize may return a page that intersects the committed
+prefix: truncate the prefix first. Raw mapped-page copies can include provisional bytes and do
+not authorize a consumer to read beyond the published frontier.
+
+Each sealed index key pools four consecutive raw projections in slot order, with a BF16 cast
+before FP32 norm and RoPE at the first slot. Only a write to the fourth slot seals or re-seals a
+block. Index sealing uses the upstream FP64 angle reduction; core Q/K use FP32 angle formation
+and BF16 output. See [`qsa.h`](../../include/ninfer/ops/qsa.h) for the two precision profiles.
+
+Core and index become pending together after each layer's append. Captured readers take the
+current device lane control (table row, mapped extent, base frontier, mapping generation) and
+layer status/count; they do not capture a lane's host coordinates. A replay transaction submits
+the executable validated for its cache, workspace, and stream, with fresh lane controls. Each layer
+checks capture ownership; an eager round cannot count an externally captured layer as executed.
+Open the round before staging slots and positions: the fixed workspace and each layer's inputs
+are checked against the full pool, including the block table and all layers' sidecars. The
+completion marker is written only after all ten layers. Publication checks that marker after the
+round's result-copy event, independently of later work on the stream. Only a resolved contiguous
+prefix advances the frontier; a causal prefix of `n` tokens can read at most `floor(n/4)` sealed
+keys, even if verify physically sealed additional blocks. Padding does not write, and malformed
+or failed rows cannot publish. This append stage does not enable Qwen4 inference.
+
 ## 6. Allocation, entitlement, and mapping
 
 A `PagedKVAllocation` owns:

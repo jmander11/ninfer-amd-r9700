@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <span>
+#include <vector>
 
 namespace ninfer {
 
@@ -106,6 +107,17 @@ struct Fp8KInt4VAppendBinding {
 
 [[nodiscard]] Fp8KInt4VPagedKVPoolLayout
 plan_fp8_k_int4_v_paged_kv_pool(LayoutBuilder& builder, const Fp8KInt4VPagedKVSpec& spec);
+
+// Core plane inventory in layer-major order; callers may append their own sidecars.
+[[nodiscard]] std::vector<PagedKVPlaneSpec>
+fp8_k_int4_v_paged_kv_plane_specs(const Fp8KInt4VPagedKVSpec& spec);
+
+// Checks and binds a complete core subrange from larger storage. The owning typed pool must
+// separately check its total inventory. The original core-only binder below still requires an
+// exact core-only pool.
+[[nodiscard]] Fp8KInt4VPagedKVLayerView fp8_k_int4_v_paged_kv_layer_subrange(
+    const PagedKVPool& pool, const Fp8KInt4VPagedKVSpec& spec, std::size_t first_core_plane,
+    std::int32_t layer_index, std::int32_t table_row);
 
 // Binds exactly the planes belonging to layer_index and one already-owned block-table row.
 // This validates the physical geometry before a device Op receives raw pointers.
