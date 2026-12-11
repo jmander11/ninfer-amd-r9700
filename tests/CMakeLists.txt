@@ -67,6 +67,9 @@ target_compile_options(ninfer_xattention_oracle_test PRIVATE
 add_test(NAME ninfer_xattention_oracle_test COMMAND ninfer_xattention_oracle_test)
 
 # Model-independent framing and supported host/runtime policies.
+ninfer_add_r9700_test(ninfer_adaptive_draft_test
+  SOURCES test_adaptive_draft.cpp)
+set_tests_properties(ninfer_adaptive_draft_test PROPERTIES LABELS "host")
 ninfer_add_r9700_test(ninfer_speculative_stats_test
   SOURCES test_speculative_stats.cpp)
 ninfer_add_r9700_test(ninfer_artifact_reader_test
