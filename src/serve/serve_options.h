@@ -52,7 +52,7 @@ struct ServeOptions {
     bool enable_vision      = false;
     bool use_device_graph   = true;
     bool allow_prefix_reuse = true;
-    std::optional<std::vector<std::uint32_t>> context_checkpoint_marks;
+    std::vector<std::uint32_t> context_checkpoint_marks;
     bool enable_thinking =
         true; // default thinking mode for the generation prompt (--no-thinking opts out)
     std::optional<ReasoningEffort> default_reasoning_effort; // unset => artifact template default

@@ -6,6 +6,14 @@ Upstream is the RTX 5090/CUDA `dylanbrodiefafard/ninfer` repository’s `experim
 
 Reconciled through upstream `4d5c4f22bf146eeadbfb7d42ed3f141f5bf6131b` (2026-11-07), with the 2026-11-08 AMD ports below. The next sync reviews upstream changes after `4d5c4f22` against current AMD behavior. The fetched `experimental` history was force-updated after the previous `c88d194f` baseline, which remains its ancestor. Upstream previously rewrote the history containing the former `7142d4280123d9df507f863c1ae3d16f50e6476e` baseline; the 2026-10-28 reconciliation below maps its dispositions onto the current history without an ancestry merge.
 
+## Ladder off by default (2026-12-10)
+
+Ported ahead of the next full sync; the baseline is not advanced.
+
+| Upstream | AMD disposition |
+|---|---|
+| `aae66395` context-checkpoint ladder off by default | Ported. `EngineOptions::context_checkpoint_marks` is a plain vector whose empty default disables the prefill ladder; `--context-checkpoints off\|on\|a,b,c` in the CLI and server, with `on` selecting `ninfer::kStandardContextCheckpointMarks`; the serve metrics label reports off/on/custom. AMD keeps MTP as a ladder backend beside DFlash. The Compose deployment follows the new default. |
+
 ## Secondary-source review: SlyBase/vllm-sly-Radiance (2026-11-17)
 
 Reviewed the last 300 non-merge commits (276 after dependency bumps) of `SlyBase/vllm-sly-Radiance` `main` through
