@@ -4,48 +4,68 @@
 #include "targets/qwen4/impl/runtime/ple_feeder_upload.h"
 #include "targets/qwen4/impl/runtime/state.h"
 
+#include <memory>
+
 namespace ninfer::targets::qwen4 {
 
 class ResidentExperts;
 
-// Views passed to the observer are borrowed until the next work on this stream. The observer
-// may enqueue a copy here; the chunk synchronizes before returning. Logits are BF16
-// [physical vocabulary, columns], before softmax; the scoring domain excludes padding.
+// Borrowed device views. The observer may enqueue readback on the supplied stream.
 struct PrefillTrace {
     std::function<void(int layer, const Tensor&, int first_position, hipStream_t)> after_layer;
     std::function<void(const Tensor&, int first_position, hipStream_t)> after_ple;
     std::function<void(const Tensor&, int first_position, hipStream_t)> logits;
 };
 
-// Synchronous whole-chunk prefill, bounded by the startup layout. State, weights, resident
-// placement, n-gram table and the ordered stream outlive Forward.
+struct DecodeRow { int lane; std::int32_t token; };
+struct DecodeResult {
+    // BF16 [physical vocabulary, B]. Use only [0,kTokenDomain) in healthy rows.
+    // Borrowed until the next forward. Retained per-lane copies are available in State.
+    Tensor logits;
+    std::array<bool, kMaxLanes> healthy{};
+};
+enum class DecodeExecution { Graph, EagerDiagnostic };
+
+// Private qualification observer, absent from capture and uninstrumented replay.
+struct DecodeTrace {
+    double gather_ms = 0;
+    std::function<void(const char*, hipStream_t)> mark;
+};
+
+// One shared ordered-stream layer schedule. Program owns all of its operands and the lifetime
+// of the only QSA pool a submitted round may use.
 class Forward {
 public:
-    Forward(const ModelView& model, const ResidentExperts& experts, NgramTable& table, State& state,
-            int max_chunk, ops::MoeActivationProfile profile = ops::MoeActivationProfile::A16,
-            ops::QsaSelectBudget select_budget = kQsaDefaultSelectBudget);
+    Forward(const ModelView& model, const ResidentExperts& experts, State& state,
+            PleRowFeeder& feeder, int max_chunk, ops::MoeActivationProfile profile,
+            ops::QsaSelectBudget select_budget, ForwardLayout layout);
     ~Forward() noexcept;
     Forward(const Forward&) = delete;
     Forward& operator=(const Forward&) = delete;
 
-    void reset();
-    // Borrowed tail logits, restricted to the text token domain, until the next reset or run.
-    [[nodiscard]] Tensor prefill(std::span<const std::int32_t> tokens);
-    // Forward consumes tokens[0:-1]; each output is log P(tokens[i+1] | prefix through i).
-    [[nodiscard]] std::vector<float> score(std::span<const std::int32_t> tokens,
-                                           const PrefillTrace* trace = nullptr);
+    void capture_decode_graphs();
+    void clear_decode_graphs(); // startup only, before rebinding a sizing probe's pool
+    void prefill_chunk(int lane, std::span<const std::int32_t> tokens, bool retain_tail);
+    [[nodiscard]] std::vector<float> score(int lane, std::span<const std::int32_t> tokens,
+                                           const PrefillTrace* trace);
+    [[nodiscard]] DecodeResult decode(std::span<const DecodeRow> rows, DecodeExecution execution,
+                                      DecodeTrace* trace = nullptr, int bad_qsa_row = -1);
 
 private:
-    Forward(const ModelView& model, const ResidentExperts& experts, NgramTable& table,
-            State& state, int max_chunk, ops::MoeActivationProfile profile,
-            ops::QsaSelectBudget select_budget, ForwardLayout layout);
     struct Chunk {
-        int t;
+        int width, rows;
+        int prefill_lane; // -1 selects compact W=1 decode
         Tensor residual, input, output, write_scale;
+        bool* writes_possible = nullptr;
+        [[nodiscard]] int tokens() const { return width * rows; }
+        [[nodiscard]] bool decode() const { return prefill_lane < 0; }
     };
-    void run_chunk(std::span<const std::int32_t> tokens, const PrefillTrace* trace,
-                   bool retain_tail, std::span<const std::int32_t> targets = {},
-                   std::span<float> logprobs = {});
+    [[nodiscard]] Chunk chunk(int width, int rows, int prefill_lane) const;
+    [[nodiscard]] QsaAppendWorkspace append_workspace(int width, int rows) const;
+    void enqueue_decode(int rows, QsaAppendBatch& append, const ops::QsaAppendPanel& panel,
+                        bool* writes_possible = nullptr);
+    void run_chunk(int lane, std::span<const std::int32_t> tokens, const PrefillTrace* trace,
+                   bool retain_tail, std::span<const std::int32_t> targets = {}, std::span<float> logprobs = {});
     void enqueue_layers(Chunk& chunk, int begin_layer, int end_layer, const Tensor& ple_rows,
                         QsaAppendBatch& qsa, const ops::QsaAppendPanel& panel, int max_visible_tokens,
                         int trace_first, const PrefillTrace* trace);
@@ -58,10 +78,13 @@ private:
     void score_chunk(const Tensor& residual, std::span<const std::int32_t> targets,
                      std::span<float> logprobs, int position, const PrefillTrace* trace);
     [[nodiscard]] DeviceSpan storage() const noexcept { return {backing_.data(), backing_.size()}; }
+    [[nodiscard]] Tensor state_slots(int rows) const;
+    void mark(const char* component) const { if (trace_ && trace_->mark) trace_->mark(component, stream_); }
 
-    ModelView model_; // non-owning views; replace routed-table bindings with the immutable slots
+    ModelView model_;
     const ResidentExperts& experts_;
     State& state_;
+    PleRowFeeder& feeder_;
     hipStream_t stream_;
     int max_chunk_;
     ops::MoeActivationProfile profile_;
@@ -69,9 +92,11 @@ private:
     ForwardLayout layout_;
     DeviceBuffer backing_;
     WorkspaceArena work_;
-    PinnedHostBuffer embedding_stage_, append_control_, positions_stage_;
-    PleRowFeeder feeder_;
+    PinnedHostBuffer embedding_stage_, append_lanes_, append_results_, positions_stage_;
+    PinnedHostBuffer decode_ingress_, decode_ple_rows_;
     PleRowUploads uploads_;
+    std::vector<std::unique_ptr<QsaAppendGraph>> decode_graphs_;
+    DecodeTrace* trace_ = nullptr;
 };
 
 } // namespace ninfer::targets::qwen4

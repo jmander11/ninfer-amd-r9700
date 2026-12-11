@@ -83,6 +83,8 @@ public:
     // exactly the tokens and lengths captured by gather_proposals(). Zero discards snapshots.
     // A retired or reset row can only accept zero; other rows can still commit their prefixes.
     void resolve_proposals(ProposalBatch batch, std::span<const ProposalResolution> resolutions);
+    // Ordinary decode updates the existing slot in place; a failed submitted row must retire.
+    void resolve_decode(ProposalBatch batch, std::span<const ProposalResolution> resolutions);
 
     // Best-effort lookahead from committed hashes. Matching successful entries can be reused;
     // failed prefetches are misses. Only a demand read can report an I/O failure to the owner.
@@ -120,6 +122,8 @@ private:
     [[nodiscard]] std::size_t lane_index(std::int32_t lane) const;
     [[nodiscard]] const Lane& active_lane(std::int32_t lane) const;
     [[nodiscard]] bool proposal_uses(std::int32_t lane) const;
+    void resolve(ProposalBatch batch, std::span<const ProposalResolution> resolutions,
+                 bool in_place);
     void wait_pending() noexcept;
     void finish_anchors();
     void anchor_worker(const std::stop_token& stop);

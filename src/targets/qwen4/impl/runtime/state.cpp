@@ -1,50 +1,103 @@
 #include "targets/qwen4/impl/runtime/state.h"
 
-#include "core/device.h"
+#include "targets/qwen4/impl/runtime/stream_safety.h"
 
 #include <stdexcept>
 
 namespace ninfer::targets::qwen4 {
 
-namespace {
-constexpr auto pages_for(int count) {
-    return static_cast<std::uint32_t>((count + kPagedKVPageSize - 1) / kPagedKVPageSize);
-}
-} // namespace
-
-State::State(int context, KvCacheFormat codec, hipStream_t stream)
-    : State(context, stream, plan_prefill_state(context, codec)) {}
-
-State::State(int context, hipStream_t stream, const StateLayout& layout)
-    : context_(context), stream_(stream), backing_(layout.bytes),
+State::State(int context, int lanes, hipStream_t stream, const StateLayout& layout)
+    : context_(context), lanes_(lanes), stream_(stream), backing_(layout.bytes),
       gdn_({backing_.data(), backing_.size()}, layout.gdn),
       ple_history_(layout.ple_history.bind({backing_.data(), backing_.size()})),
-      ple_slot_(layout.ple_slot.bind({backing_.data(), backing_.size()})),
-      tail_logits_(layout.tail_logits.bind({backing_.data(), backing_.size()})),
-      qsa_({backing_.data(), backing_.size()}, layout.qsa, stream_) {}
+      tail_logits_(layout.tail_logits.bind({backing_.data(), backing_.size()})) {}
 
-State::~State() noexcept { (void)hipStreamSynchronize(stream_); }
+State::~State() noexcept { drain_or_abort(stream_); }
 
-void State::reset() {
-    healthy_ = false;
-    HIP_CHECK(hipStreamSynchronize(stream_));
-    qsa_lane_.reset();
-    qsa_lane_.emplace(qsa_, pages_for(context_));
-    qsa_lane_->bind_row(0);
-    gdn_.zero_slot(0, stream_);
-    HIP_CHECK(hipMemsetAsync(ple_history_.data, 0, ple_history_.bytes(), stream_));
-    HIP_CHECK(hipMemsetAsync(ple_slot_.data, 0, ple_slot_.bytes(), stream_));
-    healthy_ = true;
+void State::attach_pool(KvCacheFormat codec, std::uint32_t pages) {
+    if (qsa_) throw std::logic_error("Qwen4 QSA pool already attached");
+    LayoutBuilder layout;
+    const auto qsa = plan_qsa_cache(layout, codec, context_, pages, lanes_);
+    const auto bytes = layout.finish(256);
+    void* storage = nullptr;
+    check_hip(hipMalloc(&storage, bytes), "allocate Qwen4 QSA sizing pool");
+    qsa_backing_.p = storage;
+    qsa_backing_.bytes = bytes;
+    qsa_.emplace(DeviceSpan{qsa_backing_.data(), qsa_backing_.size()}, qsa, stream_);
 }
 
-int State::position() const {
-    if (!healthy_) throw std::logic_error("Qwen4 prefill: reset required");
-    return static_cast<int>(qsa_lane_->frontier());
+void State::detach_pool() {
+    drain_or_abort(stream_);
+    for (auto& lane : members_) lane.qsa.reset();
+    qsa_.reset();
+    qsa_backing_ = {};
 }
 
-void State::fund_append(int end) {
-    const auto pages = pages_for(end);
-    if (pages > qsa_lane_->page_ids().size()) qsa_lane_->materialize_pages(pages);
+std::size_t State::lane_index(int lane) const {
+    if (lane < 0 || lane >= lanes_) throw std::out_of_range("Qwen4 lane index");
+    return static_cast<std::size_t>(lane);
+}
+
+void State::open(int lane, int reserve_tokens) {
+    auto& member = members_[lane_index(lane)];
+    if (member.qsa || !qsa_) throw std::logic_error("Qwen4: lane not available");
+    if (reserve_tokens < 1 || reserve_tokens > context_)
+        throw std::out_of_range("Qwen4: lane reservation outside context");
+    member.qsa.emplace(*qsa_, pages_for_tokens(reserve_tokens));
+    try {
+        member.qsa->bind_row(lane);
+        gdn_.zero_slot(lane, stream_);
+        auto history = ple_history_.slice(2, lane, 1);
+        check_hip(hipMemsetAsync(history.data, 0, history.bytes(), stream_), "reset PLE lane");
+    } catch (...) {
+        drain_or_abort(stream_);
+        member.qsa.reset();
+        throw;
+    }
+    member.reserve_tokens = reserve_tokens;
+    member.tail_ready = false;
+    member.healthy = true;
+}
+
+void State::close(int lane) {
+    auto& member = members_[lane_index(lane)];
+    drain_or_abort(stream_);
+    member.qsa.reset();
+    member.healthy = member.tail_ready = false;
+}
+
+bool State::healthy(int lane) const {
+    const auto& member = members_[lane_index(lane)];
+    return member.qsa && member.healthy && member.qsa->healthy();
+}
+
+const QsaLane& State::active(int lane) const {
+    if (!healthy(lane)) throw std::logic_error("Qwen4: lane is closed or retired");
+    return *members_[lane_index(lane)].qsa;
+}
+
+QsaLane& State::active(int lane) {
+    if (!healthy(lane)) throw std::logic_error("Qwen4: lane is closed or retired");
+    return *members_[lane_index(lane)].qsa;
+}
+
+int State::position(int lane) const { return static_cast<int>(active(lane).frontier()); }
+
+Tensor State::tail(int lane) const {
+    if (!healthy(lane) || !members_[lane_index(lane)].tail_ready)
+        throw std::logic_error("Qwen4: no tail logits at the committed frontier");
+    return tail_logits_.slice(1, lane, 1).slice(0, 0, kTokenDomain);
+}
+
+void State::check_append(int lane, int count) const {
+    if (count < 1 || count > members_[lane_index(lane)].reserve_tokens - position(lane))
+        throw std::out_of_range("Qwen4: append exceeds the lane's reservation");
+}
+
+void State::materialize_append(int lane, int count) {
+    auto& qsa = active(lane);
+    const auto pages = pages_for_tokens(qsa.frontier() + count);
+    if (pages > qsa.page_ids().size()) qsa.materialize_pages(pages);
 }
 
 } // namespace ninfer::targets::qwen4

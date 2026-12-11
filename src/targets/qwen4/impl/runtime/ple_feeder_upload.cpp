@@ -1,6 +1,6 @@
 #include "targets/qwen4/impl/runtime/ple_feeder_upload.h"
 
-#include "core/device.h"
+#include "targets/qwen4/impl/runtime/stream_safety.h"
 #include "ninfer/ops/ple.h"
 
 #include <cstring>
@@ -23,11 +23,16 @@ std::size_t frame_bytes(std::int32_t tokens) {
 } // namespace
 
 PleRowUploads::Frame::Frame(std::size_t capacity) : bytes(capacity) {
-    HIP_CHECK(hipEventCreateWithFlags(&done, hipEventDisableTiming | hipEventBlockingSync));
+    check_hip(hipEventCreateWithFlags(&done, hipEventDisableTiming | hipEventBlockingSync),
+              "create PLE upload fence");
 }
 
 PleRowUploads::Frame::~Frame() {
-    (void)hipEventSynchronize(done);
+    if (hipEventSynchronize(done) != hipSuccess) {
+        std::fputs("Qwen4: cannot establish PLE upload completion; terminating before freeing DMA frames\n",
+                   stderr);
+        std::abort();
+    }
     (void)hipEventDestroy(done);
 }
 
@@ -41,14 +46,15 @@ void PleRowUploads::upload(PleRowFeeder& feeder, std::int32_t part, Tensor& rows
         rows.bytes() != src.size() || src.size() > frame.bytes.size()) {
         throw std::invalid_argument("PleRowUploads: invalid device tensor or part exceeds capacity");
     }
-    HIP_CHECK(hipEventSynchronize(frame.done));
+    check_hip(hipEventSynchronize(frame.done), "wait for PLE upload frame");
     // Both host pointers are ready on this thread; no stream-ordered host callback is needed.
     std::memcpy(frame.bytes.data(), src.data(), src.size());
-    HIP_CHECK(hipMemcpyAsync(rows.data, frame.bytes.data(), src.size(), hipMemcpyHostToDevice, stream));
+    check_hip(hipMemcpyAsync(rows.data, frame.bytes.data(), src.size(), hipMemcpyHostToDevice, stream),
+              "upload PLE rows");
     const auto status = hipEventRecord(frame.done, stream);
     if (status != hipSuccess) {
-        (void)hipStreamSynchronize(stream); // No event owns the submitted copy on this path.
-        HIP_CHECK(status);
+        drain_or_abort(stream); // No event owns the submitted copy on this path.
+        check_hip(status, "record PLE upload fence");
     }
     next_ = 1 - next_;
     feeder.consume_part(part);

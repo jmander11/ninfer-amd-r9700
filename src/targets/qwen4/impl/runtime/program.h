@@ -1,0 +1,94 @@
+#pragma once
+
+#include "targets/qwen4/impl/runtime/forward.h"
+#include "targets/qwen4/impl/runtime/resident_experts.h"
+
+namespace ninfer::targets::qwen4 {
+
+struct ProgramOptions {
+    int context_tokens = 4096;
+    int lanes = 1;
+    int prefill_chunk = kMaxPrefillChunk;
+    KvCacheFormat codec = KvCacheFormat::Nvfp4;
+    ops::QsaSelectBudget select_budget = kQsaDefaultSelectBudget;
+    ops::MoeActivationProfile prefill_activation = ops::MoeActivationProfile::A8;
+    std::optional<int> kv_capacity_tokens;
+    std::size_t headroom_bytes = 64U << 20;
+    std::optional<std::size_t> diagnostic_expert_cap_bytes;
+    std::uint64_t ngram_ram_bytes = 0;
+    bool sampler_enabled = true;
+    // Reservation selectors only; execution is wired by S10b/S13, not this Program.
+    bool reserve_dflash = false;
+    std::size_t reserve_kv_ram_bytes = 0;
+    bool reserve_kv_disk = false;
+};
+
+struct StartupMemoryPlan {
+    std::size_t sampler_bytes = 0;
+    std::size_t dflash_state_bytes = 0, dflash_workspace_bytes = 0, dflash_graph_bytes = 0;
+    std::size_t ram_registration_bytes = 0, disk_staging_bytes = 0;
+    std::size_t tier_host_bytes = 0;
+    std::size_t driver_allowance_bytes = 0;
+    [[nodiscard]] std::size_t device_reservation_bytes() const;
+};
+
+class AutomaticCapacityError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+struct ProgramMemory {
+    std::uint32_t pages = 0;
+    int context_tokens = 0;
+    int full_context_lanes = 0;
+    std::size_t state_bytes = 0, forward_bytes = 0, pool_bytes = 0;
+    std::size_t free_before_graphs = 0, free_after_graphs = 0, free_at_ready = 0;
+    std::size_t headroom_bytes = 0;
+    StartupMemoryPlan startup;
+    std::uint32_t first_over_pages = 0; // zero if the complete envelope fit
+    std::size_t resident_expert_bytes = 0, host_expert_bytes = 0;
+};
+
+// Private target Program. The device and dense model outlive this single ordered-stream owner.
+// A lane's reservation includes its committed frontier and all append rights. One prefill chunk
+// or one compact decode is a scheduling unit; no mixed rounds.
+class Program {
+public:
+    Program(DeviceContext& device, const ModelView& model, const ExpertRecordSource& experts,
+            const NgramHashConstants& ngram, const std::filesystem::path& ngram_path,
+            ProgramOptions options, const artifact::LoadProgress* progress = nullptr);
+
+    static constexpr bool prefill_mixable = false;
+    void open(int lane, int reserve_tokens);
+    void close(int lane);
+    [[nodiscard]] int position(int lane) const { return state_.position(lane); }
+    [[nodiscard]] bool healthy(int lane) const { return state_.healthy(lane); }
+    [[nodiscard]] Tensor tail(int lane) const { return state_.tail(lane); }
+    [[nodiscard]] const ProgramMemory& memory() const { return memory_; }
+    [[nodiscard]] int prefill_chunk_limit() const { return chunk_; }
+
+    // Intermediate chunks can omit the head; the old tail then becomes unavailable.
+    [[nodiscard]] Tensor prefill_chunk(int lane, std::span<const std::int32_t> tokens,
+                                       bool retain_tail = true);
+    [[nodiscard]] std::vector<float> score(int lane, std::span<const std::int32_t> tokens,
+                                           const PrefillTrace* trace = nullptr);
+    [[nodiscard]] DecodeResult decode(std::span<const DecodeRow> rows);
+    [[nodiscard]] DecodeResult decode_eager_diagnostic(std::span<const DecodeRow> rows);
+
+private:
+    friend class ProgramParityAccess;
+    Program(DeviceContext& device, const ModelView& model, const ExpertRecordSource& experts,
+            const NgramHashConstants& ngram, const std::filesystem::path& ngram_path,
+            ProgramOptions options, const artifact::LoadProgress* progress,
+            StateLayout state_layout, ForwardLayout forward_layout);
+
+    int chunk_;
+    ProgramMemory memory_;
+    ResidentExperts experts_;
+    NgramTable table_;
+    PleRowFeeder feeder_;
+    State state_;
+    Forward forward_; // destroyed before every captured operand
+};
+
+} // namespace ninfer::targets::qwen4

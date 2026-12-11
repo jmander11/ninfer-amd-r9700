@@ -278,6 +278,16 @@ PleRowFeeder::ProposalBatch PleRowFeeder::gather_proposals(
 
 void PleRowFeeder::resolve_proposals(ProposalBatch batch,
                                      std::span<const ProposalResolution> resolutions) {
+    resolve(batch, resolutions, false);
+}
+
+void PleRowFeeder::resolve_decode(ProposalBatch batch,
+                                  std::span<const ProposalResolution> resolutions) {
+    resolve(batch, resolutions, true);
+}
+
+void PleRowFeeder::resolve(ProposalBatch batch, std::span<const ProposalResolution> resolutions,
+                           bool in_place) {
     if (batch.owner_ != this || batch.id_ != proposal_id_ || proposal_count_ == 0) {
         throw std::logic_error("PleRowFeeder: stale or foreign proposal batch");
     }
@@ -288,7 +298,7 @@ void PleRowFeeder::resolve_proposals(ProposalBatch batch,
         const auto [accepted, retire] = resolutions[row];
         const auto& staged = proposals_[row];
         const auto limit = retire || staged.lane < 0 ? 0 : staged.valid;
-        if (accepted < 0 || accepted > limit) {
+        if (accepted < 0 || accepted > limit || (in_place && staged.valid > 1)) {
             throw std::invalid_argument("PleRowFeeder: acceptance exceeds the gathered live prefix");
         }
     }
@@ -301,7 +311,7 @@ void PleRowFeeder::resolve_proposals(ProposalBatch batch,
         if (accepted == 0) { continue; }
         const auto last = static_cast<std::size_t>(accepted - 1);
         lane.hash.tokens = {last == 0 ? lane.hash.tokens[1] : staged.tokens[last - 1], staged.tokens[last]};
-        lane.conv_cursor = (lane.conv_cursor + accepted) % conv_slots_per_lane_;
+        if (!in_place) lane.conv_cursor = (lane.conv_cursor + accepted) % conv_slots_per_lane_;
     }
     proposal_count_ = 0;
 }

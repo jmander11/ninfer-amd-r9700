@@ -176,6 +176,7 @@ public:
                       ops::QsaSelectBudget budget = kQsaDefaultSelectBudget);
     // Submit the exact executable and workspace verified at capture. No separate replay mark.
     void submit(QsaAppendGraph& graph);
+    [[nodiscard]] bool writes_possible() const noexcept { return started_ && !capturing_; }
     void enqueue_results();
     void wait_results() const;
     // Resolve after the result copy's fence, independently of any later stream work. accept is
@@ -204,6 +205,7 @@ private:
     std::array<Member, ops::kQsaMaximumBatch> members_{};
     std::uint64_t round_id_;
     unsigned ready_ = 0;
+    bool ingress_queued_ = false;
     bool started_ = false;
     bool capturing_ = false;
     unsigned long long capture_id_ = 0;
@@ -219,6 +221,7 @@ class QsaAppendGraph {
 public:
     QsaAppendGraph(QsaCache& cache, std::span<const QsaAppendRequest> capture_members,
                    QsaAppendWorkspace work, const std::function<void(QsaAppendBatch&)>& body);
+    ~QsaAppendGraph() noexcept;
     QsaAppendGraph(const QsaAppendGraph&) = delete;
     QsaAppendGraph& operator=(const QsaAppendGraph&) = delete;
 
@@ -226,7 +229,7 @@ private:
     friend class QsaAppendBatch;
     const QsaCache* cache_;
     QsaAppendWorkspace work_;
-    DecodeGraphExecutable executable_;
+    hipGraphExec_t executable_ = nullptr;
 };
 
 } // namespace ninfer::targets::qwen4

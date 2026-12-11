@@ -1,6 +1,6 @@
 #include "targets/qwen4/impl/runtime/qsa_state.h"
 
-#include "core/device.h"
+#include "targets/qwen4/impl/runtime/stream_safety.h"
 
 #include <algorithm>
 #include <limits>
@@ -23,7 +23,7 @@ void check_generation(std::uint64_t generation) {
 
 void require_uncaptured(hipStream_t stream) {
     hipStreamCaptureStatus status;
-    HIP_CHECK(hipStreamIsCapturing(stream, &status));
+    check_hip(hipStreamIsCapturing(stream, &status), "check QSA capture status");
     if (status != hipStreamCaptureStatusNone)
         throw std::logic_error("QSA requires its own graph capture transaction");
 }
@@ -73,7 +73,8 @@ QsaCache::QsaCache(DeviceSpan backing, const QsaCacheLayout& layout, hipStream_t
     layers_.reserve(kQsaLayers);
     for (int l = 0; l < kQsaLayers; ++l)
         layers_.push_back(ops::bind_qsa_paged_layer(pool_, layout.core, l));
-    HIP_CHECK(hipEventCreateWithFlags(&results_done_, hipEventDisableTiming | hipEventBlockingSync));
+    check_hip(hipEventCreateWithFlags(&results_done_, hipEventDisableTiming | hipEventBlockingSync),
+              "create QSA result fence");
 }
 
 QsaCache::~QsaCache() noexcept {
@@ -85,7 +86,7 @@ QsaLane::QsaLane(QsaCache& cache, std::uint32_t entitlement)
 
 QsaLane::~QsaLane() noexcept {
     if (allocation_.bound_row() >= 0 || allocation_.mapped_page_count() != 0)
-        (void)hipStreamSynchronize(cache_->stream());
+        drain_or_abort(cache_->stream());
 }
 
 void QsaLane::require_settled() const {
@@ -109,7 +110,7 @@ void QsaLane::unbind_row() {
     if (frontier_ != 0) throw std::logic_error("QSA must truncate its prefix before unbinding");
     if (allocation_.bound_row() >= 0) {
         require_uncaptured(cache_->stream());
-        HIP_CHECK(hipStreamSynchronize(cache_->stream()));
+        drain_or_abort(cache_->stream());
         allocation_.unbind_row();
     }
 }
@@ -132,7 +133,7 @@ void QsaLane::trim_pages(std::uint32_t pages) {
         throw std::logic_error("QSA must truncate its prefix before returning any committed page");
     if (pages < allocation_.mapped_page_count()) {
         require_uncaptured(cache_->stream());
-        HIP_CHECK(hipStreamSynchronize(cache_->stream()));
+        drain_or_abort(cache_->stream());
     }
     allocation_.trim_pages(pages);
 }
@@ -146,7 +147,7 @@ void QsaLane::resize_entitlement(std::uint32_t pages) {
     require_uncaptured(cache_->stream());
     // Recycling pages or reallocating the host table source cannot race a prior upload/read.
     if (pages < old_pages || (allocation_.bound_row() >= 0 && pages > allocation_.page_entitlement()))
-        HIP_CHECK(hipStreamSynchronize(cache_->stream()));
+        drain_or_abort(cache_->stream());
     resize_paged_kv_bundle(std::span(&change, 1));
 }
 
@@ -245,7 +246,7 @@ void QsaAppendBatch::check_capture() const {
     }
     hipStreamCaptureStatus status;
     unsigned long long id = 0;
-    HIP_CHECK(hipStreamGetCaptureInfo(stream_, &status, &id));
+    check_hip(hipStreamGetCaptureInfo(stream_, &status, &id), "check active QSA capture");
     if (status != hipStreamCaptureStatusActive || id != capture_id_)
         throw std::logic_error("QSA layer is outside its owning graph capture");
 }
@@ -263,8 +264,10 @@ void QsaAppendBatch::upload_ingress() {
         work_.host_lanes[i] = {m.row, m.lane->frontier_, m.limit, m.lane->allocation_.mapped_page_count(),
                                m.mapping, round_id_};
     }
-    HIP_CHECK(hipMemcpyAsync(work_.panel.lanes, work_.host_lanes.data(),
-                             work_.host_lanes.first(rows_).size_bytes(), hipMemcpyHostToDevice, stream_));
+    check_hip(hipMemcpyAsync(work_.panel.lanes, work_.host_lanes.data(),
+                             work_.host_lanes.first(rows_).size_bytes(), hipMemcpyHostToDevice, stream_),
+              "upload QSA lane controls");
+    ingress_queued_ = true;
 }
 
 void QsaAppendBatch::append_layer(int layer, const Tensor& k, const Tensor& v,
@@ -278,10 +281,9 @@ void QsaAppendBatch::append_layer(int layer, const Tensor& k, const Tensor& v,
     if (!started_) {
         ops::qsa_validate_append_layer(k, v, index_k, k_norm, index_k_norm, work_.panel, view,
                                        work_.represented_k, stream_);
-        started_ = true;
-        failed_ = true;
         if (!capturing_) upload_ingress();
         ops::qsa_prepare_append(work_.panel, cache_.pool_, stream_);
+        started_ = true;
     }
     failed_ = true;
     ops::qsa_state_append(k, v, index_k, k_norm, index_k_norm, work_.panel, view, work_.represented_k, stream_);
@@ -318,31 +320,52 @@ QsaAppendGraph::QsaAppendGraph(QsaCache& cache, std::span<const QsaAppendRequest
     QsaAppendBatch batch(cache, capture_members, work);
     require_uncaptured(cache.stream());
     batch.capturing_ = true;
-    DecodeGraphDefinition definition;
-    definition.capture(cache.stream(), [&] {
+    const auto stream = cache.stream();
+    hipGraph_t definition = nullptr;
+    check_hip(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "begin QSA capture");
+    try {
         hipStreamCaptureStatus status;
-        HIP_CHECK(hipStreamGetCaptureInfo(cache.stream(), &status, &batch.capture_id_));
+        check_hip(hipStreamGetCaptureInfo(stream, &status, &batch.capture_id_), "query QSA capture");
         if (status != hipStreamCaptureStatusActive)
             throw std::logic_error("QSA graph capture did not start");
         body(batch);
         batch.check_capture();
         if (batch.failed_ || batch.ready_ != QsaAppendBatch::kAllLayers)
             throw std::logic_error("QSA graph did not capture a complete append round");
-        ops::qsa_complete_append(work.panel, cache.stream());
-    });
-    executable_.instantiate(definition);
+        ops::qsa_complete_append(work.panel, stream);
+    } catch (...) {
+        (void)hipStreamEndCapture(stream, &definition);
+        if (definition) (void)hipGraphDestroy(definition);
+        throw;
+    }
+    try {
+        check_hip(hipStreamEndCapture(stream, &definition), "end QSA capture");
+        check_hip(hipGraphInstantiate(&executable_, definition, nullptr, nullptr, 0),
+                  "instantiate QSA graph");
+        check_hip(hipGraphUpload(executable_, stream), "upload QSA graph");
+        check_hip(hipStreamSynchronize(stream), "complete QSA graph upload");
+    } catch (...) {
+        drain_or_abort(stream);
+        if (executable_) (void)hipGraphExecDestroy(executable_);
+        if (definition) (void)hipGraphDestroy(definition);
+        throw;
+    }
+    (void)hipGraphDestroy(definition);
     batch.close(false);
 }
+
+QsaAppendGraph::~QsaAppendGraph() noexcept { (void)hipGraphExecDestroy(executable_); }
 
 void QsaAppendBatch::submit(QsaAppendGraph& graph) {
     if (closed_ || capturing_ || started_ || graph.cache_ != &cache_ || !same_workspace(graph.work_, work_))
         throw std::logic_error("QSA graph replay requires a fresh round with its captured cache and workspace");
     require_uncaptured(stream_);
     check_mappings();
+    upload_ingress();
+    // Only the launch attempt (not the control H2D) can have mutated model state.
     started_ = true;
     failed_ = true;
-    upload_ingress();
-    graph.executable_.launch(stream_);
+    check_hip(hipGraphLaunch(graph.executable_, stream_), "launch QSA graph");
     submitted_ = true;
     ready_ = kAllLayers;
     failed_ = false;
@@ -355,22 +378,23 @@ void QsaAppendBatch::enqueue_results() {
     check_mappings();
     failed_ = true;
     if (!submitted_) ops::qsa_complete_append(work_.panel, stream_);
-    HIP_CHECK(hipMemcpyAsync(work_.host_results.data(), work_.panel.results,
-                             work_.host_results.first(rows_).size_bytes(), hipMemcpyDeviceToHost, stream_));
-    HIP_CHECK(hipEventRecord(cache_.results_done_, stream_));
+    check_hip(hipMemcpyAsync(work_.host_results.data(), work_.panel.results,
+                              work_.host_results.first(rows_).size_bytes(), hipMemcpyDeviceToHost, stream_),
+              "copy QSA row results");
+    check_hip(hipEventRecord(cache_.results_done_, stream_), "record QSA result fence");
     copying_ = true;
     failed_ = false;
 }
 
 void QsaAppendBatch::wait_results() const {
     if (closed_ || !copying_) throw std::logic_error("QSA has no active result copy to wait for");
-    HIP_CHECK(hipEventSynchronize(cache_.results_done_));
+    check_hip(hipEventSynchronize(cache_.results_done_), "wait for QSA results");
 }
 
 void QsaAppendBatch::finish(std::span<const std::uint32_t> accept) {
     if (closed_ || !copying_ || accept.size() != rows_)
         throw std::logic_error("QSA append cannot resolve without one result and decision per row");
-    HIP_CHECK(hipEventQuery(cache_.results_done_));
+    check_hip(hipEventQuery(cache_.results_done_), "query QSA result fence");
     for (std::size_t i = 0; i < rows_; ++i) {
         const Member& m = members_[i];
         const auto [count, status, completed_round] = work_.host_results[i];
@@ -396,10 +420,8 @@ void QsaAppendBatch::close(bool poison) noexcept {
 
 QsaAppendBatch::~QsaAppendBatch() noexcept {
     if (closed_) return;
-    const bool launched = started_ && !capturing_;
-    if (copying_) (void)hipEventSynchronize(cache_.results_done_);
-    else if (launched) (void)hipStreamSynchronize(stream_);
-    close(launched);
+    if (ingress_queued_ || writes_possible()) drain_or_abort(stream_);
+    close(writes_possible());
 }
 
 } // namespace ninfer::targets::qwen4

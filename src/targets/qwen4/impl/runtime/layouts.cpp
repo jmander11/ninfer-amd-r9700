@@ -56,10 +56,8 @@ int qsa_prefill_envelope(int visible, int context, ops::QsaSelectBudget budget) 
                                  kQsaPrefillEnvelopeStep * kQsaPrefillEnvelopeStep);
 }
 
-StateLayout plan_prefill_state(int context, KvCacheFormat codec) {
-    if (context < 1 || context > kMaxContext) {
-        throw std::invalid_argument("Qwen4 prefill: context outside [1, 1048576]");
-    }
+StateLayout plan_state(int lanes) {
+    if (lanes < 1 || lanes > kMaxLanes) throw std::invalid_argument("Qwen4: invalid lane count");
     LayoutBuilder l;
     StateLayout out;
     out.gdn = plan_linear_attention_state_pool(l, {.layers = kGdnLayers,
@@ -67,21 +65,24 @@ StateLayout plan_prefill_state(int context, KvCacheFormat codec) {
                                                    .conv_width = kGdnConvKernel - 1,
                                                    .value_heads = kGdnValueHeads,
                                                    .value_head_dim = kGdnHeadDim,
-                                                   .key_head_dim = kGdnHeadDim});
-    out.ple_history = l.add_tensor(DType::BF16, {ops::kPleHistory, kPleChannels, 1}, 256,
+                                                   .key_head_dim = kGdnHeadDim,
+                                                   .slot_count = lanes});
+    out.ple_history = l.add_tensor(DType::BF16, {ops::kPleHistory, kPleChannels, lanes}, 256,
                                    "PLE history");
-    out.ple_slot = l.add_tensor(DType::I32, {1}, 256, "PLE slot");
-    out.tail_logits = l.add_tensor(DType::BF16, {kVocabRows, 1}, 256, "retained tail logits");
-    const auto pages = (context + kPagedKVPageSize - 1) / kPagedKVPageSize;
-    out.qsa = plan_qsa_cache(l, codec, static_cast<std::uint32_t>(context),
-                            static_cast<std::uint32_t>(pages), 1);
+    out.tail_logits = l.add_tensor(DType::BF16, {kVocabRows, lanes}, 256, "retained tail logits");
     out.bytes = l.finish(256);
     return out;
 }
 
-ForwardLayout plan_prefill_forward(int t, ops::MoeActivationProfile profile, int qsa_context,
-                                    ops::QsaSelectBudget budget) {
-    if (t < 1 || t > kMaxPrefillChunk) {
+std::size_t qsa_pool_bytes(int context, KvCacheFormat codec, int lanes, std::uint32_t pages) {
+    LayoutBuilder layout;
+    static_cast<void>(plan_qsa_cache(layout, codec, context, pages, lanes));
+    return layout.finish(256);
+}
+
+ForwardLayout plan_forward(int max_chunk, ops::MoeActivationProfile profile, int qsa_context,
+                           ops::QsaSelectBudget budget, int lanes) {
+    if (max_chunk < 1 || max_chunk > kMaxPrefillChunk) {
         throw std::invalid_argument("Qwen4 prefill: chunk outside [1, 16384]");
     }
     if (budget != ops::QsaSelectBudget::Blocks512 && budget != ops::QsaSelectBudget::Blocks1024 &&
@@ -91,6 +92,7 @@ ForwardLayout plan_prefill_forward(int t, ops::MoeActivationProfile profile, int
     if (qsa_context < 1 || qsa_context > kMaxContext) {
         throw std::invalid_argument("Qwen4 QSA prefill: invalid context");
     }
+    const int t = std::max(max_chunk, lanes);
     WorkspaceLayoutBuilder work;
     {
         auto scope = work.scope();
@@ -112,13 +114,25 @@ ForwardLayout plan_prefill_forward(int t, ops::MoeActivationProfile profile, int
     {
         auto scope = work.scope();
         static_cast<void>(allocate_qsa(work, t, budget));
-        static_cast<void>(work.alloc_bytes(qsa_scratch_capacity(t, qsa_context, budget)));
+        auto peak = qsa_scratch_capacity(max_chunk, qsa_context, budget);
+        for (int b = 1; b <= lanes; ++b) {
+            peak = std::max({peak,
+                ops::qsa_index_select_workspace_bytes(1, b, qsa_context, budget),
+                ops::qsa_selected_attention_workspace_bytes(1, b, qsa_context, budget)});
+        }
+        static_cast<void>(work.alloc_bytes(peak));
     }
     {
         auto scope = work.scope();
         static_cast<void>(allocate_moe(work, t));
         static_cast<void>(work.alloc_bytes(ops::moe_experts_workspace_capacity_bytes(
-            kMoe, 1, t, profile)));
+            kMoe, 1, max_chunk, profile)));
+    }
+    {
+        auto scope = work.scope();
+        static_cast<void>(allocate_moe(work, lanes));
+        static_cast<void>(work.alloc_bytes(ops::moe_experts_workspace_capacity_bytes(
+            kMoe, 1, lanes, ops::MoeActivationProfile::A16)));
     }
     LayoutBuilder l;
     const auto buf = [&](DType type, std::initializer_list<std::int32_t> dims, const char* label) {
@@ -140,8 +154,9 @@ ForwardLayout plan_prefill_forward(int t, ops::MoeActivationProfile profile, int
     out.score_top_id = buf(DType::I32, {1, group}, "score top id");
     out.score_top_logprob = buf(DType::FP32, {1, group}, "score top log-probability");
     out.score_enabled = buf(DType::I32, {1}, "score row enabled");
-    out.append_lane = l.add(sizeof(ops::QsaAppendLane), 256, "QSA lane control");
-    out.append_result = l.add(sizeof(ops::QsaAppendResult), 256, "QSA append result");
+    out.append_lane = l.add(lanes * sizeof(ops::QsaAppendLane), 256, "QSA lane control");
+    out.append_result = l.add(lanes * sizeof(ops::QsaAppendResult), 256, "QSA append result");
+    out.state_slots = buf(DType::I32, {lanes}, "decode state slot selectors");
     out.qsa_slots = buf(DType::I32, {t}, "QSA slots");
     out.qsa_positions = buf(DType::I32, {t, 3}, "QSA positions");
     out.represented_k = buf(DType::BF16, {kQsaHeadDim, kQsaKvHeads, t}, "represented QSA K");

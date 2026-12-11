@@ -26,6 +26,9 @@ struct ResidentExpertOptions {
     // An explicit Program budget must fit (even before rounding to whole records).
     // Mutually exclusive with the diagnostic cap.
     std::optional<std::size_t> program_budget_bytes = std::nullopt;
+    // Additional host commitments not yet allocated (resident n-grams, RAM/SSD tiers).
+    std::uint64_t future_host_bytes = 0;
+    std::size_t future_pinned_bytes = 0;
 };
 
 struct ResidentExpertPlan {

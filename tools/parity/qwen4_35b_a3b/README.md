@@ -1,4 +1,6 @@
-# Qwen4 40-layer prefill and score parity
+# Qwen4 private Program qualification
+
+## 40-layer prefill and score parity
 
 Use the BF16 checkpoint evidence under `profiles/qwen4/reference/target/` from
 [`tools/reference/qwen4_35b_a3b`](../../reference/qwen4_35b_a3b/). The private driver runs the AMD
@@ -67,3 +69,66 @@ NVFP4 (prose, code, chat and deep for A16; prose for A8). TQ metrics are diagnos
   reference top-64 ID as a singleton plus one bucket for the complement. The paired R9700
   schedule comparison uses exact KL at every position. No BF16-source quality gates are set
   on KL, PPL, or top-1 agreement. Chunking is not bitwise invariant.
+
+## Ordinary decode, graph replay, and sizing
+
+`ninfer_qwen4_decode_qual` is private qualification, not an Engine backend. It exercises one
+whole prefill chunk at a time and then compact decode with one token per lane. All `B=1..C`
+HIP graphs are uploaded at startup. Graph and eager diagnostics must agree on logits bitwise.
+Compact also injects two pre-launch H2D failures and checks the retained continuations. It
+runs distinct histories through B4 → B1 → B3 → B4, crosses a page boundary and recycles a lane.
+It compares idle and active GDN, PLE, committed QSA bytes and tails, then continues a healthy
+peer after a bad QSA row. B=1 vs. compact and teacher-forced comparisons are numerical:
+FP/BF16 profiles can disagree on close MoE routes. KL is `KL(reference || graph)` over the text domain.
+
+Using the `MODEL`, `LOCKS`, `GPU`, `PY`, and token panels above:
+
+```bash
+source .ninfer-local.env
+flock "$LOCKS/build.lock" cmake --build build-r9700 -j 8 --target ninfer_qwen4_decode_qual
+QUAL=build-r9700/src/targets/qwen4/ninfer_qwen4_decode_qual
+RESULT=profiles/qwen4/s8b-fix
+mkdir -p "$RESULT"
+# The repeated 4K benchmark input is not itself a cold suffix source.
+{ head -c 2048 "$OUT/input/code.i32"; head -c 448 "$OUT/input/chat.i32"; } > "$RESULT/held-out.i32"
+for mode in teacher teacher-tq compact; do
+  free -g
+  "$GPU" timeout 100s "$QUAL" "$mode" "${MODEL[@]}" "$OUT/input/prose.i32" "$RESULT/$mode"
+  HIP_VISIBLE_DEVICES= ROCR_VISIBLE_DEVICES= "$PY" tools/parity/qwen4_35b_a3b/compare_decode.py \
+    "${mode%-tq}" "$RESULT/$mode"
+done
+free -g
+"$GPU" timeout 100s "$QUAL" generate "${MODEL[@]}"
+for c in 1 4 8 12; do
+  free -g
+  "$GPU" timeout 150s "$QUAL" bench "${MODEL[@]}" "$OUT/input/bench.i32" "$RESULT/held-out.i32" "$c"
+done
+free -g
+"$GPU" timeout 100s "$QUAL" size "${MODEL[@]}" 262144 12 256
+free -g
+"$GPU" timeout 100s "$QUAL" size "${MODEL[@]}" 4096 4 256 16384 17100
+free -g
+"$GPU" timeout 100s "$QUAL" size "${MODEL[@]}" 1 1 1
+free -g
+# Pass only on the specific capacity rejection. Timeout, signal, and other errors fail.
+rc=0
+"$GPU" timeout 100s "$QUAL" size-required "${MODEL[@]}" 262144 12 256 11264 \
+  > "$RESULT/size-required.log" 2>&1 || rc=$?
+test "$rc" -eq 3 && grep -F \
+  'Qwen4 automatic KV capacity cannot fit one complete 262144-token context' "$RESULT/size-required.log"
+```
+
+The 4K benchmark times 48 settled compact rounds after four warmup rounds for both warm-PLE
+forced decode (prefix IDs) and cold-demand forced decode (held-out code/chat IDs). It reports
+row-cache/RAM hits, physical 4 KiB O_DIRECT page requests and host gather time. The wall rate
+includes lookup, projection and publication, not sampling, prefill or Engine scheduling. C1
+also prints one settled eager round's HIP event intervals; the instrumentation and eager
+launch overhead make this attribution diagnostic, not a decomposition of graph wall time.
+
+Sizing reports availability around graph upload, expert placement, and first use. Auto keeps
+all routed experts in VRAM and probes the adjacent physical page boundary. Explicit capacity
+can place a fixed cold expert tail in mapped host memory only if the requested pool, the tail,
+record staging and optional resident n-gram table fit together. The external reserve is never
+used for the sampler, driver residency, or tier and companion reservations. `size-plan` on the
+companion artifact takes `CONTEXT LANES CHUNK RAM_MiB NGRAM_MiB` and exercises the DFlash, RAM
+registration, disk stage and resident-table budgets; it does not execute DFlash or KV tier I/O.

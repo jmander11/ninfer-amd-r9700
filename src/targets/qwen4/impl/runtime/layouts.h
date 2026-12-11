@@ -9,12 +9,13 @@ namespace ninfer::targets::qwen4 {
 
 struct StateLayout {
     LinearAttentionStatePoolLayout gdn;
-    TensorRegion ple_history, ple_slot, tail_logits;
-    QsaCacheLayout qsa;
+    TensorRegion ple_history, tail_logits;
     std::size_t bytes;
 };
 
-[[nodiscard]] StateLayout plan_prefill_state(int context, KvCacheFormat codec);
+[[nodiscard]] StateLayout plan_state(int lanes);
+[[nodiscard]] std::size_t qsa_pool_bytes(int context, KvCacheFormat codec, int lanes,
+                                         std::uint32_t pages);
 
 inline constexpr int kScoreLogitColumns = 32;
 
@@ -22,12 +23,12 @@ struct ForwardLayout {
     LayoutRegion embedding_image, scratch, append_lane, append_result;
     TensorRegion residual, input, output, write_scale, logits, score_targets, score_logprobs,
         score_top_id, score_top_logprob, score_enabled, ple_rows, qsa_slots, qsa_positions,
-        represented_k;
+        represented_k, state_slots;
     std::size_t bytes;
 };
 
-[[nodiscard]] ForwardLayout plan_prefill_forward(int max_chunk, ops::MoeActivationProfile profile,
-                                                int qsa_context, ops::QsaSelectBudget budget);
+[[nodiscard]] ForwardLayout plan_forward(int max_chunk, ops::MoeActivationProfile profile,
+                                          int qsa_context, ops::QsaSelectBudget budget, int lanes);
 [[nodiscard]] int qsa_prefill_envelope(int visible, int context, ops::QsaSelectBudget budget);
 
 // Shared by the arena dry run and by enqueue. Only one phase's scratch is live at a time;

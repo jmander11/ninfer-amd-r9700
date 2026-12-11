@@ -1,4 +1,4 @@
-#include "targets/qwen4/impl/runtime/forward.h"
+#include "targets/qwen4/impl/runtime/program.h"
 
 #include "core/device.h"
 #include "targets/qwen4/impl/runtime/resident_experts.h"
@@ -128,10 +128,10 @@ private:
     std::array<std::ofstream, kTaps> taps_;
 };
 
-void dump(q::Forward& forward, const q::State& state, const fs::path& out,
+void dump(q::Program& program, const fs::path& out,
           std::span<const std::int32_t> tokens, std::span<const int> splits) {
     fs::create_directories(out);
-    forward.reset();
+    program.open(0, static_cast<int>(tokens.size()));
     write(out / "tokens.i32", tokens);
     TraceFiles files(out, static_cast<int>(tokens.size()));
     const auto trace = files.observer();
@@ -142,10 +142,10 @@ void dump(q::Forward& forward, const q::State& state, const fs::path& out,
     std::vector<std::int32_t> scoring_ids(tokens.begin(), tokens.end());
     scoring_ids.push_back(0);
     const auto run_to = [&](int end) {
-        const int start = state.position();
+        const int start = program.position(0);
         const auto width = end - start;
-        const auto probs = forward.score(std::span(scoring_ids).subspan(start, width + 1), &trace);
-        if (state.position() != end) throw std::logic_error("scorer did not commit its inputs");
+        const auto probs = program.score(0, std::span(scoring_ids).subspan(start, width + 1), &trace);
+        if (program.position(0) != end) throw std::logic_error("scorer did not commit its inputs");
         files.flush_chunk(width);
         for (const float lp : probs) nll.push_back(-lp);
         ends.push_back(end);
@@ -156,12 +156,7 @@ void dump(q::Forward& forward, const q::State& state, const fs::path& out,
     files.close();
     write(out / "nll.f32", std::span<const float>(nll));
     write(out / "chunks.i32", std::span<const std::int32_t>(ends));
-}
-
-void place(q::ResidentExperts& experts, const leaf::LoadedModel& model) {
-    const auto plan = experts.place(q::ExpertRecordSource(model.expert_records()), {});
-    std::cout << "resident bytes=" << plan.resident_bytes << " tail bytes=" << plan.tail_bytes
-              << std::endl;
+    program.close(0);
 }
 
 } // namespace
@@ -201,21 +196,30 @@ int main(int argc, char** argv) {
         ninfer::DeviceContext device;
         const ninfer::artifact::Reader reader(argv[first]);
         const leaf::LoadedModel model(reader, device);
-        q::NgramTable table({.path = argv[first + 1]}, model.ngram_constants());
-        q::State state(max_tokens, tq ? ninfer::KvCacheFormat::TqK4V3 : ninfer::KvCacheFormat::Nvfp4,
-                       device.stream);
-        q::ResidentExperts experts(device);
         const auto activation = a8 ? MoeActivationProfile::A8 : MoeActivationProfile::A16;
+        const auto program_for = [&](int width) {
+            return q::Program(device, model.view(), q::ExpertRecordSource(model.expert_records()),
+                              model.ngram_constants(), argv[first + 1],
+                              {.context_tokens = max_tokens, .prefill_chunk = width,
+                               .codec = tq ? ninfer::KvCacheFormat::TqK4V3 : ninfer::KvCacheFormat::Nvfp4,
+                               .prefill_activation = activation});
+        };
         if (bench) {
+            auto program = program_for(kBenchWidths.front());
             for (const int width : kBenchWidths) {
-                q::Forward forward(model.view(), experts, table, state, width, activation);
-                if (!experts.placed()) place(experts, model);
+                program.open(0, max_tokens);
                 HIP_CHECK(hipStreamSynchronize(device.stream));
                 const auto start = std::chrono::steady_clock::now();
-                const auto tail = forward.prefill(panels.front());
+                auto tokens = std::span<const std::int32_t>(panels.front());
+                Tensor tail;
+                while (!tokens.empty()) {
+                    const auto n = std::min(tokens.size(), static_cast<std::size_t>(width));
+                    tail = program.prefill_chunk(0, tokens.first(n), n == tokens.size());
+                    tokens = tokens.subspan(n);
+                }
                 const double seconds = std::chrono::duration<double>(
                     std::chrono::steady_clock::now() - start).count();
-                if (state.position() != max_tokens || tail.numel() != q::kTokenDomain) {
+                if (program.position(0) != max_tokens || tail.numel() != q::kTokenDomain) {
                     throw std::logic_error("prefill did not commit inputs and produce a domain tail");
                 }
                 std::vector<std::uint16_t> logits(q::kTokenDomain);
@@ -225,12 +229,11 @@ int main(int argc, char** argv) {
                 }
                 std::cout << "chunk=" << width << " tokens=" << max_tokens << " wall_s=" << seconds
                           << " tokens/s=" << max_tokens / seconds << std::endl;
+                program.close(0);
             }
             return 0;
         }
-        q::Forward forward(model.view(), experts, table, state,
-                           dump_mode ? max_tokens : std::min(max_tokens, 4096), activation);
-        place(experts, model);
+        auto program = program_for(dump_mode ? max_tokens : std::min(max_tokens, 4096));
         for (std::size_t i = 0; i < panels.size(); ++i) {
             const fs::path out = argv[static_cast<std::size_t>(first + 3) + 2 * i];
             const std::span<const std::int32_t> tokens(panels[i]);
@@ -239,20 +242,22 @@ int main(int argc, char** argv) {
             profile << (a8 ? "a8" : "a16") << ' ' << (tq ? "tq-k4-v3" : "nvfp4") << '\n';
             profile.close();
             if (dump_mode) {
-                dump(forward, state, out / "one", tokens, {});
+                dump(program, out / "one", tokens, {});
                 const auto splits = tokens.size() > 4097 ? std::span<const int>(kDeepSplits)
                                                          : std::span<const int>(kShortSplits);
-                dump(forward, state, out / "split", tokens, splits);
+                dump(program, out / "split", tokens, splits);
             } else {
                 HeadFile head(out);
                 const q::PrefillTrace trace{.after_layer = {}, .after_ple = {},
                     .logits = [&](const Tensor& x, int, hipStream_t stream) { head.capture(x, stream); }};
                 std::vector<std::int32_t> scoring_ids(tokens.begin(), tokens.end());
                 scoring_ids.push_back(0); // capture the last head row; omit its dummy target
-                auto nll = forward.score(scoring_ids, &trace);
-                if (state.position() != static_cast<int>(tokens.size())) {
+                program.open(0, static_cast<int>(tokens.size()));
+                auto nll = program.score(0, scoring_ids, &trace);
+                if (program.position(0) != static_cast<int>(tokens.size())) {
                     throw std::logic_error("scorer did not commit its inputs");
                 }
+                program.close(0);
                 head.close();
                 nll.pop_back();
                 for (float& lp : nll) lp = -lp;

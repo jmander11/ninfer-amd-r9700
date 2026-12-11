@@ -1,6 +1,8 @@
 #include "targets/qwen4/impl/runtime/resident_experts.h"
 
 #include "core/device.h"
+#include "core/host_memory.h"
+#include "targets/qwen4/impl/runtime/stream_safety.h"
 #include "core/startup_phase.h"
 #include "targets/qwen4_35b_a3b/impl/expert_placement_prior.h"
 
@@ -89,16 +91,20 @@ void notify_progress(const artifact::LoadProgress* progress, std::size_t bytes) 
     }
 }
 
-void drain_failed_upload(hipStream_t stream) noexcept {
-    const auto error = hipStreamSynchronize(stream);
-    if (error != hipSuccess) {
-        // Completion is unproven. Do not unwind into frees of potentially live DMA storage
-        // or let the caller retry on this stream. Process teardown owns recovery now.
-        std::fprintf(stderr, "Qwen4 expert placement: cannot drain failed upload (%s: %s); "
-                             "aborting before freeing DMA buffers\n",
-                     hipGetErrorName(error), hipGetErrorString(error));
-        std::abort();
-    }
+void preflight_host(const ResidentExpertOptions& options, std::size_t tail_growth,
+                    std::size_t upload_bytes) {
+    // ExpertRecordSource streams through four ordinary-RAM O_DIRECT read slots, each with
+    // at most one extra alignment block. Include the simultaneously live pinned H2D slots.
+    constexpr auto read_bytes = 4 * (kExpertRecordsPerRead * kExpertRecordBytes +
+                                     artifact::Reader::direct_io_alignment);
+    constexpr auto allocation_padding = 1U << 20; // host slab alignment and bookkeeping
+    const auto pinned = tail_growth + upload_bytes;
+    require_host_memory(host_memory_budget(), options.future_host_bytes,
+                        kHostMemoryHeadroomBytes + pinned + read_bytes + kTableBytes + allocation_padding,
+                        "Qwen4 expert tail, record staging and resident host tiers");
+    const auto gtt = available_pinned_host_memory();
+    if (pinned > gtt || options.future_pinned_bytes > gtt - pinned)
+        throw std::runtime_error("Qwen4 expert tail, upload staging and pinned tiers exceed GTT budget");
 }
 
 ResidentExpertPlan plan_from_budget(std::size_t budget, ExpertTailPolicy policy,
@@ -194,9 +200,9 @@ ResidentExpertPlan ResidentExperts::place_records(const ExpertRecordSource& sour
                                !options.program_budget_bytes;
     MappedExpertTail tail;
     std::array<std::optional<UploadSlot>, kUploadSlots> staging;
-    if (plan.resident_bytes != 0) {
-        const auto slot_bytes = std::min(plan.resident_bytes,
-                                         kExpertRecordsPerRead * kExpertRecordBytes);
+    const auto slot_bytes = std::min(plan.resident_bytes, kExpertRecordsPerRead * kExpertRecordBytes);
+    preflight_host(options, plan.tail_bytes, kUploadSlots * slot_bytes);
+    if (slot_bytes != 0) {
         for (auto& slot : staging) { slot.emplace(slot_bytes); }
     }
     const auto reduce_resident = [&](std::size_t budget) {
@@ -210,7 +216,13 @@ ResidentExpertPlan ResidentExperts::place_records(const ExpertRecordSource& sour
     // only enlarge the coldest prefix, and do not read any records until the reserve fits.
     DeviceBuffer resident;
     for (;;) {
-        tail.grow_to(plan.tail.count());
+        const auto count = plan.tail.count();
+        if (count > tail.records()) {
+            // Round the incremental check up to include the partial chunk being replaced.
+            const auto growth = count - tail.records() + tail.records() % kMappedExpertRecordsPerChunk;
+            preflight_host(options, growth * kExpertRecordBytes, 0);
+            tail.grow_to(count);
+        }
         const auto free = device_.available_vram();
         const auto room = free > reserve ? free - reserve : 0;
         if (can_grow_tail && plan.resident_bytes > room) {
@@ -249,6 +261,9 @@ ResidentExpertPlan ResidentExperts::place_records(const ExpertRecordSource& sour
         }
         reduce_resident(plan.resident_bytes - deficit);
     }
+    // The table's scan is deferred, but its committed host budget must still be available
+    // after pinning the final tail and before committing the O_DIRECT read buffers.
+    preflight_host(options, 0, 0);
     if (reinterpret_cast<std::uintptr_t>(resident.p) % kSlotAlignment != 0) {
         throw std::runtime_error("resident expert storage is not 256-byte aligned");
     }
@@ -310,7 +325,7 @@ ResidentExpertPlan ResidentExperts::place_records(const ExpertRecordSource& sour
         check_upload(hipStreamSynchronize(stream), "complete record and table uploads");
     } catch (...) {
         // Includes failures enqueueing an event or throwing from load progress with DMA pending.
-        if (work_pending) { drain_failed_upload(stream); }
+        if (work_pending) { drain_or_abort(stream); }
         throw;
     }
     resident_ = std::move(resident);

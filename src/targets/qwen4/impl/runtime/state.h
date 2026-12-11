@@ -6,30 +6,44 @@
 
 namespace ninfer::targets::qwen4 {
 
-// Single ordered lane. The QSA allocation's frontier is authoritative.
+// Persistent per-lane images plus a single shared, separately sized QSA pool.
 class State {
 public:
-    State(int context, KvCacheFormat codec, hipStream_t stream);
+    State(int context, int lanes, hipStream_t stream, const StateLayout& layout);
     ~State() noexcept;
-    State(const State&) = delete;
-    State& operator=(const State&) = delete;
 
-    [[nodiscard]] int position() const;
+    [[nodiscard]] int position(int lane) const;
+    [[nodiscard]] Tensor tail(int lane) const;
+    [[nodiscard]] bool healthy(int lane) const;
 
 private:
+    friend class Program;
     friend class Forward;
-    State(int context, hipStream_t stream, const StateLayout& layout);
-    void reset();
-    void fund_append(int count);
+    friend class ProgramParityAccess;
+    void attach_pool(KvCacheFormat codec, std::uint32_t pages);
+    void detach_pool();
+    void open(int lane, int reserve_tokens);
+    void close(int lane);
+    void check_append(int lane, int count) const;
+    void materialize_append(int lane, int count);
+    [[nodiscard]] const QsaLane& active(int lane) const;
+    [[nodiscard]] QsaLane& active(int lane);
+    [[nodiscard]] std::size_t lane_index(int lane) const;
 
-    int context_;
-    hipStream_t stream_;
+    const int context_, lanes_;
+    const hipStream_t stream_;
     DeviceBuffer backing_;
     LinearAttentionStatePool gdn_;
-    Tensor ple_history_, ple_slot_, tail_logits_;
-    QsaCache qsa_;
-    std::optional<QsaLane> qsa_lane_;
-    bool healthy_ = false;
+    Tensor ple_history_, tail_logits_;
+    DeviceBuffer qsa_backing_;
+    std::optional<QsaCache> qsa_;
+    struct Lane {
+        std::optional<QsaLane> qsa;
+        int reserve_tokens = 0;
+        bool healthy = false;
+        bool tail_ready = false;
+    };
+    std::array<Lane, kMaxLanes> members_;
 };
 
 } // namespace ninfer::targets::qwen4

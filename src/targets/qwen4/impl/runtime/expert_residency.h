@@ -17,6 +17,7 @@ public:
     // Provision slots before streaming. The last partial chunk may be replaced on growth;
     // never call this once any slot has been filled or handed out.
     void grow_to(std::size_t records);
+    [[nodiscard]] std::size_t records() const noexcept { return records_; }
 
     struct Slot {
         std::byte* host;
