@@ -905,7 +905,9 @@ void bounded_idle_defrag(ninfer::DeviceContext& device) {
                     "defrag oracle read failed");
             require(disk.test_fifo_evict_one() && disk.test_fifo_evict_one(),
                     "defrag eviction failed");
-            const auto storage = pack_file_bytes(directory.path);
+            disk.wait_idle_and_fsync();
+            const auto storage   = pack_file_bytes(directory.path);
+            const auto allocated = disk.snapshot().storage_bytes;
             disk.request_idle_spill();
             std::this_thread::sleep_for(std::chrono::milliseconds(300));
             require(packed_object_location(directory.path, cache::DiskObjectKind::Main, page)
@@ -1005,8 +1007,9 @@ void bounded_idle_defrag(ninfer::DeviceContext& device) {
                     "idle defrag did not move and trim");
             disk.set_cache_idle(false);
             disk.wait_idle_and_fsync();
+            // Relocation moves bytes without changing what is allocated once its source is reaped.
             require(pack_file_bytes(directory.path) <= storage &&
-                        disk.snapshot().storage_bytes <= storage,
+                        disk.snapshot().storage_bytes == allocated,
                     "defrag grew or miscounted pack storage");
         }
         cache::KVDiskCache reopened(options);
