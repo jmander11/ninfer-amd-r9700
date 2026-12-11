@@ -328,6 +328,12 @@ public:
         const auto members = std::span(requests).first(b);
         const auto represented = record ? work_.alloc(DType::BF16, {kCore, 2, w, b * kLayers}) : Tensor{};
         auto* probes = graph ? static_cast<Probe*>(work_.alloc_bytes(b * sizeof(Probe)).data) : nullptr;
+        const bool select = graph || invalid_row >= 0 || codec_failure >= 0;
+        constexpr int selected_capacity = qsa::qsa_selected_capacity(state::kQsaDefaultSelectBudget);
+        const auto query = select ? work_.alloc(DType::BF16, {kIndex, 4, w, b}) : Tensor{};
+        const auto ids = select ? work_.alloc(DType::I32, {selected_capacity, w, b}) : Tensor{};
+        const auto counts = select ? work_.alloc(DType::I32, {w, b}) : Tensor{};
+        if (select) HIP_CHECK(hipMemsetAsync(query.data, 0, query.bytes(), stream_));
         const auto append_layers = [&](state::QsaAppendBatch& tx) {
             for (int l = 0; l < kLayers; ++l) {
                 tx.append_layer(l, k.slice(3, l * b, b), v.slice(3, l * b, b),
@@ -336,6 +342,10 @@ public:
                     HIP_CHECK(hipMemcpyAsync(represented.slice(3, l * b, b).data, rep.data, rep.bytes(),
                                              hipMemcpyDeviceToDevice, stream_));
                 }
+                // On a late layer for eager failures (codec failure is injected at L4),
+                // and inside the graph for graph rounds with permuted live membership.
+                if (select && l == (graph ? 0 : kLayers - 1))
+                    tx.select_layer(l, query, iw, kContext, ids, counts, {});
                 if (graph && l == 0) {
                     for (int r = 0; r < b; ++r) {
                         const auto pending = tx.pending_read(l, r);
@@ -404,6 +414,12 @@ public:
                                              hipMemcpyDeviceToHost, stream_));
         std::array<Probe, kBatch> actual{};
         if (graph) HIP_CHECK(hipMemcpyAsync(actual.data(), probes, b * sizeof(Probe), hipMemcpyDeviceToHost, stream_));
+        std::vector<int> selected_counts(select ? w * b : 0);
+        std::vector<int> selected_ids(select ? w * b * selected_capacity : 0);
+        if (select) {
+            HIP_CHECK(hipMemcpyAsync(selected_counts.data(), counts.data, counts.bytes(), hipMemcpyDeviceToHost, stream_));
+            HIP_CHECK(hipMemcpyAsync(selected_ids.data(), ids.data, ids.bytes(), hipMemcpyDeviceToHost, stream_));
+        }
         if (check == RoundCheck::BusyAfterCopy) {
             transaction.wait_results();
             LaterStreamWork later(stream_);
@@ -422,6 +438,15 @@ public:
             rejects<std::logic_error>([&] { skipped.finish(accepted); }, "unsubmitted replay advanced the frontier");
         }
         for (int row = 0; row < b; ++row) {
+            if (select) for (int j = 0; j < w; ++j) {
+                const int col = row * w + j;
+                const int n = row != invalid_row && row != codec_failure && j < active[row]
+                                  ? slot[col] + 1 : 0;
+                require(selected_counts[col] == n, "pending selector saw wrong row, slot or status");
+                for (int i = 0; i < selected_capacity; ++i)
+                    require(selected_ids[col * selected_capacity + i] == (i < n ? i : -1),
+                            "pending selector listed an incorrect prefix or tail");
+            }
             if (row == invalid_row) {
                 require(out[row].status == ops::r9700::kv::Fp8Int4KvAppendInvalidPosition &&
                             out[row].count == 0 && !lane(row).healthy() && lane(row).frontier() == first[row],
@@ -681,6 +706,9 @@ void qualify(KvCacheFormat codec, hipStream_t stream) {
     f.append(2, 4, std::array{2, 4}, std::array{2U, 4U}, 3, -1, true, true);
     f.compare_page(0, 1, 4);
     f.compare_page(1, 0, 4);
+    // Selection runs over pending bytes, but even a successfully replayed selector
+    // must publish nothing when the round accepts no speculative columns.
+    f.append(2, 4, std::array{1, 4}, std::array{0U, 0U}, 4, -1, false, true);
 
     for (int b = 1; b <= kBatch; ++b) {
         for (int w = 1; w <= 8; ++w) {

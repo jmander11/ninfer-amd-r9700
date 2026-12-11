@@ -169,7 +169,7 @@ The plane layout then maps `(feature-or-group, token_offset, head, physical_page
 
 The layout sweep may instantiate all eight independent plane-order combinations and G16/G32 in qualification tools. Production startup instantiates only one compile-time profile, currently the provisional G16 profile above. After the real model gate, losing groups and layout-dispatch branches must be removed.
 
-### Qwen4 QSA append (in development)
+### Qwen4 QSA append and index selection (in development)
 
 The Qwen4 port uses ten QSA layers in one pool, with two 256-feature KV heads per layer. Its
 core uses the same NVFP4 or TQ G16 planes and orders described above. Three additional planes per
@@ -203,7 +203,35 @@ completion marker is written only after all ten layers. Publication checks that 
 round's result-copy event, independently of later work on the stream. Only a resolved contiguous
 prefix advances the frontier; a causal prefix of `n` tokens can read at most `floor(n/4)` sealed
 keys, even if verify physically sealed additional blocks. Padding does not write, and malformed
-or failed rows cannot publish. This append stage does not enable Qwen4 inference.
+or failed rows cannot publish.
+
+Selection uses the pending layer on the same stream as append. It normalizes and rotates each
+of four BF16 index-query heads with the same FP64-reduced index RoPE as sealing, then computes
+FP32 dots against the sealed keys through the lane table. Each head's dot is rectified before
+summing, then divided by `sqrt(128)` (omitted for ranking). The checkpoint's `indexer_budget=2048`
+is in **tokens**, so the default selects **512 complete blocks**. Budgets of 1024 and 2048
+**blocks** are wider runtime choices. No sink or recent complete blocks are exempt from ranking.
+A short prefix lists all visible tokens without scoring; padding and failed rows emit an empty list.
+
+In the upstream/fork contract, lower block IDs win exact FP32 ties within a route, and selected
+logical token IDs are emitted in ascending order, followed by the incomplete causal tail. HF uses
+`torch.topk` without its stable-sort branch: it returns blocks in score order and does not specify
+the tie winner. Compare membership as sets, not output order or a particular HF cutoff tie winner.
+The logical score is shared, but BF16 HF forms RoPE angles in FP32 and rounds RMSNorm outputs,
+rotary coefficients, products, and sums to BF16 before the FP32 score. HIP retains FP32 normalized
+and rotated vectors and reduces angles in FP64. Long positions or close cutoffs can therefore
+produce different winners even without ties. Decode/verify and prefill also associate FP32 dots
+differently; their near-cutoff membership need not agree even though each route is deterministic.
+
+Score slabs are capped at 64 MiB, with additional bounded query and selector scratch. Long rows
+select by tiled radix counts and emit directly in logical order; no core-KV gather or full
+query-by-context matrix is needed. `qsa_index_select_workspace_bytes` sizes scratch for the exact
+call envelope `(W, B, max_visible_tokens, budget)`, not its high-water mark. For example, at `W=16384,
+B=1` the scratch is 100.03 MiB at 262,144 blocks, but 104.06 MiB at 4,112 blocks. A startup arena
+must reserve the maximum across the envelopes actually dispatched. Reserve I32 selected IDs
+(`[4*budget+3,W,B]`, up to 512.19 MiB) and counts (`[W,B]`) separately from scratch. The
+selected-attention consumer and product schedule are later stages; this stage does not enable
+Qwen4 inference.
 
 ## 6. Allocation, entitlement, and mapping
 

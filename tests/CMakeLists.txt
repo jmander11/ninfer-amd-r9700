@@ -153,6 +153,13 @@ if(NINFER_R9700_KV_VALUE_GROUP STREQUAL "16")
   target_link_libraries(ninfer_r9700_qwen4_qsa_append_qual PRIVATE ninfer_r9700_core hip::host)
   add_test(NAME ninfer_qwen4_qsa_native_plan_test COMMAND ninfer_r9700_qwen4_qsa_append_qual --host-only)
   set_tests_properties(ninfer_qwen4_qsa_native_plan_test PROPERTIES LABELS "host")
+  add_executable(ninfer_r9700_qwen4_qsa_index_qual ops/test_qwen4_qsa_index.cpp)
+  target_include_directories(ninfer_r9700_qwen4_qsa_index_qual PRIVATE
+    ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+  target_compile_options(ninfer_r9700_qwen4_qsa_index_qual PRIVATE -ffp-contract=off)
+  target_link_libraries(ninfer_r9700_qwen4_qsa_index_qual PRIVATE ninfer_r9700_core hip::host)
+  add_test(NAME ninfer_qwen4_qsa_index_plan_test COMMAND ninfer_r9700_qwen4_qsa_index_qual --host-only)
+  set_tests_properties(ninfer_qwen4_qsa_index_plan_test PROPERTIES LABELS "host")
 endif()
 
 ninfer_add_r9700_test(ninfer_qwen4_resident_plan_test
@@ -466,6 +473,7 @@ set(ninfer_r9700_qualifiers
   ninfer_r9700_swa_qual
   ninfer_r9700_kv_cache_append_prefix_qual
   ninfer_r9700_qwen4_qsa_append_qual
+  ninfer_r9700_qwen4_qsa_index_qual
   ninfer_r9700_qwen4_ple_qual
   ninfer_r9700_qwen4_moe_qual
   ninfer_r9700_qwen4_hyper_connection_qual

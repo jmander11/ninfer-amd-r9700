@@ -3,6 +3,7 @@
 #include "core/device.h"
 #include "ops/r9700/kv/fp8_int4_kv_append.h"
 #include "ops/r9700/qsa/qsa_rope.h"
+#include "ops/r9700/qsa/qsa_validation.h"
 
 #include <hip/hip_bfloat16.h>
 
@@ -14,34 +15,12 @@ namespace ninfer::ops {
 namespace {
 
 using namespace r9700::kv;
+using namespace qsa_detail;
 constexpr int kWave = 32;
 constexpr int kAxes = 3;
 constexpr int kValidationThreads = 128;
 constexpr int kSealWaves = 4;
 static_assert(kPagedKVPageSize % kQsaBlockTokens == 0);
-
-// theta^(-pair/32), theta = 1e7. Reduce the angle before converting to FP32 so
-// single-precision angle error does not grow with the context length.
-__constant__ double kInvFrequency[kWave] = {
-    1.0, 6.04296390238132863e-01, 3.65174127254837722e-01, 2.20673406908458991e-01,
-    1.33352143216332403e-01, 8.05842187761481865e-02, 4.86967525165863113e-02,
-    2.94272717620928173e-02, 1.77827941003892293e-02, 1.07460782832131743e-02,
-    6.49381631576211298e-03, 3.92418975848453627e-03, 2.37137370566165538e-03,
-    1.43301257023696268e-03, 8.65964323360065387e-04, 5.23299114681494734e-04,
-    3.16227766016837939e-04, 1.91095297497044048e-04, 1.15478198468945822e-04,
-    6.97830584859866353e-05, 4.21696503428582224e-05, 2.54829674797934641e-05,
-    1.53992652605949185e-05, 9.30572040929699043e-06, 5.62341325190349121e-06,
-    3.39820832894255927e-06, 2.05352502645714607e-06, 1.24093776075171953e-06,
-    7.49894209332455848e-07, 4.53158363760081793e-07, 2.73841963426436139e-07,
-    1.65481709994318135e-07,
-};
-
-__device__ void index_rope_coefficients(int position, int pair, float& sine, float& cosine) {
-    constexpr double kTwoPi = 6.28318530717958648;
-    const double angle = static_cast<double>(position) * kInvFrequency[pair];
-    sincosf(static_cast<float>(angle - nearbyint(angle * (1.0 / kTwoPi)) * kTwoPi), &sine,
-            &cosine);
-}
 
 __device__ float wave_sum(float x) {
     for (int delta = kWave / 2; delta > 0; delta /= 2) x += __shfl_xor(x, delta, kWave);
@@ -244,13 +223,6 @@ template <class T> bool aligned(const void* ptr) {
     return ptr != nullptr && reinterpret_cast<std::uintptr_t>(ptr) % alignof(T) == 0;
 }
 
-void require_tensor(const Tensor& t, DType dtype, std::array<int, 4> shape, std::size_t alignment) {
-    if (t.data == nullptr || reinterpret_cast<std::uintptr_t>(t.data) % alignment != 0 ||
-        t.dtype != dtype || !t.is_contiguous() || !std::equal(shape.begin(), shape.end(), t.ne)) {
-        throw std::invalid_argument("QSA append tensor geometry, dtype or alignment is invalid");
-    }
-}
-
 Columns bind_columns(const QsaAppendPanel& panel, const Tensor& tables, hipStream_t stream) {
     const int w = panel.slots.ne[0], b = panel.slots.ne[1];
     if (!aligned<QsaAppendLane>(panel.lanes) || !aligned<QsaAppendResult>(panel.results) ||
@@ -265,43 +237,6 @@ Columns bind_columns(const QsaAppendPanel& panel, const Tensor& tables, hipStrea
     return {static_cast<const std::int32_t*>(panel.slots.data),
             static_cast<const std::int32_t*>(panel.positions.data), panel.lanes, panel.results,
             static_cast<const std::int32_t*>(tables.data), w, tables.ne[0]};
-}
-
-struct ByteRange {
-    std::uintptr_t begin;
-    std::size_t bytes;
-};
-
-ByteRange range(const void* ptr, std::size_t bytes) {
-    const auto begin = reinterpret_cast<std::uintptr_t>(ptr);
-    if (bytes > UINTPTR_MAX - begin) throw std::invalid_argument("QSA append byte range overflows");
-    return {begin, bytes};
-}
-
-ByteRange range(const Tensor& t) { return range(t.data, t.bytes()); }
-
-void disjoint(ByteRange a, ByteRange b) {
-    if (a.begin < b.begin + b.bytes && b.begin < a.begin + a.bytes)
-        throw std::invalid_argument("QSA append writable range overlaps live storage");
-}
-
-std::array<ByteRange, 3> panel_inputs(const QsaAppendPanel& panel) {
-    return {range(panel.slots), range(panel.positions),
-            range(panel.lanes, panel.slots.ne[1] * sizeof(QsaAppendLane))};
-}
-
-ByteRange result_range(const QsaAppendPanel& panel) {
-    return range(panel.results, panel.slots.ne[1] * sizeof(QsaAppendResult));
-}
-
-template <std::size_t N>
-void check_pool_aliases(const PagedKVPool& pool, const std::array<ByteRange, N>& ranges) {
-    const auto check = [&](const Tensor& storage) {
-        const auto p = range(storage);
-        for (auto r : ranges) disjoint(p, r);
-    };
-    check(pool.block_tables());
-    for (std::size_t i = 0; i < pool.plane_count(); ++i) check(pool.plane(i));
 }
 
 void check_panel_aliases(const std::array<ByteRange, 3>& inputs, ByteRange results) {

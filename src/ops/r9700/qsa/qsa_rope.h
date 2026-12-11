@@ -26,4 +26,30 @@ __device__ __forceinline__ void core_rope_coefficients(int position, int pair, f
     sincosf(angle, &sine, &cosine);
 }
 
+// FP64 constants and angle reduction for both sides of the indexer. Reduce before
+// FP32 sin/cos so phase error does not grow with the native context length.
+namespace {
+__device__ __constant__ double kIndexInvFrequency[32] = {
+    1.0, 6.04296390238132863e-01, 3.65174127254837722e-01, 2.20673406908458991e-01,
+    1.33352143216332403e-01, 8.05842187761481865e-02, 4.86967525165863113e-02,
+    2.94272717620928173e-02, 1.77827941003892293e-02, 1.07460782832131743e-02,
+    6.49381631576211298e-03, 3.92418975848453627e-03, 2.37137370566165538e-03,
+    1.43301257023696268e-03, 8.65964323360065387e-04, 5.23299114681494734e-04,
+    3.16227766016837939e-04, 1.91095297497044048e-04, 1.15478198468945822e-04,
+    6.97830584859866353e-05, 4.21696503428582224e-05, 2.54829674797934641e-05,
+    1.53992652605949185e-05, 9.30572040929699043e-06, 5.62341325190349121e-06,
+    3.39820832894255927e-06, 2.05352502645714607e-06, 1.24093776075171953e-06,
+    7.49894209332455848e-07, 4.53158363760081793e-07, 2.73841963426436139e-07,
+    1.65481709994318135e-07,
+};
+} // namespace
+
+__device__ __forceinline__ void index_rope_coefficients(int position, int pair, float& sine,
+                                                       float& cosine) {
+    constexpr double kTwoPi = 6.28318530717958648;
+    const double angle = static_cast<double>(position) * kIndexInvFrequency[pair];
+    sincosf(static_cast<float>(angle - nearbyint(angle * (1.0 / kTwoPi)) * kTwoPi), &sine,
+            &cosine);
+}
+
 } // namespace ninfer::ops::qsa_detail

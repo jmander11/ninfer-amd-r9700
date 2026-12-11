@@ -17,6 +17,9 @@ static_assert(kQsaHeadDim == ops::kQsaHeadDim && kQsaKvHeads == ops::kQsaKvHeads
               kMaxPrefillChunk == ops::kQsaMaximumWidth && kMaxContext == ops::kQsaMaximumContext &&
               kDflashWidth == ops::kQsaMaximumVerifyWidth);
 
+// Checkpoint indexer_budget=2048 tokens, with indexer_compress_ratio=4.
+inline constexpr auto kQsaDefaultSelectBudget = ops::QsaSelectBudget::Blocks512;
+
 struct QsaCacheLayout {
     Fp8KInt4VPagedKVSpec core;
     PagedKVPoolLayout storage;
@@ -167,6 +170,10 @@ public:
     void append_layer(int layer, const Tensor& k, const Tensor& v, const Tensor& index_k,
                       const Tensor& k_norm, const Tensor& index_k_norm);
     [[nodiscard]] QsaPendingLayerRead pending_read(int layer, std::size_t row) const;
+    void select_layer(int layer, const Tensor& index_q, const Tensor& q_norm,
+                      int max_visible_tokens, const Tensor& selected_ids,
+                      const Tensor& selected_count, DeviceSpan scratch,
+                      ops::QsaSelectBudget budget = kQsaDefaultSelectBudget);
     // Submit the exact executable and workspace verified at capture. No separate replay mark.
     void submit(QsaAppendGraph& graph);
     void enqueue_results();

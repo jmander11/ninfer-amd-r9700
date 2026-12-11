@@ -10,6 +10,7 @@ namespace ninfer::ops {
 inline constexpr int kQsaHeadDim = 256;
 inline constexpr int kQsaKvHeads = 2;
 inline constexpr int kQsaIndexHeadDim = 128;
+inline constexpr int kQsaIndexQueryHeads = 4;
 inline constexpr int kQsaBlockTokens = 4;
 inline constexpr int kQsaPageBlocks = kPagedKVPageSize / kQsaBlockTokens;
 inline constexpr int kQsaMaximumContext = 1048576;
@@ -23,6 +24,14 @@ inline constexpr int kQsaMaximumVerifyWidth = 8;
 }
 
 struct QsaAppendPanel;
+
+// Budget in complete blocks, not tokens. The checkpoint's 2048 tokens are 512
+// blocks; 1024 and 2048 blocks are wider runtime choices.
+enum class QsaSelectBudget : int { Blocks512 = 512, Blocks1024 = 1024, Blocks2048 = 2048 };
+
+[[nodiscard]] constexpr int qsa_selected_capacity(QsaSelectBudget budget) noexcept {
+    return kQsaBlockTokens * static_cast<int>(budget) + kQsaBlockTokens - 1;
+}
 
 // All core layers first, then three sidecars per layer. The same physical page ID from
 // block_tables addresses all seven planes. The core view's block_table is not used: the
@@ -40,6 +49,9 @@ private:
     friend void qsa_validate_append_layer(const Tensor&, const Tensor&, const Tensor&, const Tensor&,
                                           const Tensor&, const QsaAppendPanel&,
                                           const QsaPagedLayer&, const Tensor&, hipStream_t);
+    friend void qsa_index_select(const Tensor&, const Tensor&, const QsaAppendPanel&,
+                                 const QsaPagedLayer&, QsaSelectBudget, int, const Tensor&,
+                                 const Tensor&, DeviceSpan, hipStream_t);
     QsaPagedLayer(const PagedKVPool& pool, Fp8KInt4VPagedKVLayerView core, Tensor index_keys,
                   Tensor positions, Tensor block_keys)
         : pool_(&pool), core_(core), index_keys_(index_keys), positions_(positions), block_keys_(block_keys) {}
@@ -137,5 +149,48 @@ void qsa_validate_append_layer(const Tensor& k, const Tensor& v, const Tensor& i
 void qsa_state_append(const Tensor& k, const Tensor& v, const Tensor& index_k,
                       const Tensor& k_norm, const Tensor& index_k_norm, const QsaAppendPanel& panel,
                       const QsaPagedLayer& layer, const Tensor& represented_k, hipStream_t stream);
+
+/**
+ * Select from the pending layer after its append, on the same stream. BF16 index_q
+ * [128,4,W,B] and q_norm [128] are represented projections and a zero-centered gamma.
+ * Normalize each head (epsilon 1e-6) and apply FP64-reduced index RoPE at its own
+ * panel position as in sealing, without an intermediate BF16 cast. Rank the sealed
+ * FP32 keys by sum_h max(0, dot(q_h, key)) / sqrt(128), using FP32 dots and the
+ * unscaled sum for ranking. Only floor((slot+1)/4) blocks are visible, even when
+ * later verify columns have sealed more. Exact FP32 ties prefer smaller logical IDs
+ * within each route; different FP32 dot reduction orders need not agree near the cutoff.
+ *
+ * This is the upstream arithmetic profile, not BF16 Transformers parity. HF uses
+ * the same logical formula (including ReLU per head before summation), but forms
+ * angles in FP32 and rounds RMSNorm, rotary coefficients, products and sums to BF16
+ * before the FP32 score. Membership can differ at long positions or close cutoffs
+ * without a tie. HF's default topk does not guarantee the lower-ID tie winner and
+ * returns blocks in score order; the deterministic ordering below is ours/upstream's.
+ *
+ * selected_ids [4*budget+3,W,B] contains the four logical slots of each winning
+ * block in increasing order, then the incomplete causal tail and -1 padding.
+ * selected_count [W,B] counts the occupied entries. If undersubscribed, include
+ * the whole visible prefix without scoring. There are no mandatory sink or recent
+ * complete blocks. Padded columns and failed rows have count zero and all -1 IDs.
+ *
+ * max_visible_tokens is a fixed host envelope, not the causal frontier. Live
+ * queries exceeding it, invalid visible mappings, or nonfinite ranked Q set the
+ * pending row's status so it cannot publish. Inputs, results and the consumed
+ * scratch range must not overlap pool storage; writes must not alias other live
+ * inputs. Scratch is caller-owned, 256-byte aligned, and may be reused on the
+ * stream after this Op. No allocation or host readback; fixed-address graph safe.
+ */
+// Scratch only, for the exact dispatched (width, rows, max_visible_tokens, budget)
+// envelope; does NOT include selected_ids or selected_count. Scratch can be larger
+// for shorter contexts due to slab/tile geometry. For a shared startup arena reserve
+// the maximum over the envelopes actually dispatched, not just the longest context,
+// and size the I32 outputs separately.
+[[nodiscard]] std::size_t qsa_index_select_workspace_bytes(int width, int rows,
+                                                            int max_visible_tokens,
+                                                            QsaSelectBudget budget);
+void qsa_index_select(const Tensor& index_q, const Tensor& q_norm, const QsaAppendPanel& panel,
+                      const QsaPagedLayer& layer, QsaSelectBudget budget, int max_visible_tokens,
+                      const Tensor& selected_ids, const Tensor& selected_count, DeviceSpan scratch,
+                      hipStream_t stream);
 
 } // namespace ninfer::ops

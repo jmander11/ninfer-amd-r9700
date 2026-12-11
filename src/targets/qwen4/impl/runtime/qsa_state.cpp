@@ -298,6 +298,20 @@ QsaPendingLayerRead QsaAppendBatch::pending_read(int layer, std::size_t row) con
                                &work_.panel.lanes[row], &work_.panel.results[row]);
 }
 
+void QsaAppendBatch::select_layer(int layer, const Tensor& index_q, const Tensor& q_norm,
+                                  int max_visible_tokens, const Tensor& selected_ids,
+                                  const Tensor& selected_count, DeviceSpan scratch, ops::QsaSelectBudget budget) {
+    const auto read = pending_read(layer, 0);
+    check_mappings();
+    if (max_visible_tokens <= 0 || static_cast<unsigned>(max_visible_tokens) > cache_.max_context_)
+        throw std::invalid_argument("QSA selection envelope exceeds the cache context");
+    // A launch failure must prevent resolution, even if some selector kernels were queued.
+    failed_ = true;
+    ops::qsa_index_select(index_q, q_norm, work_.panel, read.layer(), budget, max_visible_tokens,
+                          selected_ids, selected_count, scratch, stream_);
+    failed_ = false;
+}
+
 QsaAppendGraph::QsaAppendGraph(QsaCache& cache, std::span<const QsaAppendRequest> capture_members,
                                QsaAppendWorkspace work, const std::function<void(QsaAppendBatch&)>& body)
     : cache_(&cache), work_(work) {
