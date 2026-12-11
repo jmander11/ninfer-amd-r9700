@@ -1,0 +1,136 @@
+#include "targets/qwen4/impl/runtime/layouts.h"
+
+#include "ninfer/ops/embedding.h"
+#include "ninfer/ops/gated_delta_net.h"
+#include "ninfer/ops/gdn_input_proj.h"
+#include "ninfer/ops/hyper_connection.h"
+#include "ninfer/ops/moe_experts.h"
+
+#include <algorithm>
+#include <stdexcept>
+
+namespace ninfer::targets::qwen4 {
+namespace {
+
+// Bound wasted index scoring to at most 1023 tokens while keeping the startup scan
+// over exact dispatch geometries small. Undersubscribed prefixes need no scratch.
+constexpr int kQsaPrefillEnvelopeStep = 1024;
+
+std::size_t index_scratch_capacity(int max_width, int context, ops::QsaSelectBudget budget) {
+    std::size_t peak = 0;
+    for (int visible = ops::qsa_selected_capacity(budget) + 1; visible <= context;) {
+        const int envelope = qsa_prefill_envelope(visible, context, budget);
+        // Slab/tile metadata can peak at an intermediate context or width. Ask the
+        // selector for its exact scratch rather than sizing from the largest shape.
+        for (int width = 1; width <= std::min(max_width, envelope); ++width) {
+            peak = std::max(peak, ops::qsa_index_select_workspace_bytes(width, 1, envelope, budget));
+        }
+        visible = envelope + 1;
+    }
+    return peak;
+}
+
+} // namespace
+
+int qsa_prefill_envelope(int visible, int context, ops::QsaSelectBudget budget) {
+    if (visible <= ops::qsa_selected_capacity(budget)) return visible;
+    return std::min(context, (visible + kQsaPrefillEnvelopeStep - 1) /
+                                 kQsaPrefillEnvelopeStep * kQsaPrefillEnvelopeStep);
+}
+
+StateLayout plan_prefill_state(int context, KvCacheFormat codec) {
+    if (context < 1 || context > kMaxContext) {
+        throw std::invalid_argument("Qwen4 prefill: context outside [1, 1048576]");
+    }
+    LayoutBuilder l;
+    StateLayout out;
+    out.gdn = plan_linear_attention_state_pool(l, {.layers = kGdnLayers,
+                                                   .conv_channels = kGdnConvChannels,
+                                                   .conv_width = kGdnConvKernel - 1,
+                                                   .value_heads = kGdnValueHeads,
+                                                   .value_head_dim = kGdnHeadDim,
+                                                   .key_head_dim = kGdnHeadDim});
+    out.ple_history = l.add_tensor(DType::BF16, {ops::kPleHistory, kPleChannels, 1}, 256,
+                                   "PLE history");
+    out.ple_slot = l.add_tensor(DType::I32, {1}, 256, "PLE slot");
+    out.tail_logits = l.add_tensor(DType::BF16, {kVocabRows, 1}, 256, "retained tail logits");
+    const auto pages = (context + kPagedKVPageSize - 1) / kPagedKVPageSize;
+    out.qsa = plan_qsa_cache(l, codec, static_cast<std::uint32_t>(context),
+                            static_cast<std::uint32_t>(pages), 1);
+    out.bytes = l.finish(256);
+    return out;
+}
+
+ForwardLayout plan_prefill_forward(int t, ops::MoeActivationProfile profile, int qsa_context,
+                                    ops::QsaSelectBudget budget) {
+    if (t < 1 || t > kMaxPrefillChunk) {
+        throw std::invalid_argument("Qwen4 prefill: chunk outside [1, 16384]");
+    }
+    if (budget != ops::QsaSelectBudget::Blocks512 && budget != ops::QsaSelectBudget::Blocks1024 &&
+        budget != ops::QsaSelectBudget::Blocks2048) {
+        throw std::invalid_argument("Qwen4 QSA selection budget must be 512, 1024 or 2048 blocks");
+    }
+    if (qsa_context < 0 || qsa_context > kMaxContext) {
+        throw std::invalid_argument("Qwen4 QSA prefill: invalid context");
+    }
+    WorkspaceLayoutBuilder work;
+    {
+        auto scope = work.scope();
+        static_cast<void>(work.alloc_bytes(
+            ops::hyper_connection_read_workspace_bytes(kHyperConnection, t)));
+    }
+    {
+        auto scope = work.scope();
+        static_cast<void>(allocate_gdn(work, t));
+        static_cast<void>(work.alloc_bytes(std::max(
+            ops::gdn_input_proj_conv_workspace_capacity_bytes(t),
+            ops::gated_delta_net_workspace_capacity_bytes(t, true, kGdnValueHeads))));
+    }
+    {
+        auto scope = work.scope();
+        static_cast<void>(allocate_ple(work, t));
+        static_cast<void>(work.alloc_bytes(ops::ple_inject_workspace_bytes(t)));
+    }
+    if (qsa_context != 0) {
+        auto scope = work.scope();
+        static_cast<void>(allocate_qsa(work, t, budget));
+        static_cast<void>(work.alloc_bytes(index_scratch_capacity(t, qsa_context, budget)));
+    }
+    {
+        auto scope = work.scope();
+        static_cast<void>(allocate_moe(work, t));
+        static_cast<void>(work.alloc_bytes(ops::moe_experts_workspace_capacity_bytes(
+            kMoe, 1, t, profile)));
+    }
+    LayoutBuilder l;
+    const auto buf = [&](DType type, std::initializer_list<std::int32_t> dims, const char* label) {
+        return l.add_tensor(type, dims, 256, label);
+    };
+    const int group = std::min(t, kScoreLogitColumns);
+    ForwardLayout out;
+    out.embedding_image = l.add(ops::embedding_stage_capacity_bytes(QType::BF16_CTRL, kHidden, t),
+                                256, "embedding image");
+    out.scratch = l.add(work.peak_bytes(), 256, "forward workspace");
+    out.ple_rows = buf(DType::U8, {ops::kPleRecordBytes, kNgramHeads, t}, "PLE row panel");
+    out.residual = buf(DType::BF16, {kHidden, ops::kHyperConnectionStreams, t}, "residual streams");
+    out.input = buf(DType::BF16, {kHidden, t}, "block input");
+    out.output = buf(DType::BF16, {kHidden, t}, "block output");
+    out.write_scale = buf(DType::FP32, {ops::kHyperConnectionStreams, t}, "HC write scale");
+    out.logits = buf(DType::BF16, {kVocabRows, group}, "logits group");
+    out.score_targets = buf(DType::I32, {t}, "score targets");
+    out.score_logprobs = buf(DType::FP32, {t}, "score log-probabilities");
+    out.score_top_id = buf(DType::I32, {1, group}, "score top id");
+    out.score_top_logprob = buf(DType::FP32, {1, group}, "score top log-probability");
+    out.score_enabled = buf(DType::I32, {1}, "score row enabled");
+    if (qsa_context != 0) {
+        out.append_lane = l.add(sizeof(ops::QsaAppendLane), 256, "QSA lane control");
+        out.append_result = l.add(sizeof(ops::QsaAppendResult), 256, "QSA append result");
+        out.qsa_slots = buf(DType::I32, {t}, "QSA slots");
+        out.qsa_positions = buf(DType::I32, {t, 3}, "QSA positions");
+        out.represented_k = buf(DType::BF16, {kQsaHeadDim, kQsaKvHeads, t}, "represented QSA K");
+    }
+    out.bytes = l.finish(256);
+    return out;
+}
+
+} // namespace ninfer::targets::qwen4

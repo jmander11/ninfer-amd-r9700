@@ -117,7 +117,7 @@ void PleRowFeeder::begin(std::int32_t lane, std::span<const std::int32_t> tokens
     }
     const auto initial = active_lane(lane).hash;
     if (tokens.empty() || tokens.size() > static_cast<std::size_t>(max_tokens_) || part_tokens < 1 ||
-        std::ranges::any_of(tokens, invalid_token)) {
+        std::ranges::any_of(tokens, [](std::int32_t id) { return id < 0 || id >= kVocabRows; })) {
         throw std::invalid_argument("PleRowFeeder: bad prefill tokens or part size");
     }
     finish_anchors();

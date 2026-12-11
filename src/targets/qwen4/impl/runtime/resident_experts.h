@@ -56,6 +56,7 @@ public:
     // The address is stable even before place(), for graph capture only. Do not execute an Op
     // reading this view until place() returns. Settle all consumers before destroying the owner.
     [[nodiscard]] Tensor layer_table(std::int32_t layer) const;
+    [[nodiscard]] bool placed() const noexcept { return state_ == State::Placed; }
 
     // Resolve measured AMD VRAM/GTT costs before streaming once into fixed slots. Return the
     // actual plan. Progress may abort the pass before commit; completion is a best-effort

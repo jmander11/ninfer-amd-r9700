@@ -183,6 +183,8 @@ add_library(ninfer_qwen4_ple_upload STATIC targets/qwen4/impl/runtime/ple_feeder
 ninfer_r9700_internal_includes(ninfer_qwen4_ple_upload)
 target_link_libraries(ninfer_qwen4_ple_upload PUBLIC ninfer_qwen4_ple_host ninfer_r9700_core)
 
+add_subdirectory(targets/qwen4)
+
 find_package(PkgConfig REQUIRED)
 if(NINFER_BUILD_APPS)
   pkg_check_modules(NINFER_LIBCURL REQUIRED IMPORTED_TARGET libcurl)
