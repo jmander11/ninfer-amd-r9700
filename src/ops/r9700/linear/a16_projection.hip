@@ -419,6 +419,11 @@ void project_bf16(const Tensor& x, const Tensor& w, Tensor& y, hipStream_t strea
 
 } // namespace
 
+void r9700::linear::validate_fp8_a16_projection(const Tensor& x, const Weight& w,
+                                                std::span<const Tensor> outputs) {
+    (void)bind_fp8(x, w, outputs);
+}
+
 void r9700::linear::fp8_a16_projection(const Tensor& x, const Weight& w,
                                        std::span<const Tensor> outputs, hipStream_t stream) {
     project_fp8(x, w, outputs, stream);

@@ -255,6 +255,15 @@ target_compile_options(ninfer_r9700_qwen4_dense_projection_qual PRIVATE
   -fno-fast-math -ffp-contract=off)
 target_link_libraries(ninfer_r9700_qwen4_dense_projection_qual PRIVATE ninfer_r9700_core)
 
+add_executable(ninfer_r9700_qwen4_moe_qual
+  ${PROJECT_SOURCE_DIR}/tools/r9700/qwen4_moe_qual.cpp
+  ops/test_qwen4_moe.cpp)
+target_include_directories(ninfer_r9700_qwen4_moe_qual PRIVATE
+  ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/tests)
+target_compile_options(ninfer_r9700_qwen4_moe_qual PRIVATE
+  -fno-fast-math -ffp-contract=off)
+target_link_libraries(ninfer_r9700_qwen4_moe_qual PRIVATE ninfer_r9700_core)
+
 # The registry probe is declared with the core qualifiers and becomes a linked observable test
 # only when the public Engine target is available.
 target_link_libraries(ninfer_r9700_registry_qual PRIVATE ninfer_engine)
@@ -384,6 +393,7 @@ set(ninfer_r9700_qualifiers
   ninfer_r9700_grouped_dynamic_conv_qual
   ninfer_r9700_swa_qual
   ninfer_r9700_kv_cache_append_prefix_qual
+  ninfer_r9700_qwen4_moe_qual
   ninfer_r9700_kv_ram_qual
   ninfer_r9700_sampling_qual
   ninfer_r9700_token_logprobs_qual
