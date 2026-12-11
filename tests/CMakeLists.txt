@@ -117,6 +117,27 @@ ninfer_add_r9700_test(ninfer_r9700_a8q4_scalar_base_bounds_test
   LIBRARIES ninfer_r9700_core)
 set_tests_properties(ninfer_r9700_a8q4_scalar_base_bounds_test PROPERTIES LABELS "host")
 
+ninfer_add_r9700_test(ninfer_qwen4_ple_host_test
+  SOURCES targets/qwen4_35b_a3b/test_ple_host.cpp
+  LIBRARIES ninfer_qwen4_ple_host ninfer_artifact)
+target_link_options(ninfer_qwen4_ple_host_test PRIVATE -Wl,--wrap=pread)
+set_tests_properties(ninfer_qwen4_ple_host_test PROPERTIES LABELS "host" TIMEOUT 30)
+set(NINFER_QWEN4_PLE_TABLE "" CACHE FILEPATH "Explicit Qwen4 n-gram table for the PLE real host test")
+set(NINFER_QWEN4_PLE_ARTIFACT "" CACHE FILEPATH "Explicit Qwen4 .ninfer for the PLE real host test")
+if(NINFER_QWEN4_PLE_TABLE AND NINFER_QWEN4_PLE_ARTIFACT)
+  add_test(NAME ninfer_qwen4_ple_real_host_test COMMAND ninfer_qwen4_ple_host_test
+    "${NINFER_QWEN4_PLE_TABLE}" "${NINFER_QWEN4_PLE_ARTIFACT}")
+  set_tests_properties(ninfer_qwen4_ple_real_host_test PROPERTIES LABELS "host" TIMEOUT 30)
+endif()
+
+add_executable(ninfer_r9700_qwen4_ple_qual ops/test_qwen4_ple.cpp)
+target_include_directories(ninfer_r9700_qwen4_ple_qual PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(ninfer_r9700_qwen4_ple_qual PRIVATE ninfer_qwen4_ple_upload ninfer_artifact)
+target_compile_options(ninfer_r9700_qwen4_ple_qual PRIVATE -fno-fast-math -ffp-contract=off)
+target_link_options(ninfer_r9700_qwen4_ple_qual PRIVATE
+  -Wl,--wrap=hipEventSynchronize -Wl,--wrap=hipEventDestroy)
+
 ninfer_add_r9700_test(ninfer_qwen4_resident_plan_test
   SOURCES targets/qwen4_35b_a3b/test_resident_plan.cpp
   LIBRARIES ninfer_qwen4_resident_experts)
@@ -422,6 +443,7 @@ set(ninfer_r9700_qualifiers
   ninfer_r9700_grouped_dynamic_conv_qual
   ninfer_r9700_swa_qual
   ninfer_r9700_kv_cache_append_prefix_qual
+  ninfer_r9700_qwen4_ple_qual
   ninfer_r9700_qwen4_moe_qual
   ninfer_r9700_qwen4_hyper_connection_qual
   ninfer_r9700_kv_ram_qual

@@ -33,6 +33,8 @@ add_library(ninfer_r9700_core STATIC
   ops/r9700/eager/eager_tensor_ops.cpp
   ops/r9700/eager/embedding_staging.cpp
   ops/r9700/eager/eager_ops.hip
+  ops/r9700/hyper_connection/hyper_connection.hip
+  ops/r9700/ple/ple.hip
   ops/r9700/gdn/causal_conv1d_silu.cpp
   ops/r9700/gdn/causal_conv1d_silu_split.hip
   ops/r9700/gdn/gdn_gating.cpp
@@ -50,10 +52,9 @@ add_library(ninfer_r9700_core STATIC
   ops/r9700/vision/vision_pos_embed.hip
   ops/r9700/attention_projection/attention_projection.hip
   ops/r9700/paired_projection/paired_projection.hip
-  ops/r9700/dflash/dflash2_path_select.cpp
   ops/r9700/moe/moe_route.hip
   ops/r9700/moe/moe_experts.hip
-  ops/r9700/hyper_connection/hyper_connection.hip
+  ops/r9700/dflash/dflash2_path_select.cpp
   ops/r9700/dflash/dflash2_path_select.hip
   ops/r9700/dflash/bidirectional_gqa_attention.cpp
   ops/r9700/dflash/bidirectional_gqa_attention.hip
@@ -123,14 +124,14 @@ add_library(ninfer_artifact STATIC
 ninfer_r9700_internal_includes(ninfer_artifact)
 target_link_libraries(ninfer_artifact PUBLIC ninfer_r9700_core hip::host PRIVATE OpenSSL::Crypto)
 
-# The R9700 target binder is a closed compilable boundary over the registered evaluation
-# inventories. It performs no runtime repacking: every matrix view points directly into artifact
-# storage.
-add_library(ninfer_r9700_target_bindings STATIC
 add_library(ninfer_qwen_frontend_resources STATIC targets/qwen3/impl/frontend/resources.cpp)
 ninfer_r9700_internal_includes(ninfer_qwen_frontend_resources)
 target_link_libraries(ninfer_qwen_frontend_resources PUBLIC ninfer_artifact)
 
+# The R9700 target binder is a closed compilable boundary over the registered evaluation
+# inventories. It performs no runtime repacking: every matrix view points directly into artifact
+# storage.
+add_library(ninfer_r9700_target_bindings STATIC
   targets/qwen3/impl/vision/bindings.cpp
   targets/qwen3_8_27b/impl/package_identity.cpp
   targets/qwen3_8_27b/impl/load/bindings.cpp
@@ -156,10 +157,6 @@ target_include_directories(ninfer_r9700_text SYSTEM PRIVATE
   ${PROJECT_SOURCE_DIR}/third_party/xgrammar/3rdparty/picojson)
 target_link_libraries(ninfer_r9700_text PRIVATE ninfer_token_grammar)
 
-find_package(PkgConfig REQUIRED)
-if(NINFER_BUILD_APPS)
-  pkg_check_modules(NINFER_LIBCURL REQUIRED IMPORTED_TARGET libcurl)
-
 # Shared host tokenizer and digest; artifact validation does not need the 27B runtime.
 add_library(ninfer_qwen_tokenizer STATIC
   targets/qwen3/impl/frontend/digest.cpp
@@ -168,6 +165,23 @@ ninfer_r9700_internal_includes(ninfer_qwen_tokenizer)
 target_link_libraries(ninfer_qwen_tokenizer PRIVATE ninfer_r9700_text)
 
 add_subdirectory(targets/qwen4_35b_a3b)
+
+add_library(ninfer_qwen4_ple_host STATIC
+  core/host_memory.cpp
+  core/paged_row_store.cpp
+  targets/qwen4/impl/ngram_table.cpp
+  targets/qwen4/impl/runtime/ple_feeder.cpp)
+ninfer_r9700_internal_includes(ninfer_qwen4_ple_host)
+# The family geometry includes Op type declarations; the reader/feeder makes no HIP calls.
+target_link_libraries(ninfer_qwen4_ple_host PUBLIC Threads::Threads PRIVATE hip::host)
+
+add_library(ninfer_qwen4_ple_upload STATIC targets/qwen4/impl/runtime/ple_feeder_upload.cpp)
+ninfer_r9700_internal_includes(ninfer_qwen4_ple_upload)
+target_link_libraries(ninfer_qwen4_ple_upload PUBLIC ninfer_qwen4_ple_host ninfer_r9700_core)
+
+find_package(PkgConfig REQUIRED)
+if(NINFER_BUILD_APPS)
+  pkg_check_modules(NINFER_LIBCURL REQUIRED IMPORTED_TARGET libcurl)
 
   # Product-side acquisition owns paths, data URIs, and HTTP. Target/front-end code consumes only
   # already-owned bytes and cannot reach this library.
@@ -225,6 +239,7 @@ ninfer_r9700_internal_includes(ninfer_r9700_qwen3_8_27b_runtime)
 set_target_properties(ninfer_r9700_qwen3_8_27b_runtime PROPERTIES
   HIP_ARCHITECTURES gfx1201)
 target_link_libraries(ninfer_r9700_qwen3_8_27b_runtime PUBLIC
+  ninfer_qwen_tokenizer
   ninfer_token_grammar
   ninfer_r9700_target_bindings
   ninfer_r9700_core
@@ -242,7 +257,6 @@ add_executable(ninfer_r9700_runtime_planner_qual
 ninfer_r9700_internal_includes(ninfer_r9700_runtime_planner_qual)
 set_target_properties(ninfer_r9700_runtime_planner_qual PROPERTIES
   HIP_ARCHITECTURES gfx1201
-  ninfer_qwen_tokenizer
   LINKER_LANGUAGE HIP)
 target_link_libraries(ninfer_r9700_runtime_planner_qual PRIVATE
   "$<LINK_LIBRARY:WHOLE_ARCHIVE,ninfer_r9700_qwen3_8_27b_runtime>"
