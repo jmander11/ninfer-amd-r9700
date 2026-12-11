@@ -782,17 +782,24 @@ void cancelled_idle_spill_stays_saveable(ninfer::DeviceContext& device) {
     const auto entry =
         capture_tokens(ram, pool, allocation, device, std::vector<ninfer::TokenId>(64, 49));
     disk.note_ram_resident(entry, 0);
-    bool reached = false;
+    bool reached    = false;
+    bool registered = false;
     {
+        // The payload write stays held until the cancellation has registered, so the spill
+        // cannot commit first regardless of host scheduling.
         UnlockedIoHold write(disk, cache::DiskUnlockedIo::PayloadWrite);
         disk.request_idle_spill();
-        reached = write.entered();
+        reached                   = write.entered();
+        const std::uint64_t epoch = disk.test_idle_cancel_epoch();
         std::thread canceller([&] { disk.cancel_idle_spill(); });
+        registered = wait_pred([&] { return disk.test_idle_cancel_epoch() != epoch; },
+                               std::chrono::seconds(10));
         write.release();
         canceller.join();
     }
     disk.wait_idle_and_fsync();
     require(reached, "cancelled-idle-spill fixture never reached its payload write");
+    require(registered, "cancelled-idle-spill cancellation did not register during the write");
     require(!disk.ram_is_durable(entry), "cancelled idle spill committed anyway");
     const auto unsaved =
         disk.snapshot()
