@@ -51,6 +51,7 @@ add_library(ninfer_r9700_core STATIC
   ops/r9700/vision/vision_attention.hip
   ops/r9700/vision/vision_pos_embed.hip
   ops/r9700/attention_projection/attention_projection.hip
+  ops/r9700/attention_projection/attn_input_proj.cpp
   ops/r9700/paired_projection/paired_projection.hip
   ops/r9700/moe/moe_route.hip
   ops/r9700/moe/moe_experts.hip
@@ -670,6 +671,15 @@ ninfer_r9700_internal_includes(ninfer_r9700_gdn_qual)
 set_target_properties(ninfer_r9700_gdn_qual PROPERTIES
   HIP_ARCHITECTURES gfx1201)
 target_link_libraries(ninfer_r9700_gdn_qual PRIVATE ninfer_r9700_core hip::host)
+
+add_executable(ninfer_r9700_qwen4_input_projection_qual
+  ${PROJECT_SOURCE_DIR}/tools/r9700/qwen4_input_projection_qual.hip)
+ninfer_r9700_internal_includes(ninfer_r9700_qwen4_input_projection_qual)
+target_include_directories(ninfer_r9700_qwen4_input_projection_qual PRIVATE ${PROJECT_SOURCE_DIR}/tests)
+set_target_properties(ninfer_r9700_qwen4_input_projection_qual PROPERTIES HIP_ARCHITECTURES gfx1201)
+target_compile_options(ninfer_r9700_qwen4_input_projection_qual PRIVATE -ffp-contract=off)
+target_link_libraries(ninfer_r9700_qwen4_input_projection_qual PRIVATE
+  ninfer_r9700_core ninfer_artifact hip::host)
 
 add_executable(ninfer_r9700_qwen4_gdn_qual
   ${PROJECT_SOURCE_DIR}/tools/r9700/qwen4_gdn_qual.hip)

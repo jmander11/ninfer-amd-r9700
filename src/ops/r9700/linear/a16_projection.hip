@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "ninfer/ops/bf16_projection.h"
+#include "ops/r9700/gdn/gdn_projected_decode.h"
 #include "ops/r9700/linear/fp8_small_t_linear.h"
 
 #include <hip/hip_bfloat16.h>
@@ -117,13 +118,10 @@ __device__ __forceinline__ void store(Destination out, unsigned row, unsigned to
     }
 }
 
-// GEMV with one wave per output row; T=2 reuses each weight fragment for both columns.
-template <bool Fp8, bool Fp32, bool Split, unsigned Tokens>
-__global__ __launch_bounds__(4 * kWave) void gemv(Projection p) {
-    const unsigned row_base = blockIdx.x * 4U;
-    const unsigned row      = row_base + threadIdx.x / kWave;
-    const unsigned lane     = threadIdx.x % kWave;
-    float sum[Tokens]{};
+// One wave per output row; T=2 reuses each weight fragment for both columns.
+template <bool Fp8, unsigned Tokens>
+__device__ __forceinline__ void gemv_reduce(const Projection& p, unsigned row, unsigned lane,
+                                           float (&sum)[Tokens]) {
     for (unsigned k = lane * 8U; k < p.columns; k += kWave * 8U) {
         const auto w = load_weight<Fp8>(p, static_cast<std::size_t>(row) * p.columns + k);
 #pragma unroll
@@ -140,11 +138,59 @@ __global__ __launch_bounds__(4 * kWave) void gemv(Projection p) {
         for (unsigned delta = kWave / 2U; delta > 0; delta /= 2U)
             sum[t] += __shfl_down(sum[t], delta, kWave);
     }
+}
+
+template <bool Fp8, bool Fp32, bool Split, unsigned Tokens>
+__global__ __launch_bounds__(4 * kWave) void gemv(Projection p) {
+    const unsigned row_base = blockIdx.x * 4U;
+    const unsigned row      = row_base + threadIdx.x / kWave;
+    const unsigned lane     = threadIdx.x % kWave;
+    float sum[Tokens]{};
+    gemv_reduce<Fp8>(p, row, lane, sum);
     if (lane != 0U) return;
     const auto out    = destination<Split>(p, row_base);
     const float scale = row_scale<Fp8>(p, row);
 #pragma unroll
     for (unsigned t = 0; t < Tokens; ++t) store<Fp32>(out, row, t, sum[t] * scale);
+}
+
+__global__ __launch_bounds__(4 * kWave) void gdn_decode(Projection p,
+                                                      r9700::gdn::ProjectedDecode conv) {
+    constexpr unsigned channels = r9700::gdn::kChannels;
+    const unsigned row_base = blockIdx.x * 4U;
+    const unsigned row = row_base + threadIdx.x / kWave;
+    const unsigned lane = threadIdx.x % kWave;
+    float sum[1]{};
+    gemv_reduce<true>(p, row, lane, sum);
+    if (lane != 0U) return;
+    const auto out = destination<true>(p, row_base);
+    const auto current = hip_bfloat16(sum[0] * row_scale<true>(p, row));
+    auto* y = static_cast<hip_bfloat16*>(out.data) + (row - out.first_row);
+    if (row_base >= channels) {
+        *y = current;
+        return;
+    }
+    const int initial = conv.initial == nullptr ? 0 : *conv.initial;
+    const int dest = conv.destination == nullptr ? 0 : *conv.destination;
+    if (initial < 0 || initial >= conv.slots || dest < 0 || dest >= conv.slots ||
+        (conv.valid != nullptr && *conv.valid != 1)) {
+        *y = hip_bfloat16(NAN);
+        return;
+    }
+    const auto* history = conv.histories + static_cast<std::size_t>(initial) * (3 * channels) + row;
+    const auto h0 = history[0], h1 = history[channels], h2 = history[2 * channels];
+    float value = fmaf(float(conv.taps[row]), float(h0), 0.0F);
+    value = fmaf(float(conv.taps[channels + row]), float(h1), value);
+    value = fmaf(float(conv.taps[2 * channels + row]), float(h2), value);
+    value = fmaf(float(conv.taps[3 * channels + row]), float(current), value);
+    *y = hip_bfloat16(value / (1.0F + expf(-value)));
+    if (conv.snapshots != nullptr) {
+        auto* snapshot = conv.snapshots + static_cast<std::size_t>(dest) * (3 * channels) + row;
+        snapshot[0] = h1;
+        snapshot[channels] = h2;
+        snapshot[2 * channels] = current;
+    }
+    if (conv.record != nullptr) conv.record[row] = current;
 }
 
 // Like the existing row-scaled small-T tile, each wave independently covers one K quarter.
@@ -432,6 +478,15 @@ void r9700::linear::fp8_a16_projection(const Tensor& x, const Weight& w,
 void r9700::linear::fp8_a16_projection_tile64(const Tensor& x, const Weight& w,
                                               std::span<const Tensor> outputs, hipStream_t stream) {
     project_fp8<true>(x, w, outputs, stream);
+}
+
+void r9700::gdn::fp8_projected_decode(const Tensor& x, const Weight& weight, const Tensor& q,
+                                       const Tensor& k, const Tensor& v, const Tensor& z,
+                                       ProjectedDecode conv, hipStream_t stream) {
+    const Tensor outputs[]{q, k, v, z};
+    const auto p = bind_fp8(x, weight, outputs);
+    hipLaunchKernelGGL(gdn_decode, dim3(kParentRows / 4U), dim3(4U * kWave), 0, stream, p, conv);
+    HIP_CHECK(hipGetLastError());
 }
 
 void bf16_projection(const Tensor& x, const Tensor& w, Tensor& y, hipStream_t stream) {

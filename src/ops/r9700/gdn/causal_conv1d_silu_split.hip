@@ -1,6 +1,9 @@
 #include "ninfer/ops/causal_conv1d_silu.h"
 
 #include "core/device.h"
+#include "ninfer/ops/gdn_input_proj.h"
+#include "ops/r9700/gdn/gdn_projected_decode.h"
+#include "ops/r9700/linear/a16_projection.h"
 
 #include <hip/hip_bfloat16.h>
 
@@ -14,13 +17,11 @@
 namespace ninfer::ops {
 namespace {
 
-constexpr int kKeyRows   = 16 * 128;
-constexpr int kValueRows = 32 * 128;
-constexpr int kChannels  = 2 * kKeyRows + kValueRows;
+using namespace r9700::gdn;
 constexpr int kBlock     = 128;
 constexpr int kTile      = 8;
 
-enum class History { Prefill, Snapshot, Record };
+enum class History { Prefill, Snapshot, Record, ReadProjectedRecord };
 
 template <History Mode, bool Tiled = false>
 __global__ __launch_bounds__(kBlock) void split_kernel(
@@ -108,10 +109,25 @@ void disjoint(std::initializer_list<const Tensor*> tensors) {
     }
 }
 
+void require_alignment(std::initializer_list<const Tensor*> tensors, std::uintptr_t alignment) {
+    for (const auto* tensor : tensors) {
+        if (reinterpret_cast<std::uintptr_t>(tensor->data) % alignment != 0) {
+            throw std::invalid_argument("gdn_input_proj: unaligned operand");
+        }
+    }
+}
+
+struct ProjectionInput {
+    const Tensor& hidden;
+    const Weight& parent;
+    const Tensor& z;
+};
+
 template <History Mode>
 void launch(const Tensor& x, const Tensor& weight, const Tensor& histories,
             const Tensor& valid, const Tensor& slots, const Tensor& bases, Tensor* snapshots,
-            Tensor* records, Tensor& q, Tensor& k, Tensor& v, hipStream_t stream) {
+            Tensor* records, Tensor& q, Tensor& k, Tensor& v, hipStream_t stream,
+            const ProjectionInput* projection = nullptr) {
     constexpr bool prefill = Mode == History::Prefill;
     const int width = x.ne[1];
     const int batch = x.ne[2];
@@ -120,7 +136,9 @@ void launch(const Tensor& x, const Tensor& weight, const Tensor& histories,
         slots_count < 1 || stream == nullptr) {
         throw std::invalid_argument("causal_conv1d_silu_split: invalid launch domain");
     }
-    require(x, DType::BF16, {kChannels, width, batch, 1});
+    const int tokens = width * batch;
+    const bool fused_decode = projection != nullptr && tokens == 1;
+    if (!fused_decode || x.data != nullptr) require(x, DType::BF16, {kChannels, width, batch, 1});
     require(weight, DType::BF16, {kChannels, 4, 1, 1});
     require(histories, DType::BF16, {kChannels, 3, prefill ? 1 : slots_count, 1});
     require(q, DType::BF16, {kKeyRows, width, batch, 1});
@@ -132,8 +150,43 @@ void launch(const Tensor& x, const Tensor& weight, const Tensor& histories,
     }
     if constexpr (Mode == History::Snapshot) require(bases, DType::I32, {batch, 1, 1, 1});
     if constexpr (Mode == History::Record) require(*records, DType::BF16, {kChannels, width, batch, 1});
-    disjoint({&x, &weight, &histories, &q, &k, &v, &valid, &slots, records,
-              slots.data == bases.data ? nullptr : &bases});
+    if (projection != nullptr) {
+        const auto& [hidden, parent, z] = *projection;
+        require(hidden, DType::BF16, {kInputRows, width, batch, 1});
+        require(z, DType::BF16, {kValueRows, width, batch, 1});
+        // The projected boundary is the same whether Q/K/V or the record is written by
+        // the A16 epilogue or by a separate launch. Absent scratch/selectors are null.
+        require_alignment({&hidden, &x, &q, &k, &v, &z}, 16);
+        require_alignment({&weight, &histories}, alignof(hip_bfloat16));
+        require_alignment({&valid, &slots, &bases}, alignof(int));
+        if (parent.n != kParentRows || parent.k != kInputRows)
+            throw std::invalid_argument("gdn_input_proj: invalid FP8 parent shape");
+        // Include the bound parent in the alias check before projection enqueues any work.
+        const Tensor payload(const_cast<void*>(parent.payload), DType::U8,
+                             {kParentRows * (kInputRows + static_cast<int>(sizeof(float)))});
+        disjoint({&x, &weight, &histories, &q, &k, &v, &valid, &slots,
+                  slots.data == bases.data ? nullptr : &bases, &hidden, &z, &payload});
+        const auto flat_x = hidden.view({kInputRows, tokens});
+        auto flat_z = z.view({kValueRows, tokens});
+        if (fused_decode) {
+            fp8_projected_decode(flat_x, parent, q, k, v, flat_z,
+                                 {static_cast<const hip_bfloat16*>(weight.data),
+                                  static_cast<const hip_bfloat16*>(histories.data),
+                                  snapshots == nullptr ? nullptr :
+                                      static_cast<hip_bfloat16*>(snapshots->data),
+                                  Mode == History::ReadProjectedRecord ?
+                                      static_cast<hip_bfloat16*>(x.data) : nullptr,
+                                  static_cast<const int*>(valid.data),
+                                  static_cast<const int*>(slots.data),
+                                  static_cast<const int*>(bases.data), slots_count}, stream);
+            return;
+        }
+        auto flat_qkv = x.view({kChannels, tokens});
+        gdn_input_proj(flat_x, parent, flat_qkv, flat_z, stream);
+    } else {
+        disjoint({&x, &weight, &histories, &q, &k, &v, &valid, &slots, records,
+                  slots.data == bases.data ? nullptr : &bases});
+    }
 
     const auto* input = static_cast<const hip_bfloat16*>(x.data);
     const auto* taps = static_cast<const hip_bfloat16*>(weight.data);
@@ -164,6 +217,17 @@ void launch(const Tensor& x, const Tensor& weight, const Tensor& histories,
     HIP_CHECK(hipGetLastError());
 }
 
+template <History Mode>
+Tensor projection_scratch(const Tensor& x, WorkspaceArena& workspace) {
+    constexpr bool prefill = Mode == History::Prefill;
+    const int width = x.ne[1], batch = x.ne[2];
+    if (width < 1 || width > (prefill ? 16384 : 8) || batch < 1 || batch > (prefill ? 1 : 12))
+        throw std::invalid_argument("gdn_input_proj: invalid width or batch");
+    const auto bytes = gdn_input_proj_conv_workspace_capacity_bytes(width * batch);
+    return Tensor(bytes == 0 ? nullptr : workspace.alloc_bytes(bytes).data, DType::BF16,
+                  {kChannels, width, batch});
+}
+
 } // namespace
 
 void causal_conv1d_silu_split(const Tensor& x, const Tensor& weight, Tensor& history,
@@ -183,6 +247,51 @@ void causal_conv1d_silu_split_record(const Tensor& x, const Tensor& weight, cons
                                      Tensor& q, Tensor& k, Tensor& v, hipStream_t stream) {
     launch<History::Record>(x, weight, histories, valid, slots, {}, nullptr, &records, q, k, v,
                             stream);
+}
+
+void gdn_input_proj(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
+                    hipStream_t stream) {
+    if (weight.n != kParentRows || weight.k != kInputRows || qkv.ne[0] != kChannels ||
+        z.ne[0] != kValueRows || stream == nullptr)
+        throw std::invalid_argument("gdn_input_proj: invalid parent, output split, or stream");
+    const Tensor outputs[]{qkv, z};
+    r9700::linear::fp8_a16_projection(x, weight, outputs, stream);
+}
+
+std::size_t gdn_input_proj_conv_workspace_capacity_bytes(std::int32_t tokens) {
+    if (tokens < 1 || tokens > 16384)
+        throw std::invalid_argument("gdn_input_proj: expected 1 <= T <= 16384");
+    return tokens == 1 ? 0 : static_cast<std::size_t>(tokens) * kChannels * sizeof(hip_bfloat16);
+}
+
+void gdn_input_proj_conv(const Tensor& x, const Weight& weight, const Tensor& taps,
+                         Tensor& history, Tensor& q, Tensor& k, Tensor& v, Tensor& z,
+                         WorkspaceArena& workspace, hipStream_t stream) {
+    auto scope = workspace.scope();
+    const ProjectionInput projection{x, weight, z};
+    launch<History::Prefill>(projection_scratch<History::Prefill>(x, workspace), taps, history,
+                             {}, {}, {}, &history, nullptr, q, k, v, stream, &projection);
+}
+
+void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& weight, const Tensor& taps,
+                                  Tensor& histories, const Tensor& valid, const Tensor& slots,
+                                  const Tensor& bases, Tensor& q, Tensor& k, Tensor& v, Tensor& z,
+                                  WorkspaceArena& workspace, hipStream_t stream) {
+    auto scope = workspace.scope();
+    const ProjectionInput projection{x, weight, z};
+    launch<History::Snapshot>(projection_scratch<History::Snapshot>(x, workspace), taps, histories,
+                              valid, slots, bases, &histories, nullptr, q, k, v, stream, &projection);
+}
+
+void gdn_input_proj_conv_record(const Tensor& x, const Weight& weight, const Tensor& taps,
+                                const Tensor& histories, const Tensor& valid, const Tensor& slots,
+                                Tensor& record, Tensor& q, Tensor& k, Tensor& v, Tensor& z,
+                                hipStream_t stream) {
+    if (record.data == nullptr)
+        throw std::invalid_argument("gdn_input_proj_conv_record: missing record storage");
+    const ProjectionInput projection{x, weight, z};
+    launch<History::ReadProjectedRecord>(record, taps, histories, valid, slots, {}, nullptr, nullptr,
+                                         q, k, v, stream, &projection);
 }
 
 } // namespace ninfer::ops
