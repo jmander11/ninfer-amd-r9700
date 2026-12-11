@@ -52,6 +52,7 @@ add_library(ninfer_r9700_core STATIC
   ops/r9700/dflash/dflash2_path_select.cpp
   ops/r9700/moe/moe_route.hip
   ops/r9700/moe/moe_experts.hip
+  ops/r9700/hyper_connection/hyper_connection.hip
   ops/r9700/dflash/dflash2_path_select.hip
   ops/r9700/dflash/bidirectional_gqa_attention.cpp
   ops/r9700/dflash/bidirectional_gqa_attention.hip
