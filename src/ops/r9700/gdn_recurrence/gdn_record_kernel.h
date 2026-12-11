@@ -166,22 +166,22 @@ record_body(const Cta& cta, RecordShared& shared, const hip_bfloat16* q, const h
         warm_cache(warm, block - work_ctas, cta.grid().x - work_ctas, cta.thread(), cta.threads());
         return;
     }
-    constexpr int kWaves                = kOrdinaryBlock / 32;
-    constexpr bool kWaveQk = kValueHeads == 48 && r9700::gdn_recurrence::kVerifyWaveQkCandidate;
-    const int combined                  = static_cast<int>(block) / kOrdinaryRowTiles;
-    const int row_tile                  = static_cast<int>(block) % kOrdinaryRowTiles;
-    const int batch                     = combined / kValueHeads;
-    const int value_head                = combined % kValueHeads;
-    const int tid                       = static_cast<int>(cta.thread());
-    const int lane                      = tid % 32;
-    const int wave                      = tid / 32;
-    const int tile_row                  = tid / kThreadsPerRow;
-    const int value_row                 = row_tile * kOrdinaryRowsPerBlock + tile_row;
-    const int sublane                   = tid % kThreadsPerRow;
-    constexpr int kHeadGroup            = kValueHeads / kQHeads;
-    const int q_head                    = value_head / kHeadGroup;
-    const int valid                     = valid_columns == nullptr ? width : valid_columns[batch];
-    const int initial                   = initial_slots[batch];
+    constexpr int kWaves     = kOrdinaryBlock / 32;
+    constexpr bool kWaveQk   = kValueHeads == 48 && r9700::gdn_recurrence::kVerifyWaveQkCandidate;
+    const int combined       = static_cast<int>(block) / kOrdinaryRowTiles;
+    const int row_tile       = static_cast<int>(block) % kOrdinaryRowTiles;
+    const int batch          = combined / kValueHeads;
+    const int value_head     = combined % kValueHeads;
+    const int tid            = static_cast<int>(cta.thread());
+    const int lane           = tid % 32;
+    const int wave           = tid / 32;
+    const int tile_row       = tid / kThreadsPerRow;
+    const int value_row      = row_tile * kOrdinaryRowsPerBlock + tile_row;
+    const int sublane        = tid % kThreadsPerRow;
+    constexpr int kHeadGroup = kValueHeads / kQHeads;
+    const int q_head         = value_head / kHeadGroup;
+    const int valid          = valid_columns == nullptr ? width : valid_columns[batch];
+    const int initial        = initial_slots[batch];
     const std::size_t state_head        = static_cast<std::size_t>(value_head) * kDim * kDim;
     const std::size_t slot_stride       = static_cast<std::size_t>(kValueHeads) * kDim * kDim;
     const std::size_t tree_token_stride = slot_stride;
@@ -207,7 +207,7 @@ record_body(const Cta& cta, RecordShared& shared, const hip_bfloat16* q, const h
             const auto column   = static_cast<std::size_t>(batch) * previous.width + token;
             const auto key_base = (column * kQHeads + q_head) * kDim;
             stage_token_qk_wave<kWaveQk>(previous.key, previous.key, key_base, staged_k[token],
-                                staged_k[token], lane);
+                                         staged_k[token], lane);
             staged_v[token][lane] =
                 static_cast<float>(previous.value[(column * kValueHeads + value_head) * kDim +
                                                   row_tile * kOrdinaryRowsPerBlock + lane]);
@@ -407,9 +407,10 @@ __global__ __launch_bounds__(kOrdinaryBlock, 1) void record_kernel(
     hip_bfloat16* key_record, hip_bfloat16* value_record, float* gate_record, hip_bfloat16* output,
     int width, int slots, float scale, CacheWarm warm, unsigned work_ctas) {
     __shared__ RecordShared shared;
-    record_body<Tree, false, kValueHeads>(r9700::persistent::LaunchCta{}, shared, q, k, v, g, beta, states,
-                      valid_columns, initial_slots, parent_index, tree_states, key_record,
-                      value_record, gate_record, output, width, slots, scale, warm, work_ctas);
+    record_body<Tree, false, kValueHeads>(r9700::persistent::LaunchCta{}, shared, q, k, v, g, beta,
+                                          states, valid_columns, initial_slots, parent_index,
+                                          tree_states, key_record, value_record, gate_record,
+                                          output, width, slots, scale, warm, work_ctas);
 }
 
 template <bool Fold, int kValueHeads = 48>
@@ -420,10 +421,10 @@ __global__ __launch_bounds__(kOrdinaryBlock, 1) void fold_record_kernel(
     float* gate_record, hip_bfloat16* output, int width, int slots, float scale, CacheWarm warm,
     unsigned work_ctas, fold::Planes previous, const fold::DeferredRow* rows) {
     __shared__ RecordShared shared;
-    record_body<false, Fold, kValueHeads>(r9700::persistent::LaunchCta{}, shared, q, k, v, g, beta, states,
-                             valid_columns, initial_slots, nullptr, nullptr, key_record,
-                             value_record, gate_record, output, width, slots, scale, warm,
-                             work_ctas, previous, rows);
+    record_body<false, Fold, kValueHeads>(r9700::persistent::LaunchCta{}, shared, q, k, v, g, beta,
+                                          states, valid_columns, initial_slots, nullptr, nullptr,
+                                          key_record, value_record, gate_record, output, width,
+                                          slots, scale, warm, work_ctas, previous, rows);
 }
 
 } // namespace ninfer::ops::detail::gated_delta_net::recurrence

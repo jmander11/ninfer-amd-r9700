@@ -40,14 +40,13 @@ __global__ __launch_bounds__(kOrdinaryBlock, 1) void qwen4_fold_record_kernel(
                                  work_ctas, previous, rows, fold_status);
 }
 
-
 struct Geometry {
     int width;
     int batch;
     int heads;
 };
 
-constexpr int kQwen4ValueHeads = 32;
+constexpr int kQwen4ValueHeads   = 32;
 constexpr int kQwen4PrefillWidth = 16384;
 
 template <class Launch>
@@ -251,7 +250,7 @@ __global__ __launch_bounds__(kBlock, 1) void qwen4_snapshot_kernel(
         warm_cache(warm, blockIdx.x - work_ctas, gridDim.x - work_ctas, threadIdx.x, blockDim.x);
         return;
     }
-    constexpr int kHeads = kQwen4ValueHeads;
+    constexpr int kHeads          = kQwen4ValueHeads;
     const int combined            = static_cast<int>(blockIdx.x);
     const int batch               = combined / kHeads;
     const int value_head          = combined % kHeads;
@@ -273,7 +272,8 @@ __global__ __launch_bounds__(kBlock, 1) void qwen4_snapshot_kernel(
             if (sublane == 0) {
                 const std::size_t out_index =
                     ((static_cast<std::size_t>(batch) * width + token) * kHeads + value_head) *
-                        kDim + value_row;
+                        kDim +
+                    value_row;
                 output[out_index] = hip_bfloat16(NAN);
             }
         }
@@ -359,8 +359,8 @@ void require_scale(float scale) {
 Geometry validate_inputs(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
                          const Tensor& beta, float scale, const Tensor& out, int batch,
                          int maximum_width) {
-    const int width = q.ne[2];
-    const int heads = v.ne[1];
+    const int width  = q.ne[2];
+    const int heads  = v.ne[1];
     const bool qwen4 = heads == kQwen4ValueHeads;
     if (!qwen4 && heads != kValueHeads) {
         throw std::invalid_argument("gated_delta_net: unsupported value-head count");
@@ -389,7 +389,7 @@ void require_selector(const Tensor& tensor, int batch, const char* label, bool a
 static_assert(kMaximumPrefillWidth <= r9700::gdn_recurrence::kChunkedMaximumWidth);
 
 std::size_t gated_delta_net_workspace_capacity_bytes(std::int32_t width, bool normalize_qk,
-                                                    std::int32_t value_heads) {
+                                                     std::int32_t value_heads) {
     if ((value_heads != kValueHeads && value_heads != kQwen4ValueHeads) || width < 1 ||
         width > (value_heads == kQwen4ValueHeads ? kQwen4PrefillWidth : kMaximumPrefillWidth)) {
         throw std::invalid_argument("gated_delta_net: invalid workspace geometry");
@@ -449,7 +449,7 @@ static void gated_delta_net_impl(const Tensor& q, const Tensor& k, const Tensor&
     }
 #define NINFER_LAUNCH_ORDINARY(NORM)                                                               \
     hipLaunchKernelGGL(                                                                            \
-        (ordinary_kernel<NORM, Heads>), dim3(Heads * kOrdinaryRowTiles), dim3(kOrdinaryBlock), 0,  \
+        (ordinary_kernel<NORM, Heads>), dim3(Heads* kOrdinaryRowTiles), dim3(kOrdinaryBlock), 0,   \
         stream, static_cast<const hip_bfloat16*>(q.data),                                          \
         static_cast<const hip_bfloat16*>(k.data), static_cast<const hip_bfloat16*>(v.data),        \
         static_cast<const float*>(g.data), static_cast<const float*>(beta.data),                   \
@@ -493,7 +493,8 @@ void gated_delta_net_snapshot(const Tensor& q, const Tensor& k, const Tensor& v,
     const Geometry geometry =
         validate_inputs(q, k, v, g, beta, scale, out, q.ne[3], kMaximumVerifyWidth);
     if (ssm_states.ne[3] < 1) { throw std::invalid_argument("gated_delta_net: empty state pool"); }
-    require_tensor(ssm_states, DType::FP32, {kDim, kDim, geometry.heads, ssm_states.ne[3]}, "states");
+    require_tensor(ssm_states, DType::FP32, {kDim, kDim, geometry.heads, ssm_states.ne[3]},
+                   "states");
     require_selector(valid_columns, geometry.batch, "valid_columns", true);
     require_selector(initial_state_slots, geometry.batch, "initial_slots", false);
     require_selector(snapshot_base_slots, geometry.batch, "snapshot_bases", false);
@@ -506,9 +507,8 @@ void gated_delta_net_snapshot(const Tensor& q, const Tensor& k, const Tensor& v,
     const unsigned snapshot_ctas = static_cast<unsigned>(geometry.batch * geometry.heads);
 #define NINFER_LAUNCH_SNAPSHOT(KERNEL, NORM)                                                       \
     hipLaunchKernelGGL(                                                                            \
-        (KERNEL<NORM>),                                                          \
-        dim3(snapshot_ctas + cache_warm_ctas(warm, kBlock, snapshot_ctas)), dim3(kBlock), 0,       \
-        stream, static_cast<const hip_bfloat16*>(q.data),                                          \
+        (KERNEL<NORM>), dim3(snapshot_ctas + cache_warm_ctas(warm, kBlock, snapshot_ctas)),        \
+        dim3(kBlock), 0, stream, static_cast<const hip_bfloat16*>(q.data),                         \
         static_cast<const hip_bfloat16*>(k.data), static_cast<const hip_bfloat16*>(v.data),        \
         static_cast<const float*>(g.data), static_cast<const float*>(beta.data),                   \
         static_cast<float*>(ssm_states.data),                                                      \
@@ -518,11 +518,17 @@ void gated_delta_net_snapshot(const Tensor& q, const Tensor& k, const Tensor& v,
         static_cast<hip_bfloat16*>(out.data), geometry.width, ssm_states.ne[3], scale, warm,       \
         snapshot_ctas)
     if (geometry.heads == kQwen4ValueHeads) {
-        if (normalize_qk) { NINFER_LAUNCH_SNAPSHOT(qwen4_snapshot_kernel, true); }
-        else { NINFER_LAUNCH_SNAPSHOT(qwen4_snapshot_kernel, false); }
+        if (normalize_qk) {
+            NINFER_LAUNCH_SNAPSHOT(qwen4_snapshot_kernel, true);
+        } else {
+            NINFER_LAUNCH_SNAPSHOT(qwen4_snapshot_kernel, false);
+        }
     } else {
-        if (normalize_qk) { NINFER_LAUNCH_SNAPSHOT(snapshot_kernel, true); }
-        else { NINFER_LAUNCH_SNAPSHOT(snapshot_kernel, false); }
+        if (normalize_qk) {
+            NINFER_LAUNCH_SNAPSHOT(snapshot_kernel, true);
+        } else {
+            NINFER_LAUNCH_SNAPSHOT(snapshot_kernel, false);
+        }
     }
 #undef NINFER_LAUNCH_SNAPSHOT
     HIP_CHECK(hipGetLastError());
@@ -557,18 +563,20 @@ void gated_delta_net_replay_record(const Tensor& q, const Tensor& k, const Tenso
     if ((!qwen4 && geometry.width < 2) || ssm_states.ne[3] < 1) {
         throw std::invalid_argument("gated_delta_net replay: unsupported width/state pool");
     }
-    require_tensor(ssm_states, DType::FP32, {kDim, kDim, geometry.heads, ssm_states.ne[3]}, "states");
+    require_tensor(ssm_states, DType::FP32, {kDim, kDim, geometry.heads, ssm_states.ne[3]},
+                   "states");
     require_selector(valid_columns, geometry.batch, "valid_columns", true);
     require_selector(initial_state_slots, geometry.batch, "initial_slots", false);
     require_tensor(key_record, DType::BF16, {kDim, kQHeads, geometry.width, geometry.batch},
                    "key_record");
-    require_tensor(value_record, DType::BF16, {kDim, geometry.heads, geometry.width, geometry.batch},
-                   "value_record");
+    require_tensor(value_record, DType::BF16,
+                   {kDim, geometry.heads, geometry.width, geometry.batch}, "value_record");
     require_tensor(gate_record, DType::FP32, {2, geometry.heads, geometry.width, geometry.batch},
                    "gate_record");
     const bool tree = parent_index != nullptr && !empty(*parent_index);
     if (tree) {
-        if (qwen4) throw std::invalid_argument("gated_delta_net replay: Qwen4 requires packed time");
+        if (qwen4)
+            throw std::invalid_argument("gated_delta_net replay: Qwen4 requires packed time");
         require_tensor(*parent_index, DType::I32, {geometry.width, geometry.batch}, "parent_index");
         if (workspace == nullptr) {
             throw std::invalid_argument("gated_delta_net replay: tree mode requires workspace");
@@ -623,17 +631,17 @@ void gated_delta_net_replay_record(const Tensor& q, const Tensor& k, const Tenso
         const auto* rows =
             reinterpret_cast<const detail::gated_delta_net::fold::DeferredRow*>(fold->rows);
 #define NINFER_LAUNCH_FOLD_RECORD(KERNEL, ...)                                                     \
-            hipLaunchKernelGGL(                                                                    \
-                (KERNEL), record_grid, dim3(kOrdinaryBlock), 0, stream,                             \
-                static_cast<const hip_bfloat16*>(q.data), static_cast<const hip_bfloat16*>(k.data), \
-                static_cast<const hip_bfloat16*>(v.data), static_cast<const float*>(g.data),       \
-                static_cast<const float*>(beta.data), static_cast<const float*>(ssm_states.data), \
-                static_cast<const std::int32_t*>(valid_columns.data),                              \
-                static_cast<const std::int32_t*>(initial_state_slots.data),                        \
-                static_cast<hip_bfloat16*>(key_record.data),                                       \
-                static_cast<hip_bfloat16*>(value_record.data), static_cast<float*>(gate_record.data), \
-                static_cast<hip_bfloat16*>(out.data), geometry.width, ssm_states.ne[3], scale, warm, \
-                record_ctas, previous, rows __VA_OPT__(,) __VA_ARGS__)
+    hipLaunchKernelGGL(                                                                            \
+        (KERNEL), record_grid, dim3(kOrdinaryBlock), 0, stream,                                    \
+        static_cast<const hip_bfloat16*>(q.data), static_cast<const hip_bfloat16*>(k.data),        \
+        static_cast<const hip_bfloat16*>(v.data), static_cast<const float*>(g.data),               \
+        static_cast<const float*>(beta.data), static_cast<const float*>(ssm_states.data),          \
+        static_cast<const std::int32_t*>(valid_columns.data),                                      \
+        static_cast<const std::int32_t*>(initial_state_slots.data),                                \
+        static_cast<hip_bfloat16*>(key_record.data),                                               \
+        static_cast<hip_bfloat16*>(value_record.data), static_cast<float*>(gate_record.data),      \
+        static_cast<hip_bfloat16*>(out.data), geometry.width, ssm_states.ne[3], scale, warm,       \
+        record_ctas, previous, rows __VA_OPT__(, ) __VA_ARGS__)
         if (qwen4) {
             NINFER_LAUNCH_FOLD_RECORD(qwen4_fold_record_kernel,
                                       static_cast<const int*>(fold->status.data));
@@ -668,9 +676,9 @@ void gated_delta_net_replay_record(const Tensor& q, const Tensor& k, const Tenso
                 static_cast<const std::int32_t*>(valid_columns.data),
                 static_cast<const std::int32_t*>(initial_state_slots.data), nullptr, nullptr,
                 static_cast<hip_bfloat16*>(key_record.data),
-                static_cast<hip_bfloat16*>(value_record.data), static_cast<float*>(gate_record.data),
-                static_cast<hip_bfloat16*>(out.data), geometry.width, ssm_states.ne[3], scale, warm,
-                record_ctas);
+                static_cast<hip_bfloat16*>(value_record.data),
+                static_cast<float*>(gate_record.data), static_cast<hip_bfloat16*>(out.data),
+                geometry.width, ssm_states.ne[3], scale, warm, record_ctas);
         });
     }
     HIP_CHECK(hipGetLastError());
