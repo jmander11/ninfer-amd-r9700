@@ -21,7 +21,7 @@ int main(int argc, char** argv) {
             if (arg == "--help") {
                 std::cout << usage << '\n'
                           << "  --full-chunk  Include the T=16384 FP64-oracle case.\n"
-                          << "  --timing      Also report warm HIP-event medians for each case.\n";
+                          << "  --timing      Report warm HIP-event medians for the width sweep after oracle checks.\n";
                 return 0;
             }
             if (arg == "--full-chunk") full_chunk = true;
@@ -36,8 +36,12 @@ int main(int argc, char** argv) {
         }
         auto& guard = ninfer::r9700_qualification::device_guard();
         const ninfer::DeviceContext device{guard.select()};
-        ninfer::test::qwen4_hyper_connection_panel(device, full_chunk, timing);
-        guard.check("after-hyper-connection-qualification");
+        const auto check_before_timing = [] {
+            ninfer::r9700_qualification::device_guard().check("after-oracle-before-hc-timing");
+        };
+        ninfer::test::qwen4_hyper_connection_panel(device, full_chunk,
+                                                  timing ? +check_before_timing : nullptr);
+        guard.check(timing ? "after-hc-timing" : "after-hc-oracle");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

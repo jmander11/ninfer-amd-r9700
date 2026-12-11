@@ -60,7 +60,20 @@ void hyper_connection_broadcast(const Tensor& embedding, Tensor& residual, hipSt
  *   x[d,t] = BF16(sum_i(g[i,d] * z[i,d]) / 4)
  *   write_scale[i,t] = 2 * sigmoid((write @ flatten(z))[i] / 4)  (only if write is present)
  * Matrices represent E4M3FN codes times their FP32 row multiplier, with unpadded row-major
- * codes and the scales following the code plane. The math uses FP32 intermediates;
+ * codes and the scales following the code plane. The math targets FP32 intermediate
+ * accuracy; projection staging is private and qualified against the represented-input
+ * FP64 oracle. The admitted finite domain has |residual| <= 2^58, |norm| <= 2^47 and
+ * |write| <= 2^9. These bounds keep the FP32 square sums and the down/write dots
+ * formed before inverse RMS in range (absolute sums per stream <= 2^127 and < 2^126,
+ * respectively). Down preactivations and compact unscaled up dots must fit FP32.
+ * For relative accuracy of WMMA's scaled FP16 split, each nonzero gate-significant
+ * |u[r]| must be >= 2^-28 * max(max_j |u[j]|, 1e-30) per token. Smaller terms are subject
+ * to an absolute error floor (in u units, half a scaled FP16 subnormal quantum) and
+ * must not materially affect the up gates at that error. These are caller bounds,
+ * not device checks. Near-cancelling dots are not guaranteed relative accuracy.
+ * Nonfinite splitting preserves IEEE propagation: an infinite/NaN term is passed
+ * once, not subtracted from itself (e.g. SiLU(+Inf) is +Inf, SiLU(-Inf) is NaN,
+ * and a zero code times an infinite latent yields NaN).
  * x is BF16 [H,T], write_scale FP32 [4,T]. When write.data is null, write_scale is ignored.
  * All used views are contiguous, 16-byte aligned, device-resident and pairwise disjoint.
  * T > 0. Caller provides the queried scratch; suballocations are scoped to the call and
