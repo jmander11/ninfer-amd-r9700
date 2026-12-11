@@ -426,18 +426,4 @@ __global__ __launch_bounds__(kOrdinaryBlock, 1) void fold_record_kernel(
                              work_ctas, previous, rows);
 }
 
-__global__ __launch_bounds__(kOrdinaryBlock, 1) void qwen4_fold_record_kernel(
-    const hip_bfloat16* q, const hip_bfloat16* k, const hip_bfloat16* v, const float* g,
-    const float* beta, const float* states, const std::int32_t* valid_columns,
-    const std::int32_t* initial_slots, hip_bfloat16* key_record, hip_bfloat16* value_record,
-    float* gate_record, hip_bfloat16* output, int width, int slots, float scale, CacheWarm warm,
-    unsigned work_ctas, fold::Planes previous, const fold::DeferredRow* rows,
-    const int* fold_status) {
-    __shared__ RecordShared shared;
-    record_body<false, true, 32>(r9700::persistent::LaunchCta{}, shared, q, k, v, g, beta, states,
-                                 valid_columns, initial_slots, nullptr, nullptr, key_record,
-                                 value_record, gate_record, output, width, slots, scale, warm,
-                                 work_ctas, previous, rows, fold_status);
-}
-
 } // namespace ninfer::ops::detail::gated_delta_net::recurrence
