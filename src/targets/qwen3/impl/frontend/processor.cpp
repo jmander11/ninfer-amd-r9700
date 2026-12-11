@@ -549,9 +549,33 @@ std::vector<ByteSpan> literal_spans_between(std::span<const ByteSpan> spans, std
     return out;
 }
 
+} // namespace
+
 void append_turn_closure_frontiers(EncodedChat& encoded, const Tokenizer& tokenizer,
                                    const RenderedChat& rendered) {
     encoded.turn_closure_frontiers.reserve(rendered.turn_closure_offsets.size());
+    if (tokenizer.mode() == TokenizerMode::Qwen4) {
+        // Each native closure is directly after the dedicated <think> token. Scan once,
+        // without re-running BPE over the reused prefix of a warm history.
+        std::size_t bytes = 0;
+        std::size_t token = 0;
+        for (const auto offset : rendered.turn_closure_offsets) {
+            while (bytes < offset && token < encoded.input_ids.size()) {
+                bytes += tokenizer.decode_token_bytes(encoded.input_ids[token++]).size();
+            }
+            if (bytes != offset || token == 0 || encoded.input_ids[token - 1] != kQwen4ThinkOpenId) {
+                throw std::logic_error("Qwen4 turn closure does not follow <think>");
+            }
+            if (token > std::numeric_limits<std::uint32_t>::max()) {
+                throw std::overflow_error("turn closure token frontier exceeds uint32");
+            }
+            if (token < encoded.input_ids.size() ||
+                (encoded.rewrite_checkpoint && token == encoded.rewrite_checkpoint->frontier)) {
+                encoded.turn_closure_frontiers.push_back(static_cast<std::uint32_t>(token));
+            }
+        }
+        return;
+    }
     std::size_t byte_begin  = 0;
     std::size_t token_begin = 0;
     for (const std::size_t offset : rendered.turn_closure_offsets) {
@@ -592,8 +616,6 @@ void append_turn_closure_frontiers(EncodedChat& encoded, const Tokenizer& tokeni
         }
     }
 }
-
-} // namespace
 
 std::string PreprocessStats::summary() const {
     std::ostringstream out;

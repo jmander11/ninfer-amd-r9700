@@ -43,14 +43,15 @@ class EncodedHistoryCache {
 public:
     [[nodiscard]] std::optional<CopiedCommitted>
     copy_longest_prefix(std::string_view full, const Tokenizer& tokenizer,
-                        std::optional<std::size_t> checkpoint_offset,
+                        std::optional<std::size_t> checkpoint_offset, ChatTemplateSemantics template_identity,
                         std::span<const ByteSpan> full_literal_spans = {});
 
-    // Entries are keyed by bytes and literal spans together: the same bytes encode differently
-    // when a control marker is template markup in one history and client text in another.
+    // One identity per registered template digest; bytes and literal spans distinguish
+    // structural controls from data and, for Qwen4, preserve native BPE segment boundaries.
     void insert_committed(std::string bytes, std::vector<int> ids,
+                          ChatTemplateSemantics template_identity,
                           std::vector<ByteSpan> literal_spans = {});
-    void drop_committed(std::string_view bytes);
+    void drop_committed(std::string_view bytes, ChatTemplateSemantics template_identity);
     void poison_committed_ids(std::string_view bytes);
     void scramble_committed_bytes(std::string_view bytes);
 
@@ -58,6 +59,7 @@ public:
 
 private:
     struct Entry {
+        ChatTemplateSemantics template_identity;
         std::string bytes;
         std::vector<ByteSpan> literal_spans;
         std::vector<int> ids;

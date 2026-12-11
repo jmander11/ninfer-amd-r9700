@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -43,6 +44,21 @@ struct AddedToken {
     bool special     = false;
 };
 
+enum class TokenizerMode { Qwen3, Qwen4 };
+
+inline constexpr int kQwen4ToolOpenId = 248058;
+inline constexpr int kQwen4ToolCloseId = 248059;
+inline constexpr int kQwen4ThinkOpenId = 248068;
+inline constexpr int kQwen4ThinkCloseId = 248069;
+
+struct ByteStringHash {
+    using is_transparent = void;
+    std::size_t operator()(std::string_view text) const noexcept {
+        return std::hash<std::string_view>{}(text);
+    }
+};
+using BpeExceptions = std::unordered_map<std::string, int, ByteStringHash, std::equal_to<>>;
+
 struct TokenizerResources {
     std::string_view tokenizer_json;
     std::string_view tokenizer_config_json;
@@ -74,7 +90,7 @@ struct AddedTrieNode {
 
 class Tokenizer {
 public:
-    explicit Tokenizer(TokenizerResources resources);
+    explicit Tokenizer(TokenizerResources resources, TokenizerMode mode = TokenizerMode::Qwen3);
 
     std::vector<int> encode(std::string_view text, EncodeOptions options = {},
                             std::span<const ByteSpan> literal_spans = {}) const;
@@ -83,7 +99,7 @@ public:
                        std::span<const ByteSpan> literal_spans = {}) const;
     // True iff `n` is a mark_prefix site of encode(text): 0, each added-token
     // match_pos, each post-match pos (advanced by content.size(), not best_len),
-    // or text.size() after leftover BPE. Interior gap/special cuts are false.
+    // each Qwen4 segment boundary, or text.size(). Interior BPE/special cuts are false.
     [[nodiscard]] bool is_encode_loop_pos(std::string_view text, std::size_t n,
                                           EncodeOptions options                   = {},
                                           std::span<const ByteSpan> literal_spans = {}) const;
@@ -94,6 +110,7 @@ public:
         return default_stop_token_ids_;
     }
 
+    [[nodiscard]] TokenizerMode mode() const noexcept { return mode_; }
     [[nodiscard]] bool is_special_token(int id) const noexcept;
     [[nodiscard]] bool is_valid_token(int id) const noexcept;
     [[nodiscard]] bool has_exact_token_domain(std::size_t size) const noexcept;
@@ -113,6 +130,8 @@ private:
     std::vector<std::vector<int>> intern_emit_ids_;
     std::array<int, 256> byte_to_intern_id_{};
     bool has_bpe_merges_ = true;
+    TokenizerMode mode_;
+    BpeExceptions merge_exceptions_;
     std::vector<AddedToken> added_tokens_;
     std::vector<AddedTrieNode> added_trie_;
     std::array<std::uint8_t, 256> added_start_bytes_{};

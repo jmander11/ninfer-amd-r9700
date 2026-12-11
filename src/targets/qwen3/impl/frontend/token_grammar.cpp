@@ -324,8 +324,9 @@ void TokenGrammarState::fill_masks(std::span<const TokenId> tokens,
         std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
 }
 
-TokenGrammarCompiler::TokenGrammarCompiler(std::shared_ptr<const Tokenizer> tokenizer)
-    : tokenizer_(std::move(tokenizer)) {}
+TokenGrammarCompiler::TokenGrammarCompiler(std::shared_ptr<const Tokenizer> tokenizer,
+                                           bool qwen4)
+    : tokenizer_(std::move(tokenizer)), qwen4_(qwen4) {}
 
 std::shared_ptr<const TokenGrammarData>
 TokenGrammarCompiler::compile(std::span<const std::string> tools, bool starts_in_reasoning,
@@ -352,15 +353,16 @@ TokenGrammarCompiler::compile(std::span<const std::string> tools, bool starts_in
         const auto& text = tools[tool_index];
         try {
             const auto parsed_tool = text::parse_json_numbers(text);
-            if (const auto location =
-                    text::inexact_schema_number(parsed_tool, "/function/parameters")) {
+            const auto& tool = parsed_tool.value;
+            const bool wrapped = !qwen4_ || tool.contains("function");
+            const std::string schema_path = wrapped ? "/function/parameters" : "/parameters";
+            if (const auto location = text::inexact_schema_number(parsed_tool, schema_path)) {
                 throw text::SchemaError(
                     text::SchemaErrorKind::UnsupportedJsonSchema,
                     "tool schema numeric value cannot be preserved at " + *location,
-                    location->substr(std::string_view("/function/parameters").size()));
+                    location->substr(schema_path.size()));
             }
-            const auto& tool     = parsed_tool.value;
-            const auto& function = tool.at("function");
+            const auto& function = wrapped ? tool.at("function") : tool;
             const auto name      = function.at("name").get<std::string>();
             if (name.empty() || name.find_first_of("<>\r\n") != std::string::npos ||
                 !names.insert(name).second) {
@@ -371,13 +373,23 @@ TokenGrammarCompiler::compile(std::span<const std::string> tools, bool starts_in
             prepared_tools.push_back(text::prepare_json_schema(schema.dump(), false));
             schema = Json::parse(prepared_tools.back().json);
             definitions.push_back({name, schema, std::nullopt});
-            tags.push_back(Json{{"type", "tag"},
-                                {"begin", "<tool_call>\n<function=" + name + ">\n"},
-                                {"content", Json{{"type", "json_schema"},
-                                                 {"style", "qwen_xml"},
-                                                 {"any_order", true},
-                                                 {"json_schema", schema}}},
-                                {"end", "</function>\n</tool_call>"}});
+            Json arguments{{"type", "json_schema"}, {"style", "qwen_xml"},
+                           {"any_order", true}, {"json_schema", schema}};
+            const std::string header = "\n<function=" + name + ">\n";
+            if (qwen4_) {
+                // The outer call boundaries are control IDs; the dynamic tags between them
+                // use the same FunctionTags value grammar as Qwen3.
+                tags.push_back(Json{{"type", "tag"},
+                                    {"begin", Json{{"type", "token"}, {"token", kQwen4ToolOpenId}}},
+                                    {"content", Json{{"type", "tag"}, {"begin", header},
+                                                     {"content", std::move(arguments)},
+                                                     {"end", "</function>\n"}}},
+                                    {"end", Json{{"type", "token"}, {"token", kQwen4ToolCloseId}}}});
+            } else {
+                tags.push_back(Json{{"type", "tag"}, {"begin", "<tool_call>" + header},
+                                    {"content", std::move(arguments)},
+                                    {"end", "</function>\n</tool_call>"}});
+            }
         } catch (const text::SchemaError& error) {
             throw RequestError(RequestErrorKind::InvalidToolSchema,
                                std::string("invalid or unsupported tool schema: ") + error.what(),
@@ -402,6 +414,11 @@ TokenGrammarCompiler::compile(std::span<const std::string> tools, bool starts_in
                 {"excludes",
                  {"</invoke", "</parameter", "</function", "</tool_call", "<invoke", "<parameter",
                   "<function", "</think>"}}};
+    if (qwen4_ && !tags.empty()) {
+        format = Json{{"type", "token_triggered_tags"}, {"trigger_tokens", {kQwen4ToolOpenId}},
+                      {"tags", tags},
+                      {"exclude_tokens", {kQwen4ThinkCloseId, kQwen4ToolCloseId}}};
+    }
     if (require_tool_call) {
         // The first content item must be a declared call, not merely a promise
         // in the prompt. Subsequent calls/prose retain the normal dispatch grammar.
@@ -465,20 +482,20 @@ TokenGrammarCompiler::compile(std::span<const std::string> tools, bool starts_in
         }
     }
     if (starts_in_reasoning) {
-        format = Json{
-            {"type", "sequence"},
-            {"elements",
-             Json::array(
-                 {// A tool envelope belongs to the content/call phase. Without this
-                  // exclusion, the model can rehearse complete calls indefinitely
-                  // inside reasoning, where they must never be published as calls.
-                  Json{{"type", "tag"},
-                       {"begin", ""},
-                       {"content", Json{{"type", "any_text"},
-                                        {"excludes", constraint ? Json::array()
-                                                                : Json::array({"<tool_call"})}}},
-                       {"end", "</think>"}},
-                  format})}};
+        // Tool envelopes belong to the content phase, not to reasoning. Qwen4's
+        // think close is a control ID; ordinary text spelling </think> remains data.
+        const Json reasoning = qwen4_
+            ? Json{{"type", "tag"}, {"begin", ""},
+                   {"content", Json{{"type", "any_tokens"},
+                                    {"exclude_tokens", constraint ? Json::array()
+                                                                   : Json::array({kQwen4ToolOpenId})}}},
+                   {"end", Json{{"type", "token"}, {"token", kQwen4ThinkCloseId}}}}
+            : Json{{"type", "tag"}, {"begin", ""},
+                   {"content", Json{{"type", "any_text"},
+                                    {"excludes", constraint ? Json::array()
+                                                            : Json::array({"<tool_call"})}}},
+                   {"end", "</think>"}};
+        format = Json{{"type", "sequence"}, {"elements", Json::array({reasoning, format})}};
     }
     const auto wait_started = std::chrono::steady_clock::now();
     std::scoped_lock lock(mutex_);
@@ -526,17 +543,28 @@ TokenGrammarCompiler::compile(std::span<const std::string> tools, bool starts_in
         });
     }
 
-    if (!compiler_) {
+    const bool native_tools = qwen4_ && !constraint;
+    auto& compiler = native_tools ? native_tool_compiler_ : compiler_;
+    if (!compiler) {
         std::vector<std::string> vocab(kTokenDomain);
         for (std::size_t id = 0; id < kTokenDomain; ++id) {
-            if (tokenizer_->is_valid_token(static_cast<int>(id))) {
-                vocab[id] = tokenizer_->decode_token_bytes(static_cast<int>(id));
+            if (!tokenizer_->is_valid_token(static_cast<int>(id))) { continue; }
+            if (qwen4_ && (id == kQwen4ThinkOpenId || id == kQwen4ThinkCloseId ||
+                           id == kQwen4ToolOpenId || id == kQwen4ToolCloseId)) {
+                // XGrammar tries token edges and byte edges independently. Give framing IDs a
+                // non-UTF-8 byte spelling in the matcher only: a native closer must not also
+                // advance a byte-based argument/answer as literal data. Output still decodes
+                // the real bytes, and ordinary BPE can still spell the same visible text.
+                vocab[id] = "\xff";
+            } else {
+                // An empty spelling excludes IDs publication strips, without reserving their
+                // text. XGrammar classifies the separately registered EOS IDs before this check.
+                vocab[id] = tokenizer_->decode_token_bytes(static_cast<int>(id), native_tools);
             }
         }
         xgrammar::TokenizerInfo info(vocab, xgrammar::VocabType::RAW, kTokenDomain,
                                      tokenizer_->default_stop_token_ids());
-        // Cold vocabulary preprocessing uses the target host's sixteen physical cores.
-        compiler_.emplace(info, 16, true, 128 * 1024 * 1024);
+        compiler.emplace(info, qwen4_ ? 8 : 16, true, 128 * 1024 * 1024);
     }
     try {
         const auto structural_grammar = [](const Json& content) {
@@ -550,7 +578,7 @@ TokenGrammarCompiler::compile(std::span<const std::string> tools, bool starts_in
         };
         xgrammar::CompilationCacheAccess access;
         // The complete framing, reasoning mode, schema ordering, and literal sources form the key.
-        auto compiled = compiler_->CompileCachedGrammar(
+        auto compiled = compiler->CompileCachedGrammar(
             format.dump(),
             [&] {
                 if (!constraint) return structural_grammar(format);
@@ -601,7 +629,7 @@ TokenGrammarCompiler::compile(std::span<const std::string> tools, bool starts_in
         const bool budget_rules    = compiled.GetGrammar().HasBudgetRules();
         return std::make_shared<const TokenGrammarData>(
             TokenGrammarData{std::move(completed_definitions), std::move(compiled), stats,
-                             starts_in_reasoning, budget_rules});
+                             starts_in_reasoning, budget_rules, qwen4_});
     } catch (const xgrammar::JSONSchemaCompileError& error) {
         if (constraint && prepared_constraint) {
             const auto pointer = prepared_constraint->source_pointer(error.pointer);
@@ -675,9 +703,48 @@ Json parse_parameter_json(std::string_view text) {
     return duplicate ? Json(Json::value_t::discarded) : result;
 }
 
+// Qwen4's detector treats declared strings as raw text; for an untyped value it
+// attempts JSON first. The schema validator still decides which interpretation is legal.
+std::string_view qwen4_value_kind(const Json& schema) {
+    if (!schema.is_object()) { return {}; }
+    if (const auto type = schema.find("type"); type != schema.end()) {
+        if (type->is_string()) { return type->get_ref<const std::string&>(); }
+        if (type->is_array()) {
+            for (const auto& item : *type) {
+                if (item.is_string() && item != "null") { return item.get_ref<const std::string&>(); }
+            }
+            return "null";
+        }
+    }
+    for (const char* key : {"anyOf", "oneOf"}) {
+        if (const auto choices = schema.find(key); choices != schema.end() && choices->is_array()) {
+            for (const auto& item : *choices) {
+                const auto kind = qwen4_value_kind(item);
+                if (!kind.empty() && kind != "null") { return kind; }
+            }
+        }
+    }
+    if (schema.contains("properties")) { return "object"; }
+    if (schema.contains("items")) { return "array"; }
+    if (const auto values = schema.find("enum"); values != schema.end() && values->is_array() &&
+        std::any_of(values->begin(), values->end(), [](const Json& v) { return v.is_string(); }) &&
+        std::all_of(values->begin(), values->end(), [](const Json& v) {
+            return v.is_string() || v.is_null();
+        })) {
+        return "string";
+    }
+    return {};
+}
+
 } // namespace
 
 std::optional<ToolCall> TokenGrammarData::decode_call(std::string_view text) const {
+    // Native generation uses LF framing. Do not apply the checkpoint detector's
+    // lossy whole-body CRLF rewrite: the matcher constrains the original value bytes.
+    if (qwen4 && (!text.starts_with("<tool_call>\n<function=") ||
+                  !text.ends_with("</function>\n</tool_call>"))) {
+        return std::nullopt;
+    }
     auto consume = [&](std::string_view literal) {
         if (!text.starts_with(literal)) { return false; }
         text.remove_prefix(literal.size());
@@ -753,6 +820,15 @@ std::optional<ToolCall> TokenGrammarData::decode_call(std::string_view text) con
         if (!matcher.AcceptString(prefix)) { return std::nullopt; }
         serialized += prefix;
         keys.insert(key);
+        bool prefer_json = qwen4;
+        if (qwen4) {
+            const auto& schema = definition->parameters;
+            if (const auto properties = schema.find("properties"); properties != schema.end()) {
+                if (const auto property = properties->find(key); property != properties->end()) {
+                    prefer_json = qwen4_value_kind(*property) != "string";
+                }
+            }
+        }
         std::optional<xgrammar::GrammarMatcher> json_matcher;
         for (auto opening = remaining.find('\n'); opening < blanks;
              opening      = remaining.find('\n', opening + 1)) {
@@ -768,7 +844,22 @@ std::optional<ToolCall> TokenGrammarData::decode_call(std::string_view text) con
                 const auto rest = remaining.substr(close + parameter_close.size());
                 if (!continues(trim_parameter(rest))) { continue; }
                 const auto raw    = remaining.substr(value_begin, close - 1 - value_begin);
-                const auto parsed = parse_parameter_json(raw);
+                const auto try_json = [&]() -> std::optional<ToolCall> {
+                    const auto parsed = parse_parameter_json(raw);
+                    if (parsed.is_discarded() || parsed == Json(raw)) { return std::nullopt; }
+                    if (!json_matcher) {
+                        json_matcher.emplace(matcher.Fork());
+                        json_matcher->Rollback(string_rows);
+                    }
+                    const auto value = parsed.dump();
+                    if (!json_matcher->AcceptString(value)) { return std::nullopt; }
+                    auto call = self(self, *json_matcher, rest, serialized + value, count + 1);
+                    if (!call) { json_matcher->Rollback(1); }
+                    return call;
+                };
+                if (prefer_json) {
+                    if (auto call = try_json()) { return call; }
+                }
                 if (string_viable) {
                     auto chunk    = Json(std::string(raw.substr(escaped_end - value_begin))).dump();
                     chunk         = chunk.substr(1, chunk.size() - 2);
@@ -790,18 +881,8 @@ std::optional<ToolCall> TokenGrammarData::decode_call(std::string_view text) con
                         }
                     }
                 }
-                if (parsed.is_discarded() || parsed == Json(raw)) { continue; }
-                if (!json_matcher) {
-                    json_matcher.emplace(matcher.Fork());
-                    json_matcher->Rollback(string_rows);
-                }
-                const auto value = parsed.dump();
-                if (json_matcher->AcceptString(value)) {
-                    if (auto call =
-                            self(self, *json_matcher, rest, serialized + value, count + 1)) {
-                        return call;
-                    }
-                    json_matcher->Rollback(1);
+                if (!prefer_json) {
+                    if (auto call = try_json()) { return call; }
                 }
             }
             if (string_rows != 0) { matcher.Rollback(string_rows); }

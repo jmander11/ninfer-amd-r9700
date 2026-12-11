@@ -184,7 +184,7 @@ fi::ProcessorOptions processor_options(const FrontendResources& resources) {
     return options;
 }
 
-void validate_tokenizer_config(const FrontendResources& resources) {
+void validate_tokenizer_config(const FrontendResources& resources, bool qwen4) {
     const Json tokenizer_config =
         parse_resource_json(resources.tokenizer_config_json, "tokenizer_config.json");
     if (tokenizer_config.value("add_bos_token", true) ||
@@ -197,6 +197,7 @@ void validate_tokenizer_config(const FrontendResources& resources) {
         throw std::invalid_argument(
             "tokenizer_config.json does not use the official <|endoftext|> pad token");
     }
+    if (qwen4 && !tokenizer_config.contains("chat_template")) { return; }
     if (!tokenizer_config.contains("chat_template") ||
         !tokenizer_config.at("chat_template").is_string()) {
         throw std::invalid_argument(
@@ -210,8 +211,9 @@ void validate_tokenizer_config(const FrontendResources& resources) {
 }
 
 fi::CompiledChatTemplate compile_chat_template(const FrontendResources& resources) {
-    validate_tokenizer_config(resources);
-    return fi::CompiledChatTemplate::resolve(resources.chat_template_jinja);
+    auto compiled = fi::CompiledChatTemplate::resolve(resources.chat_template_jinja);
+    validate_tokenizer_config(resources, compiled.semantics() == fi::ChatTemplateSemantics::Qwen4);
+    return compiled;
 }
 
 [[noreturn]] void throw_processor_error(const fi::ProcessorError& error) {
@@ -222,10 +224,26 @@ fi::CompiledChatTemplate compile_chat_template(const FrontendResources& resource
     throw std::logic_error("unknown Qwen3 processor error kind");
 }
 
-void validate_registered_tokenizer(const fi::Tokenizer& tokenizer) {
+void validate_registered_tokenizer(const fi::Tokenizer& tokenizer, bool qwen4) {
     if (!tokenizer.has_exact_token_domain(kTokenDomain)) {
         throw std::invalid_argument(
             "artifact tokenizer does not expose the registered 248077-token domain");
+    }
+    if (qwen4) {
+        constexpr std::array<std::pair<std::string_view, TokenId>, 7> controls{{
+            {"<|endoftext|>", 248044}, {"<|im_start|>", 248045}, {"<|im_end|>", 248046},
+            {"<tool_call>", fi::kQwen4ToolOpenId}, {"</tool_call>", fi::kQwen4ToolCloseId},
+            {"<think>", fi::kQwen4ThinkOpenId}, {"</think>", fi::kQwen4ThinkCloseId},
+        }};
+        for (const auto& [text, id] : controls) {
+            if (tokenizer.encode(text) != std::vector<int>{id} || !tokenizer.is_special_token(id)) {
+                throw std::invalid_argument("artifact tokenizer does not match Qwen4 framing IDs");
+            }
+        }
+        if (tokenizer.default_stop_token_ids() != std::vector<int>{248046, 248044}) {
+            throw std::invalid_argument("artifact generation config does not match Qwen4 EOS IDs");
+        }
+        return;
     }
     for (const auto& [text, expected] : kVisionSpecialTokens) {
         const std::vector<int> encoded = tokenizer.encode(text);
@@ -514,10 +532,19 @@ std::size_t longest_suffix_prefix(std::string_view text, std::string_view marker
     return 0;
 }
 
+struct NativeToolBoundary {
+    std::uint64_t begin;
+    std::uint64_t end;
+    ToolCallDeltaKind kind;
+};
+
 struct DecoderState {
+    std::vector<NativeToolBoundary> pending_tool_boundaries;
     std::string utf8_pending;
     std::string think_marker_pending;
     std::array<std::string, 2> stop_pending;
+    bool native_framing             = false;
+    bool native_tools               = false;
     bool in_reasoning               = false;
     bool constrained_content        = false;
     bool strip_content_leading      = false;
@@ -591,7 +618,7 @@ void track_structured_content(DecoderState& state, std::string_view text,
         state.has_non_whitespace_content = std::any_of(
             text.begin(), text.end(), [](unsigned char byte) { return std::isspace(byte) == 0; });
     }
-    if (!tool_output_enabled) { return; }
+    if (!tool_output_enabled || state.native_framing) { return; }
 
     state.tool_marker_pending.append(text);
     for (;;) {
@@ -638,7 +665,8 @@ std::optional<OutputChannel> attributed_channel(bool was_reasoning, bool was_too
     }
     // Raw publication does not interpret tool envelopes.
     if (raw || (!was_tool && !in_tool_region(after, tool_output_enabled) &&
-                !(tool_output_enabled && bytes.find(kToolOpen) != std::string_view::npos) &&
+                !(tool_output_enabled && !after.native_framing &&
+                  bytes.find(kToolOpen) != std::string_view::npos) &&
                 !(was_stripping && after.strip_content_leading))) {
         return OutputChannel::Content;
     }
@@ -679,6 +707,33 @@ std::size_t stop_hold_size(std::string_view text, OutputChannel channel, const S
     return hold;
 }
 
+// Stops see delimiter bytes, but publication sees only whole private boundary records.
+// In particular, include_in_output never makes a stop overlapping a delimiter execute a call.
+void append_stop_checked_bytes(PublishedOutput& output, OutputChannel channel,
+                               std::string_view text, std::uint64_t start,
+                               std::uint64_t framing_end, const DecoderState& state) {
+    if (channel == OutputChannel::Content) {
+        const auto end = start + text.size();
+        for (const auto& boundary : state.pending_tool_boundaries) {
+            if (boundary.begin >= end) { break; }
+            const auto prose = boundary.begin > start ? boundary.begin - start : 0;
+            append_delta(output, channel, std::string(text.substr(0, prose)));
+            if (boundary.end > framing_end) { return; }
+            text.remove_prefix(boundary.end - start);
+            start = boundary.end;
+            output.push_back(OutputDelta{.tool_call = ToolCallDelta{.kind = boundary.kind}});
+        }
+    }
+    append_delta(output, channel, std::string(text));
+}
+
+void retire_tool_boundaries(DecoderState& state, OutputChannel channel, std::uint64_t end) {
+    if (channel == OutputChannel::Content && !state.pending_tool_boundaries.empty()) {
+        std::erase_if(state.pending_tool_boundaries,
+                      [end](const auto& boundary) { return boundary.end <= end; });
+    }
+}
+
 void feed_channel(DecoderState& state, OutputChannel channel, std::string_view text,
                   const StopPolicy& policy, PublishedOutput& emitted,
                   std::uint32_t committed_tokens, StopMatch* best_match) {
@@ -687,7 +742,8 @@ void feed_channel(DecoderState& state, OutputChannel channel, std::string_view t
     for (const StopString& stop : policy.strings) {
         if (stop.channel == channel) { ++string_stops; }
     }
-    if (string_stops == 0) {
+    if (string_stops == 0 &&
+        (channel != OutputChannel::Content || state.pending_tool_boundaries.empty())) {
         append_delta(emitted, channel, std::string(text));
         state.decoded_bytes += text.size();
         return;
@@ -708,8 +764,9 @@ void feed_channel(DecoderState& state, OutputChannel channel, std::string_view t
             if (!stop_match_precedes(committed_tokens, byte_cut, order, *best_match)) { continue; }
 
             PublishedOutput candidate = emitted;
-            append_delta(candidate, channel, combined.substr(0, found));
-            if (stop.include_in_output) { append_delta(candidate, channel, stop.text); }
+            const auto visible_end = found + (stop.include_in_output ? stop.text.size() : 0);
+            append_stop_checked_bytes(candidate, channel, std::string_view(combined).substr(0, visible_end),
+                                       combined_start, byte_cut, state);
             *best_match = StopMatch{.found             = true,
                                     .committed_tokens  = committed_tokens,
                                     .byte_cut          = byte_cut,
@@ -719,14 +776,23 @@ void feed_channel(DecoderState& state, OutputChannel channel, std::string_view t
     }
 
     const std::size_t hold = stop_hold_size(combined, channel, policy);
-    append_delta(emitted, channel, combined.substr(0, combined.size() - hold));
-    state.stop_pending[channel_index(channel)] = combined.substr(combined.size() - hold);
+    const auto safe = combined.size() - hold;
+    append_stop_checked_bytes(emitted, channel, std::string_view(combined).substr(0, safe),
+                               combined_start, combined_start + safe, state);
+    retire_tool_boundaries(state, channel, combined_start + safe);
+    state.stop_pending[channel_index(channel)] = combined.substr(safe);
     state.decoded_bytes += text.size();
 }
 
 void close_channel(DecoderState& state, OutputChannel channel, PublishedOutput& emitted) {
     std::string& pending = state.stop_pending[channel_index(channel)];
-    append_delta(emitted, channel, std::move(pending));
+    if (channel == OutputChannel::Content && !state.pending_tool_boundaries.empty()) {
+        append_stop_checked_bytes(emitted, channel, pending, state.decoded_bytes - pending.size(),
+                                   state.decoded_bytes, state);
+        state.pending_tool_boundaries.clear();
+    } else {
+        append_delta(emitted, channel, std::move(pending));
+    }
     pending.clear();
 }
 
@@ -755,6 +821,11 @@ void feed_decoded_text(DecoderState& state, std::string_view text, const StopPol
         return;
     }
 
+    if (state.native_framing) {
+        feed_channel(state, OutputChannel::Reasoning, text, policy, emitted, committed_tokens,
+                     best_match);
+        return;
+    }
     state.think_marker_pending.append(text);
     const std::size_t marker = state.think_marker_pending.find(kThinkClose);
     if (marker != std::string::npos) {
@@ -779,9 +850,36 @@ void feed_decoded_text(DecoderState& state, std::string_view text, const StopPol
     state.think_marker_pending.erase(0, safe);
 }
 
-void feed_token_bytes(DecoderState& state, std::string_view bytes, const StopPolicy& policy,
-                      PublishedOutput& emitted, std::uint32_t committed_tokens,
-                      StopMatch* best_match, bool tool_output_enabled) {
+void feed_token_bytes(DecoderState& state, TokenId token, std::string_view bytes,
+                      const StopPolicy& policy, PublishedOutput& emitted,
+                      std::uint32_t committed_tokens, StopMatch* best_match,
+                      bool tool_output_enabled) {
+    const bool think_close = state.native_framing && state.in_reasoning &&
+                             token == fi::kQwen4ThinkCloseId;
+    const bool tool_boundary = state.native_tools && !state.in_reasoning &&
+                               (token == fi::kQwen4ToolOpenId || token == fi::kQwen4ToolCloseId);
+    if (think_close || tool_boundary) {
+        if (!state.utf8_pending.empty()) {
+            state.utf8_pending.clear();
+            feed_decoded_text(state, kUtf8Replacement, policy, emitted, committed_tokens,
+                              best_match, tool_output_enabled);
+        }
+        if (think_close) {
+            close_channel(state, OutputChannel::Reasoning, emitted);
+            state.in_reasoning = false;
+        } else {
+            state.in_tool_call = token == fi::kQwen4ToolOpenId;
+            state.has_non_whitespace_content = true;
+            state.strip_content_leading = false;
+            const auto delimiter = state.in_tool_call ? kToolOpen : kToolClose;
+            state.pending_tool_boundaries.push_back({
+                state.decoded_bytes, state.decoded_bytes + delimiter.size(),
+                state.in_tool_call ? ToolCallDeltaKind::Start : ToolCallDeltaKind::Completed});
+            feed_channel(state, OutputChannel::Content, delimiter, policy, emitted,
+                         committed_tokens, best_match);
+        }
+        return;
+    }
     state.utf8_pending.append(bytes);
     const std::string text = consume_generated_utf8(state.utf8_pending);
     if (text.empty()) { return; }
@@ -814,6 +912,7 @@ void charge_reasoning_token(DecoderState& state, std::string_view bytes, bool ca
         return;
     }
     ++limit.used_tokens;
+    if (state.native_framing) { return; }
     const std::string candidate = state.think_marker_pending + std::string(bytes);
     if (state.utf8_pending.empty() && !candidate.empty() && kThinkClose.starts_with(candidate)) {
         ++state.reasoning_marker_tokens;
@@ -854,6 +953,7 @@ void terminalize(DecoderState& state, const StopPolicy& policy, PublishedOutput&
 }
 
 DecoderState terminal_state(DecoderState state) {
+    state.pending_tool_boundaries.clear();
     state.utf8_pending.clear();
     state.think_marker_pending.clear();
     state.stop_pending = {};
@@ -867,13 +967,17 @@ class Frontend::Impl {
 public:
     Impl(const FrontendResources& resources, bool registered_checkpoint, bool vision_enabled_)
         : chat_template(compile_chat_template(resources)),
+          qwen4(chat_template.semantics() == fi::ChatTemplateSemantics::Qwen4),
           tokenizer(std::make_shared<const fi::Tokenizer>(
               fi::TokenizerResources{.tokenizer_json         = resources.tokenizer_json,
                                      .tokenizer_config_json  = resources.tokenizer_config_json,
-                                     .generation_config_json = resources.generation_config_json})),
-          token_grammar(tokenizer), processor(processor_options(resources)),
+                                     .generation_config_json = resources.generation_config_json},
+              qwen4 ? fi::TokenizerMode::Qwen4 : fi::TokenizerMode::Qwen3)),
+          token_grammar(tokenizer, qwen4),
+          processor(qwen4 ? fi::ProcessorOptions{} : processor_options(resources)),
           vision_enabled(vision_enabled_) {
-        if (registered_checkpoint) { validate_registered_tokenizer(*tokenizer); }
+        if (qwen4 && vision_enabled) { throw std::invalid_argument("Qwen4 does not support Vision"); }
+        if (registered_checkpoint) { validate_registered_tokenizer(*tokenizer, qwen4); }
         const auto closing = tokenizer->encode(kThinkClose);
         if (closing.size() != 1 || tokenizer->decode_token_bytes(closing.front()) != kThinkClose) {
             throw std::invalid_argument("tokenizer must encode the reasoning close as one token");
@@ -889,6 +993,7 @@ public:
     }
 
     fi::CompiledChatTemplate chat_template;
+    bool qwen4;
     std::shared_ptr<const fi::Tokenizer> tokenizer;
     mutable fi::TokenGrammarCompiler token_grammar;
     fi::ProcessorOptions processor;
@@ -996,7 +1101,44 @@ public:
             raw_frozen         = found != std::string_view::npos;
         }
 
+        void filter_native(PublishedOutput& output, const TokenGrammarData& grammar, bool terminal) {
+            PublishedOutput visible;
+            for (auto& delta : output) {
+                if (!delta.tool_call) {
+                    if (delta.channel == OutputChannel::Reasoning || !selected_tool) {
+                        append_delta(visible, delta.channel, std::move(delta.text));
+                    } else if (!pending.empty()) {
+                        pending += delta.text;
+                    }
+                    continue;
+                }
+                if (delta.tool_call->kind == ToolCallDeltaKind::Start) {
+                    selected_tool = true;
+                    pending = kToolOpen;
+                } else {
+                    if (pending.empty()) {
+                        throw std::logic_error("Qwen4 grammar accepted a tool close without an opener");
+                    }
+                    pending += kToolClose;
+                    auto call = grammar.decode_call(pending);
+                    if (!call) {
+                        throw std::logic_error("Qwen4 grammar accepted an undecodable tool call");
+                    }
+                    active_name = call->name;
+                    emit(visible, ToolCallDeltaKind::Start);
+                    emit(visible, ToolCallDeltaKind::Arguments, call->arguments_json);
+                    emit(visible, ToolCallDeltaKind::Completed);
+                    calls.push_back(std::move(*call));
+                    active_name.clear();
+                    pending.clear();
+                }
+            }
+            if (terminal) { pending.clear(); }
+            output = std::move(visible);
+        }
+
         void filter(PublishedOutput& output, const TokenGrammarData& grammar, bool terminal) {
+            if (grammar.qwen4) { filter_native(output, grammar, terminal); return; }
             PublishedOutput visible;
             for (auto& delta : output) {
                 if (delta.channel == OutputChannel::Reasoning) {
@@ -1098,7 +1240,8 @@ public:
          bool starts_in_reasoning, bool tool_output_enabled_, TokenId reasoning_end_token_,
          std::span<const TokenId> model_stop_tokens_,
          std::shared_ptr<const TokenGrammarData> grammar,
-         std::shared_ptr<const GenerationRecoveryContext> recovery, bool generation_recovery)
+         std::shared_ptr<const GenerationRecoveryContext> recovery, bool generation_recovery,
+         bool qwen4)
         : tokenizer(std::move(tokenizer_)), policy(std::move(policy_)),
           model_stop_tokens(model_stop_tokens_.begin(), model_stop_tokens_.end()),
           preserve_special(output.raw || output.preserve_special_tokens),
@@ -1106,6 +1249,8 @@ public:
           tool_output_enabled(tool_output_enabled_), reasoning_end_token(reasoning_end_token_) {
         state.reasoning_limit.budget_tokens = output.thinking_token_budget.value_or(0);
         state.in_reasoning                  = starts_in_reasoning && !output.raw;
+        state.native_framing = qwen4 && !output.raw;
+        state.native_tools = state.native_framing && grammar && !grammar->definitions.empty();
         state.require_initial_content = !output.raw && (state.in_reasoning || tool_output_enabled);
         grammar_data                  = std::move(grammar);
         state.constrained_content     = grammar_data && grammar_data->definitions.empty();
@@ -1240,8 +1385,13 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
         }
         if (impl_->grammar_data && !impl_->grammar_data->definitions.empty() && !impl_->raw) {
             impl_->preview_tools = impl_->tools;
-            impl_->preview_tools.filter(impl_->preview_output, *impl_->grammar_data,
-                                        reason != FinishReason::None);
+            try {
+                impl_->preview_tools.filter(impl_->preview_output, *impl_->grammar_data,
+                                            reason != FinishReason::None);
+            } catch (...) {
+                impl_->token_grammar->discard_preview();
+                throw;
+            }
         }
         impl_->preview_ready = true;
         return runtime::OutputDecision{.accepted_tokens        = count,
@@ -1337,7 +1487,7 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
         }
         charge_reasoning_token(impl_->preview_state, bytes, token == impl_->reasoning_end_token,
                                stop_token);
-        feed_token_bytes(impl_->preview_state, bytes, impl_->policy, impl_->preview_output, count,
+        feed_token_bytes(impl_->preview_state, token, bytes, impl_->policy, impl_->preview_output, count,
                          &match, impl_->tool_output_enabled);
         // A budget replacement needs semantic answer evidence, not diagnostic EOS bytes.
         if (model_stop && stop_token && impl_->preview_state.reasoning_limit.budget_tokens != 0) {
@@ -1459,11 +1609,11 @@ runtime::OutputDecision OutputSession::preview_terminal(FinishReason reason) {
     impl_->preview_channels.clear();
     terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, 0,
                 impl_->tool_output_enabled);
-    if (impl_->token_grammar) { impl_->token_grammar->preview({}); }
     if (impl_->grammar_data && !impl_->grammar_data->definitions.empty() && !impl_->raw) {
         impl_->preview_tools = impl_->tools;
         impl_->preview_tools.filter(impl_->preview_output, *impl_->grammar_data, true);
     }
+    if (impl_->token_grammar) { impl_->token_grammar->preview({}); }
     impl_->preview_ready = true;
     return runtime::OutputDecision{.accepted_tokens = 0, .finish_reason = reason};
 }
@@ -1619,6 +1769,7 @@ bool OutputSession::reasoning_cycle_exclusion_allowed(TokenId token) const {
         impl_->model_stop_tokens.end()) {
         return false;
     }
+    if (impl_->state.native_framing) { return token != impl_->reasoning_end_token; }
     const auto candidate = impl_->state.think_marker_pending +
                            std::string(impl_->tokenizer->decode_token_bytes(token));
     return candidate.find(kThinkClose) == std::string::npos &&
@@ -1760,7 +1911,7 @@ void OutputSession::fill_token_masks(std::span<const TokenId> tokens,
                 }
                 charge_reasoning_token(decoder, bytes, token == impl_->reasoning_end_token,
                                        model_stop);
-                feed_token_bytes(decoder, bytes, no_stops, ignored, 1, nullptr,
+                feed_token_bytes(decoder, token, bytes, no_stops, ignored, 1, nullptr,
                                  impl_->tool_output_enabled);
                 const auto channel =
                     attributed_channel(was_reasoning, was_tool, was_stripping, decoder, bytes,
@@ -2015,8 +2166,9 @@ std::uint32_t Frontend::recovery_prompt_token_bound(const PreparedPrompt& prompt
     if (maximum_attempts == 0) { return original; }
     std::array<std::vector<TokenId>, 2> prologues;
     std::array<std::size_t, 2> closes{};
-    const std::array prologue_text{kRecoveryThinkingPrologue, kRecoveryNonThinkingPrologue};
-    const std::array close_text{kRecoveryTurnClose, kRecoveryContentTurnClose};
+    const auto framing = impl_->chat_template.generation_framing();
+    const std::array prologue_text{framing.thinking_prologue, framing.content_prologue};
+    const std::array close_text{framing.thinking_close, framing.content_close};
     for (std::size_t phase = 0; phase != 2; ++phase) {
         std::string decoded;
         auto opener = encode_round_trip(*impl_->tokenizer, prologue_text[phase], decoded);
@@ -2072,12 +2224,13 @@ std::optional<PreparedPrompt> Frontend::splice_recovery_prompt(
     std::shared_ptr<const GenerationRecoveryContext> recovery, bool enable_thinking) const {
     if (impl_ == nullptr || prefix.empty() || insert.empty()) { return std::nullopt; }
     try {
+        const auto framing = impl_->chat_template.generation_framing();
         std::string thinking_decoded;
         std::string content_decoded;
         const auto thinking_ids =
-            encode_round_trip(*impl_->tokenizer, kRecoveryThinkingPrologue, thinking_decoded);
+            encode_round_trip(*impl_->tokenizer, framing.thinking_prologue, thinking_decoded);
         const auto content_ids =
-            encode_round_trip(*impl_->tokenizer, kRecoveryNonThinkingPrologue, content_decoded);
+            encode_round_trip(*impl_->tokenizer, framing.content_prologue, content_decoded);
         if (!thinking_ids || !content_ids) { return std::nullopt; }
         const auto ends_with = [&](const auto& ids) {
             return prefix.size() >= ids.size() &&
@@ -2087,10 +2240,10 @@ std::optional<PreparedPrompt> Frontend::splice_recovery_prompt(
         if (!prior_thinking && !ends_with(*content_ids)) { return std::nullopt; }
         const auto& prior_ids = prior_thinking ? *thinking_ids : *content_ids;
         const auto prior_text =
-            prior_thinking ? kRecoveryThinkingPrologue : kRecoveryNonThinkingPrologue;
+            prior_thinking ? framing.thinking_prologue : framing.content_prologue;
         const auto& prior_decoded = prior_thinking ? thinking_decoded : content_decoded;
         const auto& prologue_ids  = enable_thinking ? *thinking_ids : *content_ids;
-        const auto close_text     = prior_thinking ? kRecoveryTurnClose : kRecoveryContentTurnClose;
+        const auto close_text     = prior_thinking ? framing.thinking_close : framing.content_close;
         std::string close_decoded;
         std::string fragment_decoded;
         const auto close_ids = encode_round_trip(*impl_->tokenizer, close_text, close_decoded);
@@ -2153,7 +2306,8 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
     auto session                = OutputSession(std::make_unique<OutputSession::Impl>(
         impl_->tokenizer, std::move(policy), output, prompt.data_->starts_in_reasoning,
         prompt.data_->tool_output_enabled, impl_->reasoning_end_token, impl_->defaults.token_ids,
-        prompt.data_->token_grammar, prompt.data_->generation_recovery, generation_recovery));
+        prompt.data_->token_grammar, prompt.data_->generation_recovery, generation_recovery,
+        impl_->qwen4));
     session.impl_->limit_action = action;
     if (recovery_source && recovery_source->impl_) {
         session.impl_->state.reasoning_limit = recovery_source->impl_->state.reasoning_limit;

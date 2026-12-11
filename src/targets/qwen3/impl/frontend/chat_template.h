@@ -100,9 +100,8 @@ struct RenderedChat {
     std::vector<ByteSpan> literal_spans;
     std::optional<RewriteCheckpointByteSpec> rewrite_checkpoint;
     std::optional<std::size_t> final_assistant_byte_begin;
-    // Byte offsets immediately after each `<|im_start|>assistant\n` when thinking is not
-    // preserved. Each one is a turn-closure frontier: history omits the empty think wrapper,
-    // so a later cold prefill has to stop there to match the checkpoint that turn captured.
+    // Turn-closure bytes when thinking is not preserved: after the assistant header on Qwen3
+    // (the historical wrapper disappears), after `<think>` on Qwen4 (the empty wrapper stays).
     std::vector<std::size_t> turn_closure_offsets;
     std::optional<std::size_t> system_prompt_end;
 };
@@ -110,13 +109,23 @@ struct RenderedChat {
 enum class ChatTemplateSemantics : std::uint8_t {
     ThinkingToggle,
     ReasoningEffort,
+    Qwen4,
+};
+
+struct GenerationFraming {
+    std::string_view thinking_prologue;
+    std::string_view content_prologue;
+    std::string_view thinking_close;
+    std::string_view content_close;
 };
 
 class CompiledChatTemplate {
 public:
     [[nodiscard]] static CompiledChatTemplate resolve(std::string_view source);
 
+    [[nodiscard]] ChatTemplateSemantics semantics() const noexcept { return semantics_; }
     [[nodiscard]] PromptCapabilities capabilities() const noexcept;
+    [[nodiscard]] GenerationFraming generation_framing() const noexcept;
     [[nodiscard]] RenderedChat render(const std::vector<ChatMessage>& messages,
                                       const ChatRenderOptions& options = {}) const;
     // Per-message turns only: no tools preamble, no reasoning-instruction block,

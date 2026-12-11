@@ -446,11 +446,6 @@ bool is_non_newline_non_letter_non_number(std::int32_t codepoint) noexcept {
     return !is_newline(codepoint) && !uni::is_letter(codepoint) && !uni::is_number(codepoint);
 }
 
-bool is_non_space_non_letter_mark_number(std::int32_t codepoint) noexcept {
-    return !uni::is_whitespace(codepoint) && !uni::is_letter(codepoint) &&
-           !uni::is_mark(codepoint) && !uni::is_number(codepoint);
-}
-
 bool ascii_ci_matches(std::string_view text, std::size_t offset, std::string_view suffix) {
     if (offset + suffix.size() > text.size()) { return false; }
     for (std::size_t i = 0; i < suffix.size(); ++i) {
@@ -561,7 +556,14 @@ void for_each_ascii_qwen_word(std::string_view text, Emit&& emit) {
 }
 
 template <class Emit>
-void for_each_unicode_qwen_word(std::string_view text, Emit&& emit) {
+void for_each_unicode_qwen_word(std::string_view text, TokenizerMode mode, Emit&& emit) {
+    const auto whitespace = [mode](std::int32_t cp) {
+        // Qwen4 tiktoken regex \s follows Unicode White_Space, including NEL.
+        return uni::is_whitespace(cp) || (mode == TokenizerMode::Qwen4 && cp == 0x85);
+    };
+    const auto punctuation = [&](std::int32_t cp) {
+        return !whitespace(cp) && !is_letter_or_mark(cp) && !uni::is_number(cp);
+    };
     const std::vector<uni::CodepointSpan> spans =
         uni::utf8_codepoints(text, "Tokenizer::encode input");
     for (std::size_t i = 0; i < spans.size();) {
@@ -605,12 +607,11 @@ void for_each_unicode_qwen_word(std::string_view text, Emit&& emit) {
             continue;
         }
 
-        if ((cp == ' ' && i + 1 < spans.size() &&
-             is_non_space_non_letter_mark_number(spans[i + 1].value)) ||
-            is_non_space_non_letter_mark_number(cp)) {
+        if ((cp == ' ' && i + 1 < spans.size() && punctuation(spans[i + 1].value)) ||
+            punctuation(cp)) {
             std::size_t end = i;
             if (spans[end].value == ' ') { ++end; }
-            while (end < spans.size() && is_non_space_non_letter_mark_number(spans[end].value)) {
+            while (end < spans.size() && punctuation(spans[end].value)) {
                 ++end;
             }
             while (end < spans.size() && is_newline(spans[end].value)) { ++end; }
@@ -619,10 +620,10 @@ void for_each_unicode_qwen_word(std::string_view text, Emit&& emit) {
             continue;
         }
 
-        if (uni::is_whitespace(cp)) {
+        if (whitespace(cp)) {
             std::size_t run_end      = i;
             std::size_t last_newline = std::string_view::npos;
-            while (run_end < spans.size() && uni::is_whitespace(spans[run_end].value)) {
+            while (run_end < spans.size() && whitespace(spans[run_end].value)) {
                 if (is_newline(spans[run_end].value)) { last_newline = run_end; }
                 ++run_end;
             }
@@ -663,11 +664,11 @@ bool is_ascii(std::string_view text) noexcept {
 }
 
 template <class Emit>
-void for_each_qwen_word(std::string_view text, Emit&& emit) {
+void for_each_qwen_word(std::string_view text, TokenizerMode mode, Emit&& emit) {
     if (is_ascii(text)) {
         for_each_ascii_qwen_word(text, emit);
     } else {
-        for_each_unicode_qwen_word(text, emit);
+        for_each_unicode_qwen_word(text, mode, emit);
     }
 }
 
@@ -799,7 +800,8 @@ void append_bpe_word(std::vector<int>& ids, std::string_view word, const BpePair
 
 void append_bpe_ids(std::vector<int>& ids, std::string_view text, bool has_bpe_merges,
                     const BpePairTable& pair_table, const std::array<int, 256>& byte_to_intern_id,
-                    const std::vector<std::vector<int>>& intern_emit_ids, BpeScratch& scratch) {
+                    const std::vector<std::vector<int>>& intern_emit_ids, BpeScratch& scratch,
+                    TokenizerMode mode, const BpeExceptions& exceptions) {
     if (text.empty()) { return; }
     if (!has_bpe_merges) {
         throw std::invalid_argument(
@@ -808,18 +810,22 @@ void append_bpe_ids(std::vector<int>& ids, std::string_view text, bool has_bpe_m
 
     std::string normalized_storage;
     std::string_view normalized = text;
-    if (!is_ascii(text)) {
+    if (mode == TokenizerMode::Qwen3 && !is_ascii(text)) {
         normalized_storage = uni::normalize_nfc(text);
         normalized         = normalized_storage;
     }
-    for_each_qwen_word(normalized, [&](std::string_view word) {
+    for_each_qwen_word(normalized, mode, [&](std::string_view word) {
+        if (!exceptions.empty()) {
+            const auto it = exceptions.find(word);
+            if (it != exceptions.end()) { ids.push_back(it->second); return; }
+        }
         append_bpe_word(ids, word, pair_table, byte_to_intern_id, intern_emit_ids, scratch);
     });
 }
 
 } // namespace
 
-Tokenizer::Tokenizer(TokenizerResources resources) {
+Tokenizer::Tokenizer(TokenizerResources resources, TokenizerMode mode) : mode_(mode) {
     if (resources.tokenizer_json.empty() || resources.tokenizer_config_json.empty() ||
         resources.generation_config_json.empty()) {
         throw std::invalid_argument("embedded tokenizer resources are empty");
@@ -962,6 +968,27 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
         id_to_decoded_bytes_[id] = std::move(bytes);
     }
 
+    if (mode_ == TokenizerMode::Qwen4) {
+        if (!root.value("normalizer", Json()).is_null() ||
+            !require_bool_field(model, "ignore_merges", tokenizer_label)) {
+            throw std::invalid_argument("Qwen4 requires the unnormalized tokenizer-compat BPE");
+        }
+        // tiktoken prefers an exact whole-word vocabulary hit over BPE. Retain only
+        // the exceptional words, rather than looking up every word in the full vocabulary.
+        BpeScratch scratch;
+        std::vector<int> merged;
+        for (std::size_t id = 0; id < id_to_decoded_bytes_.size(); ++id) {
+            if (valid_token_ids_[id] == 0 || added_token_ids_[id] != 0) { continue; }
+            const auto& word = id_to_decoded_bytes_[id];
+            merged.clear();
+            append_bpe_word(merged, word, bpe_pair_table_, byte_to_intern_id_, intern_emit_ids_,
+                            scratch);
+            if (merged.size() != 1 || merged.front() != static_cast<int>(id)) {
+                merge_exceptions_.emplace(word, static_cast<int>(id));
+            }
+        }
+    }
+
     default_stop_token_ids_ = load_default_stop_token_ids(resources.generation_config_json);
 }
 
@@ -1033,6 +1060,12 @@ bool Tokenizer::is_encode_loop_pos(std::string_view text, std::size_t n, EncodeO
     if (!options.parse_added_tokens) { return false; }
     std::size_t pos = 0;
     validate_literal_spans(text, literal_spans);
+    if (mode_ == TokenizerMode::Qwen4) {
+        for (const auto span : literal_spans) {
+            if (n == span.begin || n == span.end) { return true; }
+            if (n < span.end) { break; }
+        }
+    }
     while (pos < text.size()) {
         const auto match = find_leftmost_added(text, pos, literal_spans);
         if (!match) { return false; }
@@ -1060,31 +1093,47 @@ EncodedText Tokenizer::encode(std::string_view text, std::optional<std::size_t> 
             encoded.prefix_tokens = static_cast<std::uint32_t>(encoded.ids.size());
         }
     };
+    const auto append_bpe = [&](std::size_t begin, std::size_t end) {
+        append_bpe_ids(encoded.ids, text.substr(begin, end - begin), has_bpe_merges_,
+                       bpe_pair_table_, byte_to_intern_id_, intern_emit_ids_, scratch, mode_,
+                       merge_exceptions_);
+        mark_prefix(end);
+    };
     mark_prefix(0);
     if (!options.parse_added_tokens) {
-        append_bpe_ids(encoded.ids, text, has_bpe_merges_, bpe_pair_table_, byte_to_intern_id_,
-                       intern_emit_ids_, scratch);
-        mark_prefix(text.size());
+        append_bpe(0, text.size());
         return encoded;
     }
 
     validate_literal_spans(text, literal_spans);
+    std::size_t literal = 0;
+    const auto append_unmatched = [&](std::size_t begin, std::size_t end) {
+        if (mode_ == TokenizerMode::Qwen3) { append_bpe(begin, end); return; }
+        while (begin < end) {
+            while (literal < literal_spans.size() && literal_spans[literal].end <= begin) {
+                ++literal;
+            }
+            std::size_t cut = end;
+            if (literal < literal_spans.size()) {
+                const auto span = literal_spans[literal];
+                cut = std::min(end, span.begin > begin ? span.begin : span.end);
+            }
+            append_bpe(begin, cut);
+            begin = cut;
+        }
+    };
     std::size_t pos = 0;
     while (pos < text.size()) {
         const auto match = find_leftmost_added(text, pos, literal_spans);
         if (!match) {
-            append_bpe_ids(encoded.ids, text.substr(pos), has_bpe_merges_, bpe_pair_table_,
-                           byte_to_intern_id_, intern_emit_ids_, scratch);
-            mark_prefix(text.size());
+            append_unmatched(pos, text.size());
             break;
         }
         const std::size_t match_pos   = match->first;
         const int match_index         = match->second;
         const AddedToken& match_token = added_tokens_[static_cast<std::size_t>(match_index)];
         if (match_pos > pos) {
-            append_bpe_ids(encoded.ids, text.substr(pos, match_pos - pos), has_bpe_merges_,
-                           bpe_pair_table_, byte_to_intern_id_, intern_emit_ids_, scratch);
-            mark_prefix(match_pos);
+            append_unmatched(pos, match_pos);
         }
 
         encoded.ids.push_back(match_token.id);
@@ -1110,7 +1159,15 @@ std::string Tokenizer::decode(std::span<const int> ids, DecodeOptions options) c
 }
 
 std::string_view Tokenizer::decode_token_bytes(int id, bool skip_special_tokens) const {
-    if (skip_special_tokens && is_special_token(id)) { return {}; }
+    if (skip_special_tokens && is_special_token(id)) {
+        // These checkpoint-special tokens are parsed by the output session, not discarded.
+        constexpr std::array<std::string_view, 4> framing{
+            "<think>", "</think>", "<tool_call>", "</tool_call>"};
+        if (mode_ != TokenizerMode::Qwen4 ||
+            std::find(framing.begin(), framing.end(), id_to_decoded_bytes_[id]) == framing.end()) {
+            return {};
+        }
+    }
     if (id < 0) {
         throw std::invalid_argument("Tokenizer::decode received negative token id " +
                                     std::to_string(id));

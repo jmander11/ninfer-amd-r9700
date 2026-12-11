@@ -109,6 +109,7 @@ bool host_encode_verify_enabled() noexcept {
 std::optional<CopiedCommitted>
 EncodedHistoryCache::copy_longest_prefix(std::string_view full, const Tokenizer& tokenizer,
                                          std::optional<std::size_t> checkpoint_offset,
+                                         ChatTemplateSemantics template_identity,
                                          std::span<const ByteSpan> full_literal_spans) {
     std::lock_guard<std::mutex> lock(mutex_);
     std::size_t best_index = entries_.size();
@@ -116,7 +117,8 @@ EncodedHistoryCache::copy_longest_prefix(std::string_view full, const Tokenizer&
     for (std::size_t i = 0; i < entries_.size(); ++i) {
         const Entry& entry  = entries_[i];
         const std::size_t n = entry.bytes.size();
-        if (n == 0 || n > full.size() || n <= best_n) { continue; }
+        if (entry.template_identity != template_identity || n == 0 || n > full.size() ||
+            n <= best_n) { continue; }
         if (std::memcmp(entry.bytes.data(), full.data(), n) != 0) { continue; }
         if (!tokenizer.is_encode_loop_pos(full, n, {}, full_literal_spans)) { continue; }
         if (checkpoint_offset && *checkpoint_offset < n) { continue; }
@@ -130,6 +132,7 @@ EncodedHistoryCache::copy_longest_prefix(std::string_view full, const Tokenizer&
 }
 
 void EncodedHistoryCache::insert_committed(std::string bytes, std::vector<int> ids,
+                                           ChatTemplateSemantics template_identity,
                                            std::vector<ByteSpan> literal_spans) {
     if (bytes.empty() || ids.empty() || bytes.size() > kHostEncodeCacheMaxBytes ||
         ids.size() > kHostEncodeCacheMaxIds) {
@@ -137,7 +140,8 @@ void EncodedHistoryCache::insert_committed(std::string bytes, std::vector<int> i
     }
     std::lock_guard<std::mutex> lock(mutex_);
     for (Entry& entry : entries_) {
-        if (entry.bytes == bytes && entry.literal_spans == literal_spans) {
+        if (entry.template_identity == template_identity && entry.bytes == bytes &&
+            entry.literal_spans == literal_spans) {
             entry.ids   = std::move(ids);
             entry.stamp = ++clock_;
             return;
@@ -148,21 +152,22 @@ void EncodedHistoryCache::insert_committed(std::string bytes, std::vector<int> i
         for (std::size_t i = 1; i < entries_.size(); ++i) {
             if (entries_[i].stamp < entries_[lru].stamp) { lru = i; }
         }
-        entries_[lru] = Entry{.bytes         = std::move(bytes),
-                              .literal_spans = std::move(literal_spans),
-                              .ids           = std::move(ids),
-                              .stamp         = ++clock_};
+        entries_[lru] = Entry{.template_identity = template_identity,
+                              .bytes = std::move(bytes), .literal_spans = std::move(literal_spans),
+                              .ids = std::move(ids), .stamp = ++clock_};
         return;
     }
-    entries_.push_back(Entry{.bytes         = std::move(bytes),
-                             .literal_spans = std::move(literal_spans),
-                             .ids           = std::move(ids),
-                             .stamp         = ++clock_});
+    entries_.push_back(Entry{.template_identity = template_identity,
+                             .bytes = std::move(bytes), .literal_spans = std::move(literal_spans),
+                             .ids = std::move(ids), .stamp = ++clock_});
 }
 
-void EncodedHistoryCache::drop_committed(std::string_view bytes) {
+void EncodedHistoryCache::drop_committed(std::string_view bytes,
+                                         ChatTemplateSemantics template_identity) {
     std::lock_guard<std::mutex> lock(mutex_);
-    std::erase_if(entries_, [&](const Entry& entry) { return entry.bytes == bytes; });
+    std::erase_if(entries_, [&](const Entry& entry) {
+        return entry.template_identity == template_identity && entry.bytes == bytes;
+    });
 }
 
 void EncodedHistoryCache::poison_committed_ids(std::string_view bytes) {
@@ -258,8 +263,9 @@ EncodedChat encode_chat_with_cache(const Tokenizer& tokenizer,
     std::optional<std::size_t> checkpoint_offset;
     if (full.rewrite_checkpoint) { checkpoint_offset = full.rewrite_checkpoint->offset; }
 
-    std::optional<CopiedCommitted> hit =
-        cache.copy_longest_prefix(full.text, tokenizer, checkpoint_offset, full.literal_spans);
+    const auto template_identity = chat_template.semantics();
+    std::optional<CopiedCommitted> hit = cache.copy_longest_prefix(
+        full.text, tokenizer, checkpoint_offset, template_identity, full.literal_spans);
     EncodedChat encoded;
     if (hit) {
         last_host_encode_observation.attempted_prefix = true;
@@ -275,25 +281,29 @@ EncodedChat encode_chat_with_cache(const Tokenizer& tokenizer,
         encoded = encode_rendered_chat(tokenizer, full);
     }
 
-    if (last_host_encode_observation.cache_hit) {
-        set_system_prompt_frontier(encoded, tokenizer, full);
-    }
     if (last_host_encode_observation.cache_hit && host_encode_verify_enabled()) {
         const EncodedChat cold = encode_rendered_chat(tokenizer, full);
         if (cold.input_ids != encoded.input_ids ||
             cold.rewrite_checkpoint != encoded.rewrite_checkpoint) {
             last_host_encode_observation.verified_mismatch = true;
             last_host_encode_observation.cache_hit         = false;
-            if (hit) { cache.drop_committed(hit->bytes); }
+            cache.drop_committed(hit->bytes, template_identity);
             hit.reset();
             encoded = cold;
+        }
+    }
+    if (last_host_encode_observation.cache_hit) {
+        set_system_prompt_frontier(encoded, tokenizer, full);
+        if (template_identity == ChatTemplateSemantics::Qwen4) {
+            append_turn_closure_frontiers(encoded, tokenizer, full);
         }
     }
 
     std::vector<int> committed_ids;
     if (try_committed_ids_from_full(tokenizer, committed.text, committed.literal_spans, full.text,
                                     full.literal_spans, encoded.input_ids, hit, committed_ids)) {
-        cache.insert_committed(committed.text, std::move(committed_ids), committed.literal_spans);
+        cache.insert_committed(committed.text, std::move(committed_ids), template_identity,
+                               committed.literal_spans);
         last_host_encode_observation.inserted = true;
     }
     return encoded;

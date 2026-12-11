@@ -212,6 +212,11 @@ ninfer_add_r9700_test(ninfer_frontend_test
   SOURCES targets/qwen3/test_frontend.cpp
   LIBRARIES ninfer_engine)
 target_compile_definitions(ninfer_frontend_test PRIVATE NINFER_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+set(NINFER_QWEN4_FRONTEND_DIR "${PROJECT_SOURCE_DIR}/profiles/qwen4/s9a-artifact-frontend"
+    CACHE PATH "Qwen4 frontend resources extracted from the converted .ninfer artifact")
+add_test(NAME ninfer_qwen4_frontend_qual COMMAND ninfer_frontend_test --qwen4)
+set_tests_properties(ninfer_qwen4_frontend_qual PROPERTIES LABELS "host"
+    ENVIRONMENT "NINFER_QWEN4_FRONTEND_DIR=${NINFER_QWEN4_FRONTEND_DIR};NINFER_VERIFY_HOST_ENCODE=1;HIP_VISIBLE_DEVICES=;ROCR_VISIBLE_DEVICES=")
 ninfer_add_r9700_test(ninfer_qwen3_adaptive_draft_test
   SOURCES targets/qwen3/test_adaptive_draft.cpp)
 ninfer_add_r9700_test(ninfer_qwen3_runtime_mechanisms_test

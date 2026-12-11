@@ -111,6 +111,8 @@ struct EncodedChat {
     std::optional<std::uint32_t> final_assistant_token_begin;
 };
 
+void append_turn_closure_frontiers(EncodedChat& encoded, const Tokenizer& tokenizer,
+                                   const RenderedChat& rendered);
 void set_system_prompt_frontier(EncodedChat& encoded, const Tokenizer& tokenizer,
                                 const RenderedChat& rendered);
 

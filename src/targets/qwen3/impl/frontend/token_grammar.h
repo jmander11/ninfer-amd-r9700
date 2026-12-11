@@ -31,6 +31,7 @@ struct TokenGrammarData {
     // A max_tokens/max_chars rule (user EBNF only) can rewrite parser state that Rollback does
     // not restore; such grammars keep forked previews and draft-mask nodes.
     bool budget_rules = false;
+    bool qwen4 = false;
     [[nodiscard]] std::optional<ToolCall> decode_call(std::string_view text) const;
 };
 
@@ -83,11 +84,11 @@ private:
     mutable ConstraintStats work_;
 };
 
-// One compiler per resident frontend/tokenizer. Request grammars are immutable;
+// Compilers belong to the resident frontend. Request grammars are immutable;
 // mutable matching/publication state belongs to the request's OutputSession.
 class TokenGrammarCompiler {
 public:
-    explicit TokenGrammarCompiler(std::shared_ptr<const Tokenizer> tokenizer);
+    explicit TokenGrammarCompiler(std::shared_ptr<const Tokenizer> tokenizer, bool qwen4 = false);
     [[nodiscard]] std::shared_ptr<const TokenGrammarData>
     compile(std::span<const std::string> tools, bool starts_in_reasoning,
             bool require_tool_call                            = false,
@@ -95,8 +96,11 @@ public:
 
 private:
     std::shared_ptr<const Tokenizer> tokenizer_;
+    bool qwen4_;
     std::mutex mutex_;
     std::optional<xgrammar::GrammarCompiler> compiler_;
+    // Qwen4 tools and structured answers use distinct decoded vocabularies.
+    std::optional<xgrammar::GrammarCompiler> native_tool_compiler_;
     // Completed-call validation consumes UTF-8 bytes and needs no vocabulary token masks.
     std::optional<xgrammar::GrammarCompiler> arguments_compiler_;
 };
