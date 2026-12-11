@@ -1653,24 +1653,38 @@ int run_idle_poll_does_not_block_submit(Frontend& frontend) {
     return failures;
 }
 
+struct ColdRecoveryProgram : ProbeProgram {
+    static constexpr bool cold_only = true;
+};
+
+struct ColdRecoveryProbe {
+    struct Package {
+        using Program = ColdRecoveryProgram;
+        using RequestBasePlan = ProbePlan;
+        using RequestPlan = ProbePlan;
+    };
+    ColdRecoveryProgram* program;
+    ProbeLoaded* loaded;
+};
+
+template <bool Cold>
 int run_retry_lifecycle(Frontend& frontend) {
-    ProbeProgram program;
+    std::conditional_t<Cold, ColdRecoveryProgram, ProbeProgram> program;
     program.script            = CacheCase::RecoveryResidentHit;
     program.lifecycle_retries = true;
     ProbeLoaded loaded{frontend};
-    RecoveryProbe instance;
-    instance.program   = &program;
-    instance.loaded    = &loaded;
+    using Instance = std::conditional_t<Cold, ColdRecoveryProbe, RecoveryProbe>;
+    Instance instance{.program = &program, .loaded = &loaded};
     auto engine        = engine_options();
     engine.max_context = 32768;
-    ninfer::runtime::ConcurrentExecutor<RecoveryProbe> executor(instance, ProbeDevice{}, engine);
+    ninfer::runtime::ConcurrentExecutor<Instance> executor(instance, ProbeDevice{}, engine);
 
     auto prepared               = frontend.prepare(thinking_input());
     const auto original_summary = prepared.summary();
     ninfer::runtime::ResolvedRequestOptions options;
     options.execution.sampling.p_less         = true;
     options.execution.sampling.temperature    = 1.0F;
-    options.execution.allow_prefix_reuse      = true;
+    options.execution.allow_prefix_reuse      = !Cold;
     options.execution.requested_output_tokens = 20000;
     options.stop.token_ids                    = {15};
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -1690,8 +1704,8 @@ int run_retry_lifecycle(Frontend& frontend) {
                           result.generated_token_ids.size() ==
                               executor.runtime_stats().committed_decode_tokens + 3,
                       "retry lifecycle lost original prompt usage or generated-token accounting");
-    failures += check(program.prefilled_prompts.size() == 3 && program.abort_count == 0,
-                      "retry lifecycle did not preserve the resident lane twice");
+    failures += check(program.prefilled_prompts.size() == 3 && program.abort_count == (Cold ? 3 : 0),
+                      "retry lifecycle did not take the expected cold/resident route twice");
     if (program.prefilled_prompts.size() == 3) {
         const auto& original = program.prefilled_prompts[0];
         const auto& first    = program.prefilled_prompts[1];
@@ -5350,7 +5364,8 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        failures += run_retry_lifecycle(frontend);
+        failures += run_retry_lifecycle<false>(frontend);
+        failures += run_retry_lifecycle<true>(frontend);
         failures += run_admission_defers_for_reclaim(frontend);
         failures += run_cache_maintenance_idle(frontend);
         failures += run_executor_availability(frontend);

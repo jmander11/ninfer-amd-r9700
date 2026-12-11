@@ -66,6 +66,35 @@ target_compile_options(ninfer_xattention_oracle_test PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>)
 add_test(NAME ninfer_xattention_oracle_test COMMAND ninfer_xattention_oracle_test)
 
+ninfer_add_r9700_test(ninfer_qwen4_ple_host_test
+  SOURCES targets/qwen4_35b_a3b/test_ple_host.cpp
+  LIBRARIES ninfer_qwen4_ple_host ninfer_artifact)
+target_link_options(ninfer_qwen4_ple_host_test PRIVATE -Wl,--wrap=pread)
+set_tests_properties(ninfer_qwen4_ple_host_test PROPERTIES LABELS "host" TIMEOUT 30)
+set(NINFER_QWEN4_PLE_TABLE "" CACHE FILEPATH "Explicit Qwen4 n-gram table for the PLE real host test")
+set(NINFER_QWEN4_PLE_ARTIFACT "" CACHE FILEPATH "Explicit Qwen4 .ninfer for the PLE real host test")
+if(NINFER_QWEN4_PLE_TABLE AND NINFER_QWEN4_PLE_ARTIFACT)
+  add_test(NAME ninfer_qwen4_ple_real_host_test COMMAND ninfer_qwen4_ple_host_test
+    "${NINFER_QWEN4_PLE_TABLE}" "${NINFER_QWEN4_PLE_ARTIFACT}")
+  set_tests_properties(ninfer_qwen4_ple_real_host_test PROPERTIES LABELS "host" TIMEOUT 30)
+endif()
+
+add_executable(ninfer_r9700_qwen4_ple_qual ops/test_qwen4_ple.cpp)
+target_include_directories(ninfer_r9700_qwen4_ple_qual PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(ninfer_r9700_qwen4_ple_qual PRIVATE ninfer_qwen4_ple_upload ninfer_artifact)
+target_compile_options(ninfer_r9700_qwen4_ple_qual PRIVATE -fno-fast-math -ffp-contract=off)
+target_link_options(ninfer_r9700_qwen4_ple_qual PRIVATE
+  -Wl,--wrap=hipEventSynchronize -Wl,--wrap=hipEventDestroy)
+
+# Real public-Qwen4 Engine smoke; explicit artifact, table and S8a panels are required.
+add_executable(ninfer_qwen4_engine_real_test targets/qwen4_35b_a3b/test_engine_real.cpp)
+ninfer_r9700_internal_includes(ninfer_qwen4_engine_real_test)
+set_target_properties(ninfer_qwen4_engine_real_test PROPERTIES LINKER_LANGUAGE HIP
+  HIP_ARCHITECTURES gfx1201)
+target_link_libraries(ninfer_qwen4_engine_real_test PRIVATE ninfer_engine)
+target_link_options(ninfer_qwen4_engine_real_test PRIVATE "LINKER:--wrap=hipMemcpyAsync")
+
 # Model-independent framing and supported host/runtime policies.
 ninfer_add_r9700_test(ninfer_adaptive_draft_test
   SOURCES test_adaptive_draft.cpp)
@@ -83,7 +112,28 @@ ninfer_add_r9700_test(ninfer_qwen4_bind_real_test
 set_tests_properties(ninfer_qwen4_bind_real_test PROPERTIES
   LABELS "r9700" RESOURCE_LOCK r9700_device SKIP_RETURN_CODE 77 TIMEOUT 180)
 add_test(NAME ninfer_qwen4_bind_host_test COMMAND ninfer_qwen4_bind_real_test --host-only)
+
+ninfer_add_r9700_test(ninfer_r9700_qwen4_dflash_qual
+  SOURCES ops/test_qwen4_dflash.cpp
+  LIBRARIES ninfer_r9700_core)
+set_tests_properties(ninfer_r9700_qwen4_dflash_qual PROPERTIES
+  LABELS "r9700" RESOURCE_LOCK r9700_device TIMEOUT 180)
+
+add_executable(ninfer_r9700_qwen4_dflash_forward ops/test_qwen4_dflash_forward.cpp)
+ninfer_r9700_internal_includes(ninfer_r9700_qwen4_dflash_forward)
+target_link_libraries(ninfer_r9700_qwen4_dflash_forward PRIVATE
+  ninfer_qwen4_35b_a3b_bindings ninfer_artifact ninfer_r9700_core)
 set_tests_properties(ninfer_qwen4_bind_host_test PROPERTIES LABELS "host")
+ninfer_add_r9700_test(ninfer_qwen4_resident_plan_test
+  SOURCES targets/qwen4_35b_a3b/test_resident_plan.cpp
+  LIBRARIES ninfer_qwen4_resident_experts)
+target_link_options(ninfer_qwen4_resident_plan_test PRIVATE -Wl,--wrap=pread)
+set_tests_properties(ninfer_qwen4_resident_plan_test PROPERTIES LABELS "host" TIMEOUT 30)
+ninfer_add_r9700_test(ninfer_qwen4_resident_real_test
+  SOURCES targets/qwen4_35b_a3b/test_resident_real.hip
+  LIBRARIES ninfer_qwen4_resident_experts ninfer_qwen4_35b_a3b_bindings)
+set_tests_properties(ninfer_qwen4_resident_real_test PROPERTIES
+  LABELS "r9700" RESOURCE_LOCK r9700_device SKIP_RETURN_CODE 77 TIMEOUT 180)
 ninfer_add_r9700_test(ninfer_tensor_test
   SOURCES test_tensor.cpp
   LIBRARIES ninfer_r9700_core)
@@ -119,79 +169,6 @@ ninfer_add_r9700_test(ninfer_r9700_a8q4_scalar_base_bounds_test
   SOURCES ${PROJECT_SOURCE_DIR}/tools/r9700/test_a8q4_scalar_base_bounds.cpp
   LIBRARIES ninfer_r9700_core)
 set_tests_properties(ninfer_r9700_a8q4_scalar_base_bounds_test PROPERTIES LABELS "host")
-
-ninfer_add_r9700_test(ninfer_qwen4_ple_host_test
-  SOURCES targets/qwen4_35b_a3b/test_ple_host.cpp
-  LIBRARIES ninfer_qwen4_ple_host ninfer_artifact)
-target_link_options(ninfer_qwen4_ple_host_test PRIVATE -Wl,--wrap=pread)
-set_tests_properties(ninfer_qwen4_ple_host_test PROPERTIES LABELS "host" TIMEOUT 30)
-set(NINFER_QWEN4_PLE_TABLE "" CACHE FILEPATH "Explicit Qwen4 n-gram table for the PLE real host test")
-set(NINFER_QWEN4_PLE_ARTIFACT "" CACHE FILEPATH "Explicit Qwen4 .ninfer for the PLE real host test")
-if(NINFER_QWEN4_PLE_TABLE AND NINFER_QWEN4_PLE_ARTIFACT)
-  add_test(NAME ninfer_qwen4_ple_real_host_test COMMAND ninfer_qwen4_ple_host_test
-    "${NINFER_QWEN4_PLE_TABLE}" "${NINFER_QWEN4_PLE_ARTIFACT}")
-  set_tests_properties(ninfer_qwen4_ple_real_host_test PROPERTIES LABELS "host" TIMEOUT 30)
-endif()
-
-add_executable(ninfer_r9700_qwen4_ple_qual ops/test_qwen4_ple.cpp)
-target_include_directories(ninfer_r9700_qwen4_ple_qual PRIVATE
-  ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src)
-target_link_libraries(ninfer_r9700_qwen4_ple_qual PRIVATE ninfer_qwen4_ple_upload ninfer_artifact)
-target_compile_options(ninfer_r9700_qwen4_ple_qual PRIVATE -fno-fast-math -ffp-contract=off)
-target_link_options(ninfer_r9700_qwen4_ple_qual PRIVATE
-  -Wl,--wrap=hipEventSynchronize -Wl,--wrap=hipEventDestroy)
-
-if(NINFER_R9700_KV_VALUE_GROUP STREQUAL "16")
-  add_executable(ninfer_r9700_qwen4_qsa_append_qual
-    ops/test_qwen4_qsa_append.cpp
-    ${PROJECT_SOURCE_DIR}/src/targets/qwen4/impl/runtime/qsa_state.cpp)
-  target_include_directories(ninfer_r9700_qwen4_qsa_append_qual PRIVATE
-    ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include
-    ${CMAKE_CURRENT_SOURCE_DIR})
-  set_source_files_properties(ops/test_qwen4_qsa_append.cpp PROPERTIES LANGUAGE HIP)
-  set_target_properties(ninfer_r9700_qwen4_qsa_append_qual PROPERTIES HIP_ARCHITECTURES gfx1201)
-  target_compile_options(ninfer_r9700_qwen4_qsa_append_qual PRIVATE -ffp-contract=off)
-  target_link_libraries(ninfer_r9700_qwen4_qsa_append_qual PRIVATE ninfer_r9700_core hip::host)
-  add_test(NAME ninfer_qwen4_qsa_native_plan_test COMMAND ninfer_r9700_qwen4_qsa_append_qual --host-only)
-  set_tests_properties(ninfer_qwen4_qsa_native_plan_test PROPERTIES LABELS "host")
-  add_executable(ninfer_r9700_qwen4_qsa_index_qual ops/test_qwen4_qsa_index.cpp)
-  target_include_directories(ninfer_r9700_qwen4_qsa_index_qual PRIVATE
-    ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
-  target_compile_options(ninfer_r9700_qwen4_qsa_index_qual PRIVATE -ffp-contract=off)
-  target_link_libraries(ninfer_r9700_qwen4_qsa_index_qual PRIVATE ninfer_r9700_core hip::host)
-  add_test(NAME ninfer_qwen4_qsa_index_plan_test COMMAND ninfer_r9700_qwen4_qsa_index_qual --host-only)
-  set_tests_properties(ninfer_qwen4_qsa_index_plan_test PROPERTIES LABELS "host")
-  add_executable(ninfer_r9700_qwen4_qsa_attention_qual ops/test_qwen4_qsa_attention.hip)
-  target_include_directories(ninfer_r9700_qwen4_qsa_attention_qual PRIVATE
-    ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
-  set_target_properties(ninfer_r9700_qwen4_qsa_attention_qual PROPERTIES HIP_ARCHITECTURES gfx1201)
-  target_compile_options(ninfer_r9700_qwen4_qsa_attention_qual PRIVATE -ffp-contract=off)
-  target_link_libraries(ninfer_r9700_qwen4_qsa_attention_qual PRIVATE ninfer_r9700_core hip::host)
-  add_test(NAME ninfer_qwen4_qsa_attention_plan_test COMMAND ninfer_r9700_qwen4_qsa_attention_qual --host-only)
-  set_tests_properties(ninfer_qwen4_qsa_attention_plan_test PROPERTIES LABELS "host")
-endif()
-
-ninfer_add_r9700_test(ninfer_r9700_qwen4_dflash_qual
-  SOURCES ops/test_qwen4_dflash.cpp
-  LIBRARIES ninfer_r9700_core)
-set_tests_properties(ninfer_r9700_qwen4_dflash_qual PROPERTIES
-  LABELS "r9700" RESOURCE_LOCK r9700_device TIMEOUT 180)
-
-add_executable(ninfer_r9700_qwen4_dflash_forward ops/test_qwen4_dflash_forward.cpp)
-ninfer_r9700_internal_includes(ninfer_r9700_qwen4_dflash_forward)
-target_link_libraries(ninfer_r9700_qwen4_dflash_forward PRIVATE
-  ninfer_qwen4_35b_a3b_bindings ninfer_artifact ninfer_r9700_core)
-
-ninfer_add_r9700_test(ninfer_qwen4_resident_plan_test
-  SOURCES targets/qwen4_35b_a3b/test_resident_plan.cpp
-  LIBRARIES ninfer_qwen4_resident_experts)
-target_link_options(ninfer_qwen4_resident_plan_test PRIVATE -Wl,--wrap=pread)
-set_tests_properties(ninfer_qwen4_resident_plan_test PROPERTIES LABELS "host" TIMEOUT 30)
-ninfer_add_r9700_test(ninfer_qwen4_resident_real_test
-  SOURCES targets/qwen4_35b_a3b/test_resident_real.hip
-  LIBRARIES ninfer_qwen4_resident_experts ninfer_qwen4_35b_a3b_bindings)
-set_tests_properties(ninfer_qwen4_resident_real_test PROPERTIES
-  LABELS "r9700" RESOURCE_LOCK r9700_device SKIP_RETURN_CODE 77 TIMEOUT 180)
 
 ninfer_add_r9700_test(ninfer_r9700_fp8_activation_contract_test
   SOURCES test_r9700_fp8_activation_contract.cpp
@@ -328,6 +305,36 @@ target_include_directories(ninfer_r9700_kv_qual PRIVATE
   ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/tests)
 set_target_properties(ninfer_r9700_kv_qual PROPERTIES HIP_ARCHITECTURES gfx1201)
 target_link_libraries(ninfer_r9700_kv_qual PRIVATE ninfer_r9700_core hip::host)
+
+if(NINFER_R9700_KV_VALUE_GROUP STREQUAL "16")
+  add_executable(ninfer_r9700_qwen4_qsa_append_qual
+    ops/test_qwen4_qsa_append.cpp
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen4/impl/runtime/qsa_state.cpp)
+  target_include_directories(ninfer_r9700_qwen4_qsa_append_qual PRIVATE
+    ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR})
+  set_source_files_properties(ops/test_qwen4_qsa_append.cpp PROPERTIES LANGUAGE HIP)
+  set_target_properties(ninfer_r9700_qwen4_qsa_append_qual PROPERTIES HIP_ARCHITECTURES gfx1201)
+  target_compile_options(ninfer_r9700_qwen4_qsa_append_qual PRIVATE -ffp-contract=off)
+  target_link_libraries(ninfer_r9700_qwen4_qsa_append_qual PRIVATE ninfer_r9700_core hip::host)
+  add_test(NAME ninfer_qwen4_qsa_native_plan_test COMMAND ninfer_r9700_qwen4_qsa_append_qual --host-only)
+  set_tests_properties(ninfer_qwen4_qsa_native_plan_test PROPERTIES LABELS "host")
+  add_executable(ninfer_r9700_qwen4_qsa_index_qual ops/test_qwen4_qsa_index.cpp)
+  target_include_directories(ninfer_r9700_qwen4_qsa_index_qual PRIVATE
+    ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+  target_compile_options(ninfer_r9700_qwen4_qsa_index_qual PRIVATE -ffp-contract=off)
+  target_link_libraries(ninfer_r9700_qwen4_qsa_index_qual PRIVATE ninfer_r9700_core hip::host)
+  add_test(NAME ninfer_qwen4_qsa_index_plan_test COMMAND ninfer_r9700_qwen4_qsa_index_qual --host-only)
+  set_tests_properties(ninfer_qwen4_qsa_index_plan_test PROPERTIES LABELS "host")
+  add_executable(ninfer_r9700_qwen4_qsa_attention_qual ops/test_qwen4_qsa_attention.hip)
+  target_include_directories(ninfer_r9700_qwen4_qsa_attention_qual PRIVATE
+    ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+  set_target_properties(ninfer_r9700_qwen4_qsa_attention_qual PROPERTIES HIP_ARCHITECTURES gfx1201)
+  target_compile_options(ninfer_r9700_qwen4_qsa_attention_qual PRIVATE -ffp-contract=off)
+  target_link_libraries(ninfer_r9700_qwen4_qsa_attention_qual PRIVATE ninfer_r9700_core hip::host)
+  add_test(NAME ninfer_qwen4_qsa_attention_plan_test COMMAND ninfer_r9700_qwen4_qsa_attention_qual --host-only)
+  set_tests_properties(ninfer_qwen4_qsa_attention_plan_test PROPERTIES LABELS "host")
+endif()
 
 add_executable(ninfer_r9700_linear_qual
   ${PROJECT_SOURCE_DIR}/tools/r9700/linear_op_qual.hip)
@@ -481,8 +488,14 @@ set(ninfer_r9700_qualifiers
   ninfer_r9700_registry_qual
   ninfer_r9700_instruction_qual
   ninfer_r9700_kv_qual
+  ninfer_r9700_qwen4_qsa_append_qual
+  ninfer_r9700_qwen4_qsa_index_qual
+  ninfer_r9700_qwen4_qsa_attention_qual
   ninfer_r9700_linear_qual
   ninfer_r9700_qwen4_dense_projection_qual
+  ninfer_r9700_qwen4_ple_qual
+  ninfer_r9700_qwen4_moe_qual
+  ninfer_r9700_qwen4_hyper_connection_qual
   ninfer_r9700_vision_bf16_linear_qual
   ninfer_r9700_state_qual
   ninfer_r9700_dflash_state_qual
@@ -492,12 +505,6 @@ set(ninfer_r9700_qualifiers
   ninfer_r9700_grouped_dynamic_conv_qual
   ninfer_r9700_swa_qual
   ninfer_r9700_kv_cache_append_prefix_qual
-  ninfer_r9700_qwen4_qsa_append_qual
-  ninfer_r9700_qwen4_qsa_index_qual
-  ninfer_r9700_qwen4_qsa_attention_qual
-  ninfer_r9700_qwen4_ple_qual
-  ninfer_r9700_qwen4_moe_qual
-  ninfer_r9700_qwen4_hyper_connection_qual
   ninfer_r9700_kv_ram_qual
   ninfer_r9700_sampling_qual
   ninfer_r9700_token_logprobs_qual

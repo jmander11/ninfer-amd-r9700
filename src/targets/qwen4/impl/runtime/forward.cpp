@@ -80,7 +80,10 @@ void Forward::prefill_chunk(int lane, std::span<const std::int32_t> tokens, bool
 }
 
 std::vector<float> Forward::score(int lane, std::span<const std::int32_t> tokens,
-                                  const PrefillTrace* trace) {
+                                  const PrefillTrace* trace, std::span<TokenId> argmax) {
+    if (!argmax.empty() && argmax.size() + 1 != tokens.size()) {
+        throw std::invalid_argument("Qwen4 score: invalid argmax output extent");
+    }
     if (tokens.size() < 2) {
         throw std::invalid_argument("Qwen4 score: expected at least two tokens");
     }
@@ -95,14 +98,16 @@ std::vector<float> Forward::score(int lane, std::span<const std::int32_t> tokens
     for (std::size_t first = 0; first < result.size();) {
         const auto t = std::min(result.size() - first, static_cast<std::size_t>(max_chunk_));
         run_chunk(lane, inputs.subspan(first, t), trace, false, targets.subspan(first, t),
-                  std::span(result).subspan(first, t));
+                  std::span(result).subspan(first, t),
+                  argmax.empty() ? argmax : argmax.subspan(first, t));
         first += t;
     }
     return result;
 }
 
 void Forward::run_chunk(int lane, std::span<const std::int32_t> tokens, const PrefillTrace* trace,
-                        bool retain_tail, std::span<const std::int32_t> targets, std::span<float> logprobs) {
+                        bool retain_tail, std::span<const std::int32_t> targets,
+                        std::span<float> logprobs, std::span<TokenId> argmax) {
     if (!experts_.placed()) {
         throw std::logic_error("Qwen4 Forward requires completed resident expert placement");
     }
@@ -158,7 +163,7 @@ void Forward::run_chunk(int lane, std::span<const std::int32_t> tokens, const Pr
         enqueue_layers(c, kPleLayer, kLayers, ple_rows, append, panel, max_visible, first, trace);
         append.enqueue_results();
         if (!targets.empty()) {
-            score_chunk(c.residual, targets, logprobs, first, trace);
+            score_chunk(c.residual, targets, logprobs, first, trace, argmax);
         } else if (retain_tail) {
             const auto logits = head(c.residual, t - 1, 1);
             check_hip(hipMemcpyAsync(state_.tail_logits_.slice(1, lane, 1).data, logits.data,
@@ -172,7 +177,7 @@ void Forward::run_chunk(int lane, std::span<const std::int32_t> tokens, const Pr
             std::ostringstream message;
             message << "Qwen4 QSA append failed: start=" << first << " requested=" << count
                     << " returned=" << result.count << " status=0x" << std::hex << result.status;
-            throw std::runtime_error(message.str());
+            throw RequestError(RequestErrorKind::Unavailable, message.str());
         }
         feeder_.commit_prefill();
         member.tail_ready = retain_tail;
@@ -223,7 +228,7 @@ void Forward::clear_decode_graphs() {
 }
 
 DecodeResult Forward::decode(std::span<const DecodeRow> rows, DecodeExecution execution,
-                             DecodeTrace* trace, int bad_qsa_row) {
+                             DecodeTrace* trace, int bad_qsa_row, const DecodeEpilogue& epilogue) {
     if (!experts_.placed() || decode_graphs_.size() != static_cast<std::size_t>(state_.lanes_))
         throw std::logic_error("Qwen4: decode requires a prepared Program");
     if (rows.empty() || rows.size() > static_cast<std::size_t>(state_.lanes_))
@@ -292,6 +297,7 @@ DecodeResult Forward::decode(std::span<const DecodeRow> rows, DecodeExecution ex
         mark("tail copy");
         append->enqueue_results();
         mark("QSA completion/readback");
+        if (epilogue) epilogue(result.logits);
         drain_or_abort(stream_);
         std::array<std::uint32_t, kMaxLanes> accept{};
         std::fill_n(accept.begin(), b, 1U);
@@ -484,7 +490,8 @@ Tensor Forward::head(const Tensor& residual, int first, int count) {
 }
 
 void Forward::score_chunk(const Tensor& residual, std::span<const std::int32_t> targets,
-                          std::span<float> logprobs, int position, const PrefillTrace* trace) {
+                          std::span<float> logprobs, int position, const PrefillTrace* trace,
+                          std::span<TokenId> argmax) {
     const auto ids = layout_.score_targets.bind(storage());
     const auto probs = layout_.score_logprobs.bind(storage());
     const auto enabled = layout_.score_enabled.bind(storage());
@@ -501,6 +508,10 @@ void Forward::score_chunk(const Tensor& residual, std::span<const std::int32_t> 
         auto top_prob = layout_.score_top_logprob.bind(storage()).slice(1, 0, width);
         ops::token_logprobs(logits, ids.slice(0, first, width), enabled, nullptr, nullptr,
                             kTokenDomain, output, top_id, top_prob, stream_);
+        if (!argmax.empty()) {
+            HIP_CHECK(hipMemcpyAsync(argmax.data() + first, top_id.data,
+                                     width * sizeof(TokenId), hipMemcpyDeviceToHost, stream_));
+        }
     }
     HIP_CHECK(hipMemcpyAsync(logprobs.data(), probs.data, logprobs.size_bytes(),
                              hipMemcpyDeviceToHost, stream_));

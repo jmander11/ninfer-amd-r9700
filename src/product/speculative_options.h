@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ninfer/types.h"
+#include "targets/identity.h"
 
 #include <stdexcept>
 #include <string>
@@ -59,6 +60,17 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
         return;
     }
     throw std::invalid_argument("invalid speculative backend");
+}
+
+// Resolve Qwen4 before applying the Qwen3.8 product defaults. S9b never selects a companion.
+inline void resolve_qwen4_speculative_options(SpeculativeOptions& options, bool backend_explicit,
+                                              bool draft_options_explicit) {
+    if ((backend_explicit && options.backend != SpeculativeBackend::None) ||
+        draft_options_explicit || options.dflash_verify_width != 0 ||
+        options.dflash_p_less_draft_temperature) {
+        throw std::invalid_argument("speculative decoding is not enabled for Qwen4; use --spec none");
+    }
+    options = {};
 }
 
 // Resolve CLI/server defaults after backend selection; none omits speculative allocations.

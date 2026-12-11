@@ -276,9 +276,7 @@ target_link_libraries(ninfer_r9700_runtime_planner_qual PRIVATE
   ninfer_runtime_capacity
   hip::host)
 
-# Public Engine ownership over the one exact Qwen3.8-27B R9700 runtime. The target registry and
-# package adapter live here because they select and construct the only supported product; model
-# mathematics and scheduling remain in the exact runtime archive above.
+# Public Engine ownership over the two registered R9700 packages.
 find_package(Threads REQUIRED)
 add_library(ninfer_engine STATIC
   runtime/contract/sampling.cpp
@@ -286,7 +284,8 @@ add_library(ninfer_engine STATIC
   runtime/engine/public_types.cpp
   runtime/engine/engine.cpp
   targets/registry.cpp
-  targets/qwen3_8_27b/impl/package.cpp)
+  targets/qwen3_8_27b/impl/package.cpp
+  targets/qwen4_35b_a3b/impl/package.cpp)
 ninfer_r9700_internal_includes(ninfer_engine)
 # Private comparator build. No HTTP/CLI request can select this mechanism.
 # Configure a separate build directory; production retains the canonical-close policy.
@@ -309,6 +308,8 @@ endif()
 set_target_properties(ninfer_engine PROPERTIES
   HIP_ARCHITECTURES gfx1201)
 target_link_libraries(ninfer_engine PUBLIC
+  ninfer_qwen4_program
+  ninfer_qwen4_35b_a3b_bindings
   ninfer_r9700_qwen3_8_27b_runtime
   ninfer_r9700_target_bindings
   ninfer_artifact
@@ -677,6 +678,12 @@ set_target_properties(ninfer_r9700_gdn_qual PROPERTIES
   HIP_ARCHITECTURES gfx1201)
 target_link_libraries(ninfer_r9700_gdn_qual PRIVATE ninfer_r9700_core hip::host)
 
+add_executable(ninfer_r9700_qwen4_gdn_qual
+  ${PROJECT_SOURCE_DIR}/tools/r9700/qwen4_gdn_qual.hip)
+ninfer_r9700_internal_includes(ninfer_r9700_qwen4_gdn_qual)
+set_target_properties(ninfer_r9700_qwen4_gdn_qual PROPERTIES HIP_ARCHITECTURES gfx1201)
+target_link_libraries(ninfer_r9700_qwen4_gdn_qual PRIVATE ninfer_r9700_core hip::host)
+
 add_executable(ninfer_r9700_qwen4_input_projection_qual
   ${PROJECT_SOURCE_DIR}/tools/r9700/qwen4_input_projection_qual.hip)
 ninfer_r9700_internal_includes(ninfer_r9700_qwen4_input_projection_qual)
@@ -685,12 +692,6 @@ set_target_properties(ninfer_r9700_qwen4_input_projection_qual PROPERTIES HIP_AR
 target_compile_options(ninfer_r9700_qwen4_input_projection_qual PRIVATE -ffp-contract=off)
 target_link_libraries(ninfer_r9700_qwen4_input_projection_qual PRIVATE
   ninfer_r9700_core ninfer_artifact hip::host)
-
-add_executable(ninfer_r9700_qwen4_gdn_qual
-  ${PROJECT_SOURCE_DIR}/tools/r9700/qwen4_gdn_qual.hip)
-ninfer_r9700_internal_includes(ninfer_r9700_qwen4_gdn_qual)
-set_target_properties(ninfer_r9700_qwen4_gdn_qual PROPERTIES HIP_ARCHITECTURES gfx1201)
-target_link_libraries(ninfer_r9700_qwen4_gdn_qual PRIVATE ninfer_r9700_core hip::host)
 
 # Target-leaf qualification: the Qwen3.8 D256/Hq24/Hkv4 bridge consumes the canonical typed
 # cache view and publication state, then runs the admitted finite WMMA/score-streaming crossover.

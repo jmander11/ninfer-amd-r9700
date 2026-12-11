@@ -15,6 +15,8 @@
 #include "targets/qwen3/export/ninfer/targets/qwen3/prepared_prompt.h"
 #include "runtime/contract/reasoning_recovery.h"
 
+#include <variant>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -74,6 +76,10 @@ public:
     using BasePlan = typename Package::RequestBasePlan;
     using Plan     = typename Package::RequestPlan;
     using Clock    = std::chrono::steady_clock;
+    static constexpr bool kColdOnly = [] {
+        if constexpr (requires { Program::cold_only; }) return Program::cold_only;
+        return false;
+    }();
 
     // Device is the Engine's DeviceContext; the worker binds it before any model work.
     template <class Device>
@@ -231,9 +237,15 @@ public:
                         "reasoning-limit retry requires a text-only thinking chat prompt");
                 }
             }
+            if constexpr (kColdOnly) {
+                if (request->recovery_context) {
+                    request->cold_recovery_prompt = targets::qwen3::PreparedPromptAccess::view(
+                        request->prompt).token_ids;
+                }
+            }
             request->base_plan.emplace(
                 instance_.program->plan_request_base(request->prompt, request->options.execution));
-            if (chunked_execution_) {
+            if constexpr (!kColdOnly) if (chunked_execution_) {
                 auto prompt_bound = request->base_plan->summary().prompt_tokens;
                 const bool retry_enabled =
                     !request->options.output.raw && request->recovery_context &&
@@ -272,7 +284,7 @@ public:
     [[nodiscard]] MemorySummary memory_summary() const {
         std::scoped_lock lock(execution_mutex_);
         MemorySummary out                      = instance_.program->memory_summary();
-        out.request_transient                  = instance_.request_memory.summary();
+        if constexpr (!kColdOnly) out.request_transient = instance_.request_memory.summary();
         const KvCapacityResolution& resolution = instance_.kv_capacity_resolution;
         out.kv_capacity_mode                   = resolution.mode;
         out.kv_capacity_page_groups            = resolution.main_page_groups;
@@ -290,6 +302,9 @@ public:
     [[nodiscard]] std::vector<ScoreResult>
     score_many(std::vector<targets::qwen3::PreparedPrompt> prompts,
                std::span<const ScoreOptions> options, const CancellationView& cancellation) {
+        if constexpr (requires { Program::validate_score_options(options.front()); }) {
+            for (const auto& option : options) Program::validate_score_options(option);
+        }
         // Idle KV maintenance does not occupy the Engine. Wait for its short host
         // submission section before testing foreground execution ownership.
         std::unique_lock maintenance_lock(idle_maintenance_mutex_);
@@ -314,7 +329,7 @@ public:
             }
         }
 
-        instance_.program->set_cache_idle(false);
+        if constexpr (!kColdOnly) instance_.program->set_cache_idle(false);
 
         struct RepollIdle {
             ConcurrentExecutor& owner;
@@ -340,15 +355,14 @@ public:
             BasePlan base = instance_.program->plan_request_base(prompt, execution);
             Plan plan     = instance_.program->plan_request_for_lane(0, prompt, base);
             const RequestPlanSummary summary = plan.summary();
-            instance_.request_memory.activate(summary.transient_bytes, summary.transient_alignment);
+            const auto transient = activate_transient(summary);
             try {
-                ScoreResult result =
-                    instance_.program->score(std::move(prompt), std::move(plan),
-                                             instance_.request_memory.region(), options[index]);
-                instance_.request_memory.deactivate();
+                ScoreResult result = instance_.program->score(std::move(prompt), std::move(plan),
+                                                              transient, options[index]);
+                deactivate_transient();
                 results.push_back(std::move(result));
             } catch (...) {
-                instance_.request_memory.deactivate();
+                deactivate_transient();
                 throw;
             }
         }
@@ -361,9 +375,12 @@ public:
     }
 
     [[nodiscard]] RuntimeStats runtime_stats() const {
-        const auto disk = instance_.program->try_kv_disk_snapshot();
         RuntimeStats out;
-        {
+        if constexpr (kColdOnly) {
+            std::lock_guard lock(stats_mutex_);
+            out = published_stats_;
+        } else {
+            const auto disk = instance_.program->try_kv_disk_snapshot();
             std::lock_guard lock(stats_mutex_);
             if (disk) { note_kv_disk_snapshot_locked(*disk); }
             out = published_stats_;
@@ -378,7 +395,7 @@ public:
         out.decode_row_rounds = published_decode_row_rounds_.load(std::memory_order_relaxed);
         // Background spill changes tier counters while the scheduler sleeps idle, so observers
         // read the RAM tier live and the disk tier whenever its index lock is free.
-        assign_kv_ram_stats(out, instance_.program->kv_ram_snapshot());
+        if constexpr (!kColdOnly) assign_kv_ram_stats(out, instance_.program->kv_ram_snapshot());
         return out;
     }
 
@@ -386,12 +403,26 @@ public:
         try {
             std::scoped_lock lock(execution_mutex_);
             instance_.program->reset_memory_peaks();
-            instance_.request_memory.reset_peak();
+            if constexpr (!kColdOnly) instance_.request_memory.reset_peak();
             // NOLINTNEXTLINE(bugprone-empty-catch): best-effort in noexcept path
         } catch (...) {}
     }
 
 private:
+    TransientRegion activate_transient(const RequestPlanSummary& summary) {
+        if constexpr (kColdOnly) {
+            if (summary.transient_bytes != 0) throw std::logic_error("unexpected request transient");
+            return {};
+        } else {
+            instance_.request_memory.activate(summary.transient_bytes, summary.transient_alignment);
+            return instance_.request_memory.region();
+        }
+    }
+
+    void deactivate_transient() noexcept {
+        if constexpr (!kColdOnly) instance_.request_memory.deactivate();
+    }
+
     void publish_hot_runtime_counters() noexcept {
         published_computed_prefill_tokens_.store(cumulative_stats_.computed_prefill_tokens,
                                                  std::memory_order_relaxed);
@@ -494,15 +525,20 @@ private:
         }
         snapshot.kv_suspended_requests      = static_cast<std::uint32_t>(suspended_.size());
         snapshot.kv_execution_window_tokens = chunked_execution_ ? 8192U : 0U;
-        assign_kv_ram_stats(snapshot, instance_.program->kv_ram_snapshot());
+        if constexpr (!kColdOnly) assign_kv_ram_stats(snapshot, instance_.program->kv_ram_snapshot());
         assign_kv_gpu_stats(snapshot, instance_.program->kv_gpu_snapshot());
         // The disk tier's mutex can be held by its worker for file I/O; a
         // decode-loop stats publication keeps the last snapshot instead of waiting.
-        const auto disk = instance_.program->try_kv_disk_snapshot();
-        std::lock_guard lock(stats_mutex_);
-        if (disk) { note_kv_disk_snapshot_locked(*disk); }
-        copy_kv_disk_stats(snapshot, latest_disk_stats_);
-        published_stats_ = snapshot;
+        if constexpr (kColdOnly) {
+            std::lock_guard lock(stats_mutex_);
+            published_stats_ = snapshot;
+        } else {
+            const auto disk = instance_.program->try_kv_disk_snapshot();
+            std::lock_guard lock(stats_mutex_);
+            if (disk) { note_kv_disk_snapshot_locked(*disk); }
+            copy_kv_disk_stats(snapshot, latest_disk_stats_);
+            published_stats_ = snapshot;
+        }
     }
 
     GenerationResult wait_for_request(std::shared_ptr<Request> request, OutputSink* sink,
@@ -626,6 +662,9 @@ private:
         bool decode_ready            = false;
         bool stop_suppression_active = false;
         std::shared_ptr<const targets::qwen3::GenerationRecoveryContext> recovery_context;
+        // Cold recovery retains only the host token prefix, including accepted splices.
+        [[no_unique_address]] std::conditional_t<kColdOnly, std::vector<TokenId>, std::monostate>
+            cold_recovery_prompt;
         GenerationRecoveryStats recovery;
         std::uint32_t cycle_exclusions = 0;
         std::string recovery_cause;
@@ -969,7 +1008,10 @@ private:
         }
         if (request->lane) {
             const std::uint32_t lane = *request->lane;
-            if (slots_[lane] == request) { remove_completed_slot(lane); }
+            if (slots_[lane] == request) {
+                if constexpr (kColdOnly) instance_.program->abort_lane(lane);
+                remove_completed_slot(lane);
+            }
         }
         publish_runtime_stats();
     }
@@ -997,7 +1039,7 @@ private:
         release_planning_state(request);
         request->prompt = {};
         request->host_input.reset();
-        if (chunked_execution_) {
+        if constexpr (!kColdOnly) if (chunked_execution_) {
             // Preserve the primary error while attempting both device releases and completing
             // host retirement, even if a release fails.
             detail::run_secondary_cleanup(
@@ -1090,7 +1132,7 @@ private:
             result.tool_calls.assign(calls.begin(), calls.end());
         }
         // A turn that stopped without a tool call is not continued from its frontier.
-        if (request->lane && calls.empty() &&
+        if constexpr (!kColdOnly) if (request->lane && calls.empty() &&
             (reason == FinishReason::StopToken || reason == FinishReason::StopString)) {
             instance_.program->mark_turn_closed(*request->lane);
         }
@@ -1118,7 +1160,7 @@ private:
             result.prefix_reuse_path              = request->begin->prefix_reuse_path;
             result.prefix_reuse_source            = request->begin->prefix_reuse_source;
         }
-        if (request->lane) {
+        if constexpr (!kColdOnly) { if (request->lane) {
             result.captured_context_checkpoint_tokens =
                 instance_.program->captured_context_checkpoint_tokens_lane(*request->lane);
             result.restored_context_checkpoint_tokens =
@@ -1126,7 +1168,7 @@ private:
         } else {
             result.captured_context_checkpoint_tokens = request->suspended_captured_checkpoint;
             result.restored_context_checkpoint_tokens = request->suspended_restored_checkpoint;
-        }
+        } }
         result.kv_ram_save_seconds  = request->kv_ram_save_seconds;
         result.kv_ram_load_seconds  = request->kv_ram_load_seconds;
         result.kv_disk_save_seconds = request->kv_disk_save_seconds;
@@ -1135,7 +1177,8 @@ private:
         if (request->lane) {
             result.timings = instance_.program->generation_timings_lane(*request->lane);
             result.timings.prepare_seconds = request->prepare_seconds;
-            result.speculative = instance_.program->speculative_stats_lane(*request->lane);
+            if constexpr (!kColdOnly)
+                result.speculative = instance_.program->speculative_stats_lane(*request->lane);
         } else {
             result.timings                 = request->suspended_timings;
             result.timings.prepare_seconds = request->prepare_seconds;
@@ -1160,7 +1203,7 @@ private:
         end_copy_hold(request);
         result.timings.queued_seconds    = request->queued_seconds;
         result.timings.copy_hold_seconds = request->copy_hold_seconds;
-        if (chunked_execution_) {
+        if constexpr (!kColdOnly) if (chunked_execution_) {
             instance_.program->discard_suspended(request->id);
             instance_.program->release_suspension_credit(request->id);
         }
@@ -1195,7 +1238,7 @@ private:
         const auto lane = *request->lane;
         instance_.program->abort_lane(lane);
         if (prefill_lane_ && *prefill_lane_ == lane) {
-            instance_.request_memory.deactivate();
+            deactivate_transient();
             prefill_lane_.reset();
         }
         request->recovery_pending = false;
@@ -1231,7 +1274,7 @@ private:
     void release_recovery_lane(std::uint32_t lane) noexcept {
         instance_.program->abort_lane(lane);
         if (prefill_lane_ && *prefill_lane_ == lane) {
-            instance_.request_memory.deactivate();
+            deactivate_transient();
             prefill_lane_.reset();
         }
     }
@@ -1239,11 +1282,11 @@ private:
     [[nodiscard]] PrefillStepResult begin_recovery_prefill(const std::shared_ptr<Request>& request,
                                                            std::uint32_t lane, Plan plan) {
         const RequestPlanSummary summary = plan.summary();
-        instance_.request_memory.activate(summary.transient_bytes, summary.transient_alignment);
+        const auto transient = activate_transient(summary);
         prefill_lane_                 = lane;
         const auto prefill_started    = Clock::now();
         const PrefillStepResult first = instance_.program->start_prefill_lane(
-            lane, std::move(request->prompt), std::move(plan), instance_.request_memory.region(),
+            lane, std::move(request->prompt), std::move(plan), transient,
             &request->output, !build_round_membership().empty());
         request->recovery.prefill_seconds +=
             std::chrono::duration<double>(Clock::now() - prefill_started).count();
@@ -1369,16 +1412,25 @@ private:
         }
 
         const bool reuse_enabled = execution.allow_prefix_reuse && !execution.force_cold_prefill;
-        bool lane_retained =
-            reuse_enabled && !chunked_execution_ && instance_.program->retain_reusable_lane(lane);
+        bool lane_retained = false;
+        if constexpr (!kColdOnly) {
+            lane_retained = reuse_enabled && !chunked_execution_ &&
+                            instance_.program->retain_reusable_lane(lane);
+        }
         invalidate_lane_plans(lane);
         release_planning_state(request);
 
         const auto started = Clock::now();
         std::vector<TokenId> prefix;
         std::uint32_t ignored_frontier = 0;
-        const bool copied              = instance_.program->copy_reusable_prompt(
-            lane, request->resident_prompt_tokens, prefix, ignored_frontier);
+        bool copied = false;
+        if constexpr (kColdOnly) {
+            prefix = std::move(request->cold_recovery_prompt);
+            copied = true;
+        } else {
+            copied = instance_.program->copy_reusable_prompt(
+                lane, request->resident_prompt_tokens, prefix, ignored_frontier);
+        }
         (void)ignored_frontier;
         std::vector<TokenId> original_prefix;
         if (!copied) {
@@ -1445,7 +1497,7 @@ private:
             &request->output, reasoning_limit_action_);
         configure_output_suppression(session, execution, !session.model_stop_tokens_allowed());
         auto base = instance_.program->plan_request_base(*spliced, execution);
-        if (chunked_execution_) {
+        if constexpr (!kColdOnly) if (chunked_execution_) {
             const auto& summary = base.summary();
             if (!admission_resources_fit(summary.lifetime_admission,
                                          request->completion_resources)) {
@@ -1511,7 +1563,7 @@ private:
         auto decision = route_of(true, true, true, resident, can_admit, 0, 0);
         std::optional<Plan> ram_plan;
         std::optional<Plan> disk_plan;
-        if (decision.route == targets::qwen3::RecoveryPrefillRoute::Cold && reuse_enabled) {
+        if constexpr (!kColdOnly) if (decision.route == targets::qwen3::RecoveryPrefillRoute::Cold && reuse_enabled) {
             ram_plan = optional_host_reuse_plan(
                 [&] { return instance_.program->plan_ram_reuse(*spliced, base); });
             disk_plan = optional_host_reuse_plan(
@@ -1543,10 +1595,13 @@ private:
         const auto previous = instance_.program->generation_timings_lane(lane);
         if (request->recovery.attempts == 0) { request->initial_timings = previous; }
         request->previous_decode_seconds += previous.decode_seconds;
-        add_speculative(request->previous_speculative,
-                        instance_.program->speculative_stats_lane(lane));
+        if constexpr (!kColdOnly) add_speculative(request->previous_speculative,
+                                                  instance_.program->speculative_stats_lane(lane));
         add_constraint_work(request->previous_constraint, request->output.constraint_stats());
         request->previous_reasoning_tokens += request->output.reasoning_tokens();
+        if constexpr (kColdOnly) {
+            request->cold_recovery_prompt = targets::qwen3::PreparedPromptAccess::view(*spliced).token_ids;
+        }
         request->prompt                 = std::move(*spliced);
         request->output                 = std::move(session);
         request->resident_prompt_tokens = spliced_tokens;
@@ -1576,6 +1631,9 @@ private:
         }
         case Route::HostRam:
         case Route::HostDisk: {
+            if constexpr (kColdOnly) {
+                throw std::logic_error("host restore selected without retention");
+            } else {
             release_recovery_lane(lane);
             const bool ram = decision.route == Route::HostRam;
             if (!hold_recovery_restore(
@@ -1584,6 +1642,7 @@ private:
                 recovery_cold_prefill(request, lane, base);
             }
             return;
+            }
         }
         case Route::Cold:
             recovery_cold_prefill(request, lane, base);
@@ -1938,7 +1997,7 @@ private:
             const auto& request = slots_[lane];
             if (request == nullptr || !cancelled_at_boundary[lane]) { continue; }
             if (live_transfer_ && live_transfer_->request == request) { continue; }
-            if (copy_hold_ && copy_hold_->lane == lane && !build_round_membership().empty()) {
+            if constexpr (!kColdOnly) if (copy_hold_ && copy_hold_->lane == lane && !build_round_membership().empty()) {
                 // Draining here would wait for the hold's in-flight disk reads and copies
                 // while other lanes decode; the worker loop finishes it once they settle.
                 if (!copy_hold_->cancel_pending) {
@@ -1953,6 +2012,7 @@ private:
 
     void cancel_lane(std::uint32_t lane) {
         const std::shared_ptr<Request> request = slots_[lane];
+        if constexpr (!kColdOnly) {
         if (copy_hold_ && copy_hold_->lane == lane) { drain_copy_hold_before_abort(); }
         if (request->decode_ready) {
             if (!instance_.program->retain_reusable_lane(lane)) {
@@ -1961,8 +2021,9 @@ private:
         } else if (!instance_.program->revert_cancelled_prefill_lane(lane)) {
             instance_.program->abort_lane(lane);
         }
+        }
         if (prefill_lane_ && *prefill_lane_ == lane) {
-            instance_.request_memory.deactivate();
+            deactivate_transient();
             prefill_lane_.reset();
         }
         complete_cancelled(request);
@@ -2171,7 +2232,7 @@ private:
 
     // Window growth is committed before decode membership is built. Live transfer plans hold
     // released capacity exclusively: peers may spend their existing windows, but cannot grow.
-    void refresh_execution_windows() {
+    void refresh_execution_windows() requires (!kColdOnly) {
         if (!chunked_execution_ || live_transfer_ || !pressure_victims_.empty()) return;
         select_completion_cohort();
         if (growth_priority_ != 0 &&
@@ -2802,13 +2863,14 @@ private:
             if (!request->lane) { throw std::logic_error("cancelled prefill has no request lane"); }
             const std::uint32_t lane = *request->lane;
             if (prefill_lane_ && lane == *prefill_lane_) {
-                instance_.request_memory.deactivate();
+                deactivate_transient();
                 prefill_lane_.reset();
             }
             if (step.complete) {
                 instance_.program->resolve_prefill_lane(lane, true);
-            } else if (!instance_.program->revert_cancelled_prefill_lane(lane)) {
-                instance_.program->abort_lane(lane);
+            } else if constexpr (!kColdOnly) {
+                if (!instance_.program->revert_cancelled_prefill_lane(lane))
+                    instance_.program->abort_lane(lane);
             }
             complete_cancelled(request);
             return true;
@@ -2816,7 +2878,7 @@ private:
         if (!step.complete) { return false; }
         if (!request->lane) { throw std::logic_error("completed prefill has no request lane"); }
         if (prefill_lane_ && *request->lane == *prefill_lane_) {
-            instance_.request_memory.deactivate();
+            deactivate_transient();
             prefill_lane_.reset();
         }
         if (request->recovery.attempts == 0) {
@@ -2841,8 +2903,15 @@ private:
             throw std::logic_error("staged prefill lane has invalid request state");
         }
         const auto started = Clock::now();
-        const PrefillStepResult step =
-            instance_.program->advance_prefill_lane(lane, decode_waiting);
+        PrefillStepResult step;
+        try {
+            step = instance_.program->advance_prefill_lane(lane, decode_waiting);
+        } catch (...) {
+            if constexpr (!kColdOnly) throw;
+            const auto error = std::current_exception();
+            if (!is_request_local_error(error) || !fail_admitted_request(request, lane, error)) throw;
+            return;
+        }
         if (request->recovery.attempts != 0) {
             request->recovery.prefill_seconds +=
                 std::chrono::duration<double>(Clock::now() - started).count();
@@ -3088,7 +3157,7 @@ private:
     }
 
     [[nodiscard]] std::optional<LaneChoice>
-    find_admission_lane(const std::shared_ptr<Request>& request) {
+    find_admission_lane(const std::shared_ptr<Request>& request) requires (!kColdOnly) {
         if (!request->options.execution.cache_write) { return find_fork_lane(request); }
         // Every plan of a request carries its base plan's KV entitlements, so lane feasibility
         // does not depend on the reuse source. Plan the optional host tiers only when some free
@@ -3293,10 +3362,12 @@ private:
     // then fail it. Returns whether the failure is request-local, so the Engine continues.
     [[nodiscard]] bool fail_admitted_request(const std::shared_ptr<Request>& request,
                                              std::uint32_t lane, const std::exception_ptr& error) {
-        if (copy_hold_ && copy_hold_->request == request) { drain_copy_hold_before_abort(); }
+        if constexpr (!kColdOnly) {
+            if (copy_hold_ && copy_hold_->request == request) { drain_copy_hold_before_abort(); }
+        }
         instance_.program->abort_lane(lane);
         if (prefill_lane_ && *prefill_lane_ == lane) {
-            instance_.request_memory.deactivate();
+            deactivate_transient();
             prefill_lane_.reset();
         }
         if (slots_[lane] == request) {
@@ -3448,7 +3519,78 @@ private:
         return AdmissionProgress::ControlProgress;
     }
 
-    [[nodiscard]] AdmissionProgress admit_complete(bool membership_empty) {
+    [[nodiscard]] std::optional<LaneChoice>
+    find_admission_lane(const std::shared_ptr<Request>& request) requires kColdOnly {
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            if (slots_[lane]) continue;
+            ensure_lane_plan(request, lane);
+            if (instance_.program->can_admit_lane(lane, request->lane_plans[lane].value())) {
+                LaneChoice choice{};
+                choice.lane = lane;
+                return choice;
+            }
+        }
+        return std::nullopt;
+    }
+
+    void bind_admitted_request(const std::shared_ptr<Request>& request, std::uint32_t lane,
+                               const RequestPlanSummary& summary, BackfillClass backfill_class,
+                               std::uint64_t backfill_epoch) {
+        if (backfill_class == BackfillClass::Temporal) {
+            if (!protection_ || protection_->epoch_id != backfill_epoch ||
+                summary.service_work_quanta > protection_->temporal_credit) {
+                throw std::logic_error("temporal backfill lost its protected credit");
+            }
+            protection_->temporal_credit -= summary.service_work_quanta;
+        }
+        clear_protection_if_head(request);
+        request->budget.emplace(summary.effective_output_tokens, summary.effective_limit_reason);
+        request->generated.reserve(summary.effective_output_tokens);
+        request->lane                   = lane;
+        request->admission_resources    = summary.admission;
+        request->window_output_tokens   = summary.window_output_tokens;
+        request->window_budget_origin   = summary.effective_output_tokens;
+        request->suspension_bytes       = summary.suspension_bytes;
+        request->remaining_service_work = summary.service_work_quanta;
+        request->backfill_epoch         = backfill_epoch;
+        request->backfill_class         = backfill_class;
+        slots_[lane]                    = request;
+        invalidate_lane_plans(lane);
+    }
+
+    [[nodiscard]] AdmissionProgress admit_planned_request(const std::shared_ptr<Request>& request,
+                                                          LaneChoice choice,
+                                                          BackfillClass backfill_class,
+                                                          std::uint64_t backfill_epoch) requires kColdOnly {
+        if (Clock::now() >= request->deadline) {
+            return remove_pending_error(request, std::make_exception_ptr(RequestError(
+                RequestErrorKind::QueueTimeout, "inference request expired while waiting for admission")));
+        }
+        if (!erase_pending(request)) return AdmissionProgress::None;
+        if (request->cancelled.load(std::memory_order_acquire)) {
+            clear_protection_if_head(request);
+            complete_cancelled(request);
+            return AdmissionProgress::ControlProgress;
+        }
+        const auto lane = choice.lane;
+        Plan plan = std::move(request->lane_plans[lane].value());
+        release_planning_state(request);
+        try {
+            bind_admitted_request(request, lane, plan.summary(), backfill_class, backfill_epoch);
+            prefill_lane_ = lane;
+            const auto first = instance_.program->start_prefill_lane(
+                lane, std::move(request->prompt), std::move(plan), {}, &request->output,
+                !build_round_membership().empty());
+            (void)resolve_prefill_step(request, first, request->cancelled.load(std::memory_order_acquire));
+            publish_runtime_stats();
+            return AdmissionProgress::RanGpuUnit;
+        } catch (...) {
+            if (!fail_admitted_request(request, lane, std::current_exception())) throw;
+            return AdmissionProgress::ControlProgress;
+        }
+    }
+
+    [[nodiscard]] AdmissionProgress admit_complete(bool membership_empty) requires (!kColdOnly) {
         if (!copy_hold_) { throw std::logic_error("admit-complete requires copy-hold state"); }
         CopyHold& hold                         = *copy_hold_;
         const std::uint32_t lane               = hold.lane;
@@ -3606,7 +3748,7 @@ private:
     [[nodiscard]] AdmissionProgress admit_planned_request(const std::shared_ptr<Request>& request,
                                                           LaneChoice choice,
                                                           BackfillClass backfill_class,
-                                                          std::uint64_t backfill_epoch) {
+                                                          std::uint64_t backfill_epoch) requires (!kColdOnly) {
         if (!request->cache_fallback && Clock::now() >= request->deadline) {
             return remove_pending_error(
                 request, std::make_exception_ptr(RequestError(
@@ -3827,29 +3969,8 @@ private:
             release_planning_state(request);
 
             const RequestPlanSummary summary = selected_plan.summary();
-            if (backfill_class == BackfillClass::Temporal) {
-                if (!protection_ || protection_->epoch_id != backfill_epoch ||
-                    summary.service_work_quanta > protection_->temporal_credit) {
-                    throw std::logic_error("temporal backfill lost its protected credit");
-                }
-                protection_->temporal_credit -= summary.service_work_quanta;
-            }
-            clear_protection_if_head(request);
-
             const bool needs_prefill = summary.reusable_prompt_tokens < summary.prompt_tokens;
-            request->budget.emplace(summary.effective_output_tokens,
-                                    summary.effective_limit_reason);
-            request->generated.reserve(summary.effective_output_tokens);
-            request->lane                   = lane;
-            request->admission_resources    = summary.admission;
-            request->window_output_tokens   = summary.window_output_tokens;
-            request->window_budget_origin   = summary.effective_output_tokens;
-            request->suspension_bytes       = summary.suspension_bytes;
-            request->remaining_service_work = summary.service_work_quanta;
-            request->backfill_epoch         = backfill_epoch;
-            request->backfill_class         = backfill_class;
-            slots_[lane]                    = request;
-            invalidate_lane_plans(lane);
+            bind_admitted_request(request, lane, summary, backfill_class, backfill_epoch);
 
             copy_hold_.emplace(CopyHold{
                 .request     = request,
@@ -3911,7 +4032,7 @@ private:
     }
 
     AdmissionProgress try_admit_one() {
-        if (chunked_execution_) { return try_admit_windowed(); }
+        if constexpr (!kColdOnly) if (chunked_execution_) { return try_admit_windowed(); }
         bool control_progress                              = false;
         const std::vector<std::shared_ptr<Request>> queued = pending_snapshot();
         if (queued.empty()) {
@@ -4069,9 +4190,11 @@ private:
             const std::uint32_t lane = membership.lanes[index];
             const auto& request      = slots_[lane];
             if (request != nullptr && request->cancelled.load(std::memory_order_acquire)) {
-                if (copy_hold_ && copy_hold_->lane == lane) { drain_copy_hold_before_abort(); }
-                if (!instance_.program->retain_reusable_lane(lane)) {
-                    instance_.program->abort_lane(lane);
+                if constexpr (!kColdOnly) {
+                    if (copy_hold_ && copy_hold_->lane == lane) { drain_copy_hold_before_abort(); }
+                    if (!instance_.program->retain_reusable_lane(lane)) {
+                        instance_.program->abort_lane(lane);
+                    }
                 }
                 complete_cancelled(request);
                 continue;
@@ -4089,11 +4212,15 @@ private:
         std::optional<PrefillStepResult> owner_step;
         const auto round_started          = Clock::now();
         const BatchedGeneratedRound round = [&] {
-            if (!mixed_owner) { return instance_.program->decode_batch(lanes, live.budget_span()); }
-            MixedGeneratedRound mixed = instance_.program->decode_batch_with_prefill(
-                lanes, live.budget_span(), *mixed_owner);
-            owner_step = mixed.prefill;
-            return mixed.round;
+            if constexpr (!kColdOnly) {
+                if (mixed_owner) {
+                    MixedGeneratedRound mixed = instance_.program->decode_batch_with_prefill(
+                        lanes, live.budget_span(), *mixed_owner);
+                    owner_step = mixed.prefill;
+                    return mixed.round;
+                }
+            }
+            return instance_.program->decode_batch(lanes, live.budget_span());
         }();
         const auto round_end = Clock::now();
         for (std::size_t row = 0; row < lanes.size(); ++row) {
@@ -4115,6 +4242,7 @@ private:
 
         if (round.row_stride == 0 ||
             (!round.row_counts.empty() && round.row_counts.size() != lanes.size()) ||
+            (!round.row_errors.empty() && round.row_errors.size() != lanes.size()) ||
             round.tokens.size() < static_cast<std::size_t>(round.row_stride) * lanes.size()) {
             throw std::logic_error("decode batch returned an invalid ragged layout");
         }
@@ -4126,6 +4254,10 @@ private:
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             const std::uint32_t lane = lanes[row];
             const auto& request      = slots_[lane];
+            if (!round.row_errors.empty() && round.row_errors[row]) {
+                terminal[row] = 1;
+                continue;
+            }
             const std::uint32_t count =
                 round.row_counts.empty() ? 1U : static_cast<std::uint32_t>(round.row_counts[row]);
             if (count == 0 || count > round.row_stride) {
@@ -4181,6 +4313,12 @@ private:
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             const std::uint32_t lane = lanes[row];
             const auto request       = slots_[lane];
+            if (!round.row_errors.empty() && round.row_errors[row]) {
+                if (cancelled[row]) complete_cancelled(request);
+                else if (!fail_admitted_request(request, lane, round.row_errors[row]))
+                    std::rethrow_exception(round.row_errors[row]);
+                continue;
+            }
             if (rejected[row]) {
                 request->output.discard_preview();
                 continue;
@@ -4270,7 +4408,10 @@ private:
                 const auto& request = slots_[lane];
                 if (!request) {
                     std::fprintf(stderr, "  lane %u: free retained=%d\n", lane,
-                                 instance_.program->has_retained_lane(lane) ? 1 : 0);
+                                 [&] {
+                                     if constexpr (kColdOnly) return 0;
+                                     else return instance_.program->has_retained_lane(lane) ? 1 : 0;
+                                 }());
                     continue;
                 }
                 std::fprintf(
@@ -4299,9 +4440,11 @@ private:
         {
             std::scoped_lock execution_lock(execution_mutex_);
             log_fatal_state(error);
-            drain_copy_hold_before_abort();
-            detail::run_secondary_cleanup(
-                [&] { instance_.program->shutdown_kv_tiers(load_progress_); });
+            if constexpr (!kColdOnly) {
+                drain_copy_hold_before_abort();
+                detail::run_secondary_cleanup(
+                    [&] { instance_.program->shutdown_kv_tiers(load_progress_); });
+            }
         }
         fail_all(error);
     }
@@ -4316,6 +4459,7 @@ private:
             pending_.clear();
             published_waiting_requests_.store(0, std::memory_order_relaxed);
         }
+        if constexpr (!kColdOnly) {
         drain_copy_hold_before_abort();
         if (live_transfer_) {
             detail::run_secondary_cleanup([&] { instance_.program->synchronize_all(); });
@@ -4326,8 +4470,9 @@ private:
         const auto parked = suspended_;
         for (const auto& request : parked) { complete_error(request, error); }
         pressure_victims_.clear();
+        }
         if (prefill_lane_) {
-            instance_.request_memory.deactivate();
+            deactivate_transient();
             prefill_lane_.reset();
         }
         protection_.reset();
@@ -4354,7 +4499,9 @@ private:
         }
         // Scoring can run while slots are empty. Idle KV maintenance therefore also
         // needs execution ownership, and must not call HIP under the queue mutex.
-        if (!copy_hold_) {
+        if constexpr (kColdOnly) {
+            copies_ready = true;
+        } else if (!copy_hold_) {
             try {
                 copies_ready = instance_.program->kv_copies_ready();
                 if (copies_ready) instance_.program->set_cache_idle(true);
@@ -4374,7 +4521,7 @@ private:
             if (stable_decode_epoch && !control_changed && recovery_queue_.empty()) {
                 try {
                     std::scoped_lock execution_lock(execution_mutex_);
-                    refresh_execution_windows();
+                    if constexpr (!kColdOnly) refresh_execution_windows();
                     const RoundMembership membership = build_round_membership();
                     const bool blocked =
                         std::any_of(slots_.begin(), slots_.end(), [](const auto& request) {
@@ -4427,6 +4574,7 @@ private:
                     lock.unlock();
                     {
                         std::scoped_lock execution_lock(execution_mutex_);
+                        if constexpr (!kColdOnly) {
                         // A hold the caller already cancelled finishes as cancelled.
                         detail::run_secondary_cleanup([&] {
                             if (copy_hold_ && copy_hold_->cancel_pending) {
@@ -4438,6 +4586,7 @@ private:
                             instance_.program->shutdown_kv_tiers(load_progress_);
                             // NOLINTNEXTLINE(bugprone-empty-catch): shutdown fails all anyway
                         } catch (...) {}
+                        }
                     }
                     fail_all(std::make_exception_ptr(RequestError(
                         RequestErrorKind::Unavailable, "inference engine is shutting down")));
@@ -4446,12 +4595,12 @@ private:
             }
 
             try {
-                instance_.program->set_cache_idle(false);
+                if constexpr (!kColdOnly) instance_.program->set_cache_idle(false);
                 std::scoped_lock execution_lock(execution_mutex_);
                 const bool have_pending          = expire_pending_requests();
                 const auto cancelled_at_boundary = snapshot_cancellations();
                 cancel_active_requests(cancelled_at_boundary);
-                if (chunked_execution_) {
+                if constexpr (!kColdOnly) if (chunked_execution_) {
                     const auto parked = suspended_;
                     for (const auto& request : parked) {
                         if (request->cancelled.load(std::memory_order_acquire))
@@ -4485,6 +4634,7 @@ private:
                     decode_admission_burst.complete_decode();
                 };
 
+                if constexpr (!kColdOnly) {
                 // A cancelled or failed hold's fenced copies settle while the others decode.
                 if (copy_hold_ && (copy_hold_->cancel_pending || copy_hold_->restore_failed)) {
                     if (!membership.empty() && !instance_.program->copy_hold_cancel_settled()) {
@@ -4517,7 +4667,18 @@ private:
                     continue;
                 }
 
+                }
+
                 if (prefill_lane_) {
+                    if constexpr (kColdOnly) {
+                        // A whole Qwen4 chunk is the unit of prefill work; never mix it into
+                        // a forward with decode. Let settled decoders run between chunks.
+                        if (!membership.empty() && decode_rounds_since_prefill_ == 0)
+                            run_membership_decode();
+                        else
+                            run_prefill_step(!membership.empty());
+                        continue;
+                    } else {
                     // A configured mixed forward carries a mixable owner's slice in every
                     // mixed_forward_rounds_-th decode round, or bounds its own step after that
                     // many decode rounds; without one the owner's prefill runs to completion.
@@ -4544,6 +4705,7 @@ private:
                         run_prefill_step(!membership.empty());
                     }
                     continue;
+                    }
                 }
 
                 if (!live_transfer_ && pressure_victims_.empty() && start_generation_recovery()) {
@@ -4573,7 +4735,7 @@ private:
                     }
                 }
 
-                if (plan_kv_pressure()) { continue; }
+                if constexpr (!kColdOnly) if (plan_kv_pressure()) { continue; }
 
                 if (!membership.empty()) {
                     run_membership_decode();

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "runtime/contract/types.h"
 #include "targets/qwen4/impl/runtime/forward.h"
 #include "targets/qwen4/impl/runtime/resident_experts.h"
 
@@ -71,8 +72,11 @@ public:
     [[nodiscard]] Tensor prefill_chunk(int lane, std::span<const std::int32_t> tokens,
                                        bool retain_tail = true);
     [[nodiscard]] std::vector<float> score(int lane, std::span<const std::int32_t> tokens,
-                                           const PrefillTrace* trace = nullptr);
-    [[nodiscard]] DecodeResult decode(std::span<const DecodeRow> rows);
+                                           const PrefillTrace* trace = nullptr,
+                                           std::span<TokenId> argmax = {});
+    [[nodiscard]] runtime::KvGpuPoolSnapshot pool_snapshot() const;
+    [[nodiscard]] DecodeResult decode(std::span<const DecodeRow> rows,
+                                      const DecodeEpilogue& epilogue = {});
     [[nodiscard]] DecodeResult decode_eager_diagnostic(std::span<const DecodeRow> rows);
 
 private:

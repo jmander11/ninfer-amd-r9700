@@ -52,11 +52,13 @@ struct DflashCompanionPlan {
     artifact::ObjectHandle successor_codebook;
 };
 
-// Binds the companion for device materialization when the artifact holds `dflash/
-// feature_projection`, and returns nothing otherwise. The companion is all or nothing: a missing
+// Binds the complete companion with the selected placement when the artifact has the
+// `dflash/feature_projection` sentinel, and returns nothing otherwise. The companion is all or nothing: a missing
 // or mismatched companion object, or an NVFP4 weight divisor that is not finite and positive,
 // throws artifact::ArtifactError; Binder::finish() rejects companion objects left unbound.
-[[nodiscard]] std::optional<DflashCompanionPlan> bind_dflash_companion(artifact::Binder& binder);
+[[nodiscard]] std::optional<DflashCompanionPlan>
+bind_dflash_companion(artifact::Binder& binder,
+                      artifact::TensorPlacement placement = artifact::TensorPlacement::Device);
 
 // The drafter views of a bound companion, valid as long as `materialized`. Every matrix runs A16
 // routes only, so no activation divisor is stored or set. Convolution kernels bind as Tensor

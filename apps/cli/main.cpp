@@ -2,6 +2,7 @@
 #include "product/context_checkpoint_format.h"
 #include "product/load_progress/load_progress.h"
 #include "product/prompt_input/prompt_input.h"
+#include "targets/startup.h"
 
 #include "ninfer/engine.h"
 #include <nlohmann/json.hpp>
@@ -13,6 +14,7 @@
 #include <iomanip>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -238,7 +240,7 @@ void print_load_summary(const ninfer::LoadSummary& load, double wall_seconds) {
 void print_generation_summary(const ninfer::GenerationResult& result,
                               const ninfer::ResolvedSamplingParameters& sampling,
                               const ninfer::MemorySummary& memory,
-                              const ninfer::RuntimeStats& stats) {
+                              const ninfer::RuntimeStats& stats, ninfer::KvCacheFormat codec) {
     print_stage("prepare", "render/preprocess", result.timings.prepare_seconds);
     print_stage("generate", "vision", result.timings.vision_seconds);
     print_stage("generate", "text prefill", result.timings.prefill_seconds);
@@ -323,8 +325,13 @@ void print_generation_summary(const ninfer::GenerationResult& result,
                                        std::to_string(memory.kv_capacity_max_page_groups));
     print_metric("gpu weights used", format_arena_used(memory.weights));
     print_metric("gpu sequence used", format_arena_used(memory.sequence));
-    print_metric("kv cache format", "fp8-k/int4-v");
+    print_metric("kv cache format", ninfer::kv_cache_format_name(codec));
     print_metric("kv cache payload", format_bytes(memory.kv_payload_bytes));
+    if (memory.resident_expert_bytes != 0 || memory.mapped_host_expert_bytes != 0) {
+        print_metric("resident expert weights", format_bytes(memory.resident_expert_bytes));
+        print_metric("mapped host expert tail", format_bytes(memory.mapped_host_expert_bytes));
+        print_metric("full context lanes", std::to_string(memory.full_context_lanes));
+    }
     print_metric("checkpoint host pinned", format_bytes(memory.checkpoint_image_host_bytes) + " (" +
                                                std::to_string(memory.checkpoint_image_pool_heads) +
                                                " pooled heads)");
@@ -403,7 +410,12 @@ void print_generation_summary(const ninfer::GenerationResult& result,
 
 int main(int argc, char** argv) {
     try {
-        const ninfer::cli::Options cli = ninfer::cli::parse_options(argc, argv);
+        std::optional<ninfer::targets::TargetStartup> startup;
+        if (argc >= 2 && std::string_view(argv[1]) != "--help" && std::string_view(argv[1]) != "-h") {
+            startup.emplace(argv[1]);
+        }
+        const ninfer::cli::Options cli = ninfer::cli::parse_options(
+            argc, argv, startup ? startup->kind() : ninfer::targets::TargetKind::Qwen3_8_27B);
         if (cli.help_requested) {
             std::cout << ninfer::cli::usage_text(argv[0]);
             return 0;
@@ -474,13 +486,16 @@ int main(int argc, char** argv) {
         engine_options.context_checkpoint_marks = cli.context_checkpoint_marks;
         engine_options.prefill_chunk            = cli.prefill_chunk;
         engine_options.speculative              = cli.speculative;
+        engine_options.qwen4                    = cli.qwen4;
         engine_options.enable_vision            = cli.enable_vision;
         engine_options.use_device_graph         = cli.use_device_graph;
         engine_options.load_progress            = load_progress.callback();
 
         const auto load_started = Clock::now();
-        ninfer::Engine engine(std::move(engine_options));
-        const double load_wall = std::chrono::duration<double>(Clock::now() - load_started).count();
+        const auto inspection_seconds = startup->inspection_seconds();
+        auto engine = std::move(*startup).start(std::move(engine_options));
+        const double load_wall = inspection_seconds +
+            std::chrono::duration<double>(Clock::now() - load_started).count();
         print_load_summary(engine.load_summary(), load_wall);
         engine.reset_memory_peaks();
 
@@ -511,7 +526,8 @@ int main(int argc, char** argv) {
             }
             std::cerr << '\n';
         }
-        print_generation_summary(result, sampling, engine.memory_summary(), engine.runtime_stats());
+        print_generation_summary(result, sampling, engine.memory_summary(), engine.runtime_stats(),
+                                 engine.options().kv_cache_format);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';

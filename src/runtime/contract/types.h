@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -163,6 +164,18 @@ struct GeneratedRound {
     RoundLogprobs logprobs;
 };
 
+struct KvGpuPoolSnapshot {
+    std::uint32_t page_group_count = 0;
+    std::uint32_t entitled_pages = 0;
+    std::uint32_t mapped_pages = 0;
+    std::uint32_t free_pages = 0;
+};
+
+struct KvGpuSnapshot {
+    KvGpuPoolSnapshot main;
+    KvGpuPoolSnapshot spec;
+};
+
 struct BatchedGeneratedRound {
     std::span<const TokenId> tokens;
     RoundLogprobs logprobs;
@@ -171,6 +184,8 @@ struct BatchedGeneratedRound {
     // True when the sampler was armed with a protected, valid cycle exclusion for
     // that row's root selection. This does not claim the unmodified draw differed.
     std::array<bool, kMaximumConcurrency> cycle_exclusions{};
+    // A failed row licenses no tokens. Settle it with accepted=0 before retiring the request.
+    std::span<const std::exception_ptr> row_errors{};
 };
 
 struct PrefillStepResult {

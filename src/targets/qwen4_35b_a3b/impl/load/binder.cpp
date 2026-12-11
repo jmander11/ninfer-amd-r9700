@@ -385,7 +385,7 @@ void validate_frontend(const artifact::Binder& binder, const qwen3::FrontendReso
     }
 }
 
-ModelPlan bind_model(artifact::Binder& binder) {
+ModelPlan bind_model(artifact::Binder& binder, bool enable_dflash) {
     ModelPlan plan;
     plan.frontend = qwen3::bind_frontend_resources(binder);
     validate_frontend(binder, plan.frontend);
@@ -420,14 +420,15 @@ ModelPlan bind_model(artifact::Binder& binder) {
                                                   HyperConnectionKind::FinalRead);
     plan.head             = bind_fp8(binder, "text/output_head", kVocabRows, kHidden);
     bind_routed_experts(binder, plan);
-    plan.dflash = bind_dflash_companion(binder);
+    plan.dflash = bind_dflash_companion(binder, enable_dflash ? artifact::TensorPlacement::Device
+                                                             : artifact::TensorPlacement::ValidateOnly);
     return plan;
 }
 
 } // namespace
 
 LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
-                         artifact::LoadProgress* progress)
+                         artifact::LoadProgress* progress, bool enable_dflash)
     : experts_{.file = reader.retain_direct_file()} {
     const artifact::ArtifactIdentity& identity = reader.identity();
     if (identity.model_id != kModelId || identity.weights_id != kWeightsId) {
@@ -436,7 +437,7 @@ LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
                                       std::string(kWeightsId));
     }
     artifact::Binder binder(reader);
-    const ModelPlan plan = bind_model(binder);
+    const ModelPlan plan = bind_model(binder, enable_dflash);
     ngram_ = plan.ngram;
     const auto& records = std::get<artifact::TensorDescriptor>(binder.descriptor(plan.records));
     const auto geometry = artifact::expert_tiles_geometry(records.shape);
@@ -453,7 +454,9 @@ LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
     const auto& d   = dense_;
     view_.embedding = materialize_matrix(d, plan.embedding);
     view_.head      = materialize_matrix(d, plan.head);
-    if (plan.dflash) { view_.dflash = materialize_dflash_companion(d, *plan.dflash); }
+    if (enable_dflash && plan.dflash) {
+        view_.dflash = materialize_dflash_companion(d, *plan.dflash);
+    }
     view_.ple = PleModelWeights{
         .key_projection   = materialize_blob(d, plan.ple.key_projection),
         .value_projection = materialize_blob(d, plan.ple.value_projection),

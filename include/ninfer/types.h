@@ -169,6 +169,15 @@ enum class KvCacheFormat : std::uint8_t {
     return "fp8-k-int4-v";
 }
 
+enum class ExpertPrefillActivation : std::uint8_t { A16, A8 };
+
+struct Qwen4Options {
+    std::filesystem::path ngram_table;
+    std::optional<std::uint64_t> ngram_ram_capacity_mib;
+    std::optional<std::uint32_t> qsa_select_budget;
+    std::optional<ExpertPrefillActivation> expert_prefill_activation;
+};
+
 struct EngineOptions {
     std::filesystem::path artifact_path;
     int device                         = 0;
@@ -206,6 +215,7 @@ struct EngineOptions {
     // mark. Without marks there is no ladder to cap (serve rejects the combination).
     std::uint32_t context_checkpoint_ladder_keep = 0;
     SpeculativeOptions speculative;
+    Qwen4Options qwen4;
     bool enable_vision    = false;
     bool use_device_graph = true;
     // Disable repetition recovery without changing grammar or sampling law.
@@ -822,6 +832,9 @@ struct MemorySummary {
     std::size_t device_graph_allowance_bytes      = 0;
     std::size_t device_graph_observed_bytes       = 0;
     std::size_t kv_payload_bytes                  = 0;
+    std::size_t resident_expert_bytes             = 0;
+    std::size_t mapped_host_expert_bytes          = 0;
+    std::uint32_t full_context_lanes              = 0;
     // Pinned host memory for checkpoint images (per-lane rewrite images plus the
     // context-checkpoint head pool), allocated and prefaulted at startup, separate from
     // kv_ram_capacity_bytes.

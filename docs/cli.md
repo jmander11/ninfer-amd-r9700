@@ -90,7 +90,7 @@ See [`examples/cli/`](../examples/cli/) for committed text, image, video, mixed-
 
 ## Speculative decoding
 
-The CLI defaults to DFlash2 with the optimized proposal head and adaptive drafting up to seven tokens. `--spec none` disables speculation. MTP supports one to five draft positions. DFlash2 supports Vision-composed target hidden features and target MRoPE verification positions. `--no-lm-head-draft` selects the full proposal head. `--lm-head-draft` enables the optimized head explicitly and requires a speculative backend:
+For Qwen3.8-27B, the CLI defaults to DFlash2 with the optimized proposal head and adaptive drafting up to seven tokens. `--spec none` disables speculation. MTP supports one to five draft positions. DFlash2 supports Vision-composed target hidden features and target MRoPE verification positions. `--no-lm-head-draft` selects the full proposal head. `--lm-head-draft` enables the optimized head explicitly and requires a speculative backend:
 
 ```bash
 ./build-r9700/apps/ninfer /path/to/qwen3.8-27b-r9700-lq4.ninfer \
@@ -113,12 +113,28 @@ MTP and DFlash cannot be enabled together. DFlash uses chain verification `W=k+1
 
 For DFlash, K describes the physical captured graph. Per-request output and context limits still clip the logical proposals and published tokens. Near an output limit, a larger padded graph may be selected only with measured cost at the current batch size and enough remaining physical context in every row; K3 remains eligible. Selection never adds graphs at runtime. R9700 speed recommendations require R9700 end-to-end measurements; NVIDIA timings do not transfer.
 
+## Qwen4 startup options
+
+For `qwen4-35b-a3b/nvfp4-fp8`, pass `--ngram-table FILE` with the checkpoint's external
+INT8 table. `--ngram-ram-capacity MiB` optionally puts a scale-ranked subset in host RAM
+(default off; independent of KV RAM). `--qsa-select-budget 512|1024|2048` defaults to
+512 blocks; `--expert-prefill-activation a16|a8` defaults to `a16` (decode remains A16).
+`--prefill-chunk` accepts 1–16,384 tokens. The G16 build supports `--kv-cache nvfp4`
+(default) or `tq-k4-v3`, not `fp8-int4`. Use `--spec none` (the default for Qwen4):
+no speculative flags, Vision, graph-off decode, retained KV tiers or context checkpoints.
+
+Automatic KV capacity keeps all routed experts in VRAM and reserves the configured headroom.
+Explicit capacity can place a fixed expert tail in mapped host memory and reserves no automatic
+headroom. Both modes budget for uploaded graphs and a separate driver allowance. The CLI's
+planned slack is the after-weights budget (including the cost of resident experts) minus the
+runtime reservation; free after startup is a separate measurement.
+
 ## Common options
 
 | Option | Meaning | Default |
 |---|---|---:|
 | `--max-context N` | per-sequence logical context ceiling | `2048` |
-| `--kv-cache fp8-int4\|nvfp4\|tq-k4-v3` | growing Text/MTP KV codec; NVFP4 is the production default and comparison baseline; `fp8-int4` and rotated 4-bit K / 3-bit V `tq-k4-v3` remain opt-in | `nvfp4` |
+| `--kv-cache fp8-int4\|nvfp4\|tq-k4-v3` | growing KV codec; both targets accept `nvfp4` and `tq-k4-v3`; only Qwen3.8-27B accepts `fp8-int4` | `nvfp4` |
 | `--kv-capacity N\|auto` | explicit shared Main Text KV capacity, or maximize it from remaining GPU memory; omitted means `--max-context` | `2048` |
 | `--kv-capacity-headroom MiB` | device memory `--kv-capacity auto` leaves free; requires `auto` | `32` |
 | `--kv-ram-capacity off\|N` | pinned host capacity in MiB for completed prefixes and live suspension; enables output windows up to 8192 tokens | `off` |
@@ -126,10 +142,10 @@ For DFlash, K describes the physical captured graph. Per-request output and cont
 | `--kv-disk-capacity off\|N` | SSD KV prefix-cache capacity in MiB of allocated pack extents; `off` disables the tier | `off` |
 | `--kv-disk-location PATH` | directory for the SSD page store; required iff `--kv-disk-capacity` is enabled | unset |
 | `--kv-disk-compress off\|zstd` | zstd-1 on new GDN/hidden/cyclic writes; KV pages stay uncompressed | `off` |
-| `--prefill-chunk N` | text-prefill chunk, a multiple of 128 in [128,8192] | `2048` |
+| `--prefill-chunk N` | text-prefill chunk: Qwen3.8-27B accepts multiples of 128 in [128,8192]; Qwen4 accepts [1,16384] | `2048` |
 | `--max-new N` | requested output-token limit | `128` |
 | `--device N` | HIP device index | `0` |
-| `--spec none\|mtp\|dflash` | speculative backend | `dflash` |
+| `--spec none\|mtp\|dflash` | speculative backend; Qwen4 currently supports only `none` | `dflash` on Qwen3.8-27B; `none` on Qwen4 |
 | `--draft-tokens N` | MTP `1..5`, DFlash2 `1..7` | `7` with DFlash; required with MTP |
 | `--adaptive-draft` | pick live draft K in `{3..N}` (DFlash `--draft-tokens N>=5`; MTP `{3,4,5}`) by locking `E[Y]/T(k,C,L)` (nested `r_i`; least-squares T; at most one probe of an unmeasured k; 1 ms switch cost). `--draft-tokens 4` stays `{4}` | on with DFlash; off with MTP |
 | `--no-adaptive-draft` | use the fixed `--draft-tokens` length instead of adapting | off |
@@ -158,6 +174,8 @@ When a sampling flag is omitted, Engine selects the official general-task preset
 |---|---|---:|---:|---:|---:|---:|
 | Qwen3.8-27B | thinking | `2.0` | `0.95` | `20` | `0` | `0` |
 | Qwen3.8-27B | non-thinking | `2.0` | `0.80` | `20` | `0` | `0` |
+| Qwen4-35B-A3B | thinking | `1.0` | `0.95` | `20` | `0` | `0` |
+| Qwen4-35B-A3B | non-thinking | `0.7` | `0.80` | `20` | `0` | `1.5` |
 
 Frequency penalty is `0` in every registered preset. Qwen's separate precise-coding recommendation is task-specific and is therefore an explicit override rather than an inferred Engine default.
 
@@ -201,7 +219,9 @@ Live-image credit metadata allocation failure follows the unfunded-capacity poli
 
 ## Context and memory
 
-The registered model has a native context limit of 262,144 tokens. The practical allocation on one R9700 depends on the selected artifact, media workload, output budget, and enabled startup features. Growing Text/MTP KV defaults to NVFP4 E2M1 keys and values with E4M3 scales per 16 features. The startup-only `--kv-cache` selector also accepts `fp8-int4` (FP8 E4M3FN keys, signed INT4 values, FP16 value scales) and `tq-k4-v3`. NVFP4 and TQ require `NINFER_R9700_KV_VALUE_GROUP=16` (the CMake default); G32 evaluation must explicitly select `--kv-cache fp8-int4` or startup fails without fallback. The prepared prompt must fit `--max-context`; generation stops at the remaining context capacity when necessary.
+The logical context ceiling is 262,144 tokens for Qwen3.8-27B and 1,048,576 for Qwen4. These are not allocation guarantees: the practical capacity on one R9700 depends on the selected artifact, media workload, output budget, and enabled startup features. The prepared prompt must fit `--max-context`; generation stops at the remaining context capacity when necessary.
+
+Growing KV defaults to NVFP4 E2M1 keys and values with E4M3 scales per 16 features. Both targets accept `tq-k4-v3`; only Qwen3.8-27B accepts `fp8-int4` (FP8 E4M3FN keys, signed INT4 values, FP16 value scales). NVFP4 and TQ require `NINFER_R9700_KV_VALUE_GROUP=16` (the CMake default). G32 evaluation is Qwen3.8-27B-only and must explicitly select `--kv-cache fp8-int4`.
 
 `--kv-capacity N` controls the shared physical Main Text KV pool independently and is rounded up to the 64-token page size. `--kv-capacity auto` loads the selected weights, measures the remaining GPU memory, and directly chooses the largest legal page capacity for the complete enabled runtime layout. This includes the selected speculative backend, fixed sequence state, workspace, Vision request transient, and Device Graph allowance, while leaving `--kv-capacity-headroom` MiB (default 32) available for external GPU users and display activity. NInfer's own allocations and lazy driver residency are included in its runtime budget; they do not consume this reserve. Raise it when a desktop or another process needs more GPU memory. A startup failure in automatic mode names this option.
 

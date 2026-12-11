@@ -1,5 +1,6 @@
 # Private Qwen4 Program; not yet selectable through Engine.
 add_library(ninfer_qwen4_program STATIC
+  impl/engine/engine_program.cpp
   impl/runtime/forward.cpp
   impl/runtime/layouts.cpp
   impl/runtime/program.cpp

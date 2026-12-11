@@ -12,7 +12,7 @@ int main() {
 
     const auto active = registered_target_key("qwen3.8-27b");
     if (!active.has_value() || *active != "qwen3_8_27b_r9700" || *active != Package::target_key) {
-        std::cerr << "registry did not select the sole Qwen3.8-27B R9700 target\n";
+        std::cerr << "registry did not select the Qwen3.8-27B R9700 target\n";
         return 1;
     }
     if (registered_target_key("unsupported-model").has_value() ||
@@ -20,6 +20,56 @@ int main() {
         std::cerr << "registry accepted a non-product model identity\n";
         return 1;
     }
+    using namespace ninfer;
+    using namespace ninfer::targets;
+    if (resolve_target({"qwen4-35b-a3b", "nvfp4-fp8"}) != TargetKind::Qwen4_35B_A3B ||
+        resolve_target({"qwen3.8-27b", "r9700-lq4"}) != TargetKind::Qwen3_8_27B) {
+        throw std::runtime_error("registry did not dispatch the registered model/weight pairs");
+    }
+    const auto reject = [](auto fn, std::string_view diagnostic) {
+        try { fn(); } catch (const std::invalid_argument& e) {
+            if (std::string_view(e.what()).find(diagnostic) != std::string_view::npos) return;
+            throw;
+        }
+        throw std::runtime_error("expected startup rejection: " + std::string(diagnostic));
+    };
+    reject([] { (void)resolve_target({"qwen4-35b-a3b", "r9700-lq4"}); }, "identity");
+    EngineOptions q;
+    const auto validate = [&] { qwen4_35b_a3b::Package::validate_options(q); };
+    q.speculative.backend = SpeculativeBackend::DFlash;
+    reject(validate, "speculative decoding");
+    q.speculative = {};
+    q.kv_cache_format = KvCacheFormat::Fp8KInt4V;
+    reject(validate, "--kv-cache");
+    q.kv_cache_format = KvCacheFormat::Nvfp4;
+#if NINFER_R9700_KV_VALUE_GROUP == 16
+    reject(validate, "--ngram-table");
+    q.qwen4.ngram_table = __FILE__; // cheap existing file; binder validates real table contents
+    q.prefill_chunk = 16384;
+    q.kv_cache_format = KvCacheFormat::TqK4V3;
+    q.max_concurrency = 12;
+    validate();
+    q.max_concurrency = 13;
+    reject(validate, "concurrency");
+    q.max_concurrency = 12;
+    q.prefill_chunk = 16385;
+    reject(validate, "--prefill-chunk");
+    q.prefill_chunk = 1;
+    q.qwen4.qsa_select_budget = 513;
+    reject(validate, "--qsa-select-budget");
+    q.qwen4.qsa_select_budget = 2048;
+    q.qwen4.expert_prefill_activation = ExpertPrefillActivation::A8;
+    q.qwen4.ngram_ram_capacity_mib = UINT64_MAX;
+    reject(validate, "--ngram-ram-capacity");
+    q.qwen4.ngram_ram_capacity_mib.reset();
+    q.kv_ram_capacity_bytes = 1;
+    reject(validate, "RAM/disk");
+    q.kv_ram_capacity_bytes = 0;
+    q.mixed_forward = 256;
+    reject(validate, "mixed forward");
+#else
+    reject(validate, "VALUE_GROUP=16");
+#endif
     const auto all_q4_dflash = Package::resolve_weights(
         {std::string(Package::model_id), "r9700-q4g64-n16k16-dflash2-q4-eval"});
     const auto mixed_dflash = Package::resolve_weights(

@@ -1,6 +1,6 @@
 # HTTP serving
 
-`build-r9700/apps/ninfer-serve` loads one Qwen3.8-27B R9700 artifact and serves OpenAI- and Anthropic-compatible HTTP endpoints.
+`build-r9700/apps/ninfer-serve` loads one Qwen3.8-27B R9700 artifact and serves OpenAI- and Anthropic-compatible HTTP endpoints. Qwen4's `--ngram-table`, `--ngram-ram-capacity`, `--qsa-select-budget`, and `--expert-prefill-activation` flags are currently CLI-only; Qwen4 HTTP startup is not enabled.
 
 ## Start the server
 

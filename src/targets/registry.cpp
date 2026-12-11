@@ -1,10 +1,12 @@
 #include "targets/registry.h"
+#include "targets/startup.h"
 
 #include "artifact/binder.h"
 #include "artifact/materializer.h"
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "runtime/engine/kv_capacity.h"
+#include "targets/qwen4/impl/engine/engine_program.h"
 
 #include <chrono>
 #include <cstdint>
@@ -198,19 +200,72 @@ Qwen3_8_27BInstance::Qwen3_8_27BInstance(std::unique_ptr<LoadedQwen3_8_27B> stab
 
 Qwen3_8_27BInstance::~Qwen3_8_27BInstance() = default;
 
-ConstructedTarget construct_target(const EngineOptions& options, DeviceContext& device) {
-    validate_options(options);
-    const auto load_start = Clock::now();
-
-    artifact::Reader reader(options.artifact_path);
-    const auto& identity  = reader.identity();
-    const auto target_key = registered_target_key(identity.model_id);
-    if (target_key.has_value()) {
-        return construct_registered<qwen3_8_27b::Package, LoadedQwen3_8_27B, Qwen3_8_27BInstance>(
-            options, device, reader, load_start, *target_key);
+TargetKind resolve_target(const artifact::ArtifactIdentity& identity) {
+    if (identity.model_id == qwen3_8_27b::Package::model_id) {
+        (void)qwen3_8_27b::Package::resolve_weights(identity);
+        return TargetKind::Qwen3_8_27B;
+    }
+    if (identity.model_id == qwen4_35b_a3b::kModelId) {
+        qwen4_35b_a3b::Package::validate_identity(identity);
+        return TargetKind::Qwen4_35B_A3B;
     }
     throw std::runtime_error("artifact identity '" + identity.model_id + "/" + identity.weights_id +
                              "' has no registered target for this device");
+}
+
+TargetStartup::TargetStartup(const std::filesystem::path& path) : TargetStartup(path, Clock::now()) {}
+
+TargetStartup::TargetStartup(const std::filesystem::path& path, Clock::time_point started)
+    : reader_([&]() -> const std::filesystem::path& {
+          if (path.extension() != ".ninfer") {
+              throw std::invalid_argument("NInfer accepts only .ninfer artifacts");
+          }
+          return path;
+      }()), kind_(resolve_target(reader_.identity())),
+      inspection_seconds_(std::chrono::duration<double>(Clock::now() - started).count()) {}
+
+void validate_target_startup(const EngineOptions& options, TargetKind kind) {
+    validate_options(options);
+    if (kind == TargetKind::Qwen4_35B_A3B) {
+        qwen4_35b_a3b::Package::validate_options(options);
+    } else {
+        const auto& q = options.qwen4;
+        if (!q.ngram_table.empty() || q.ngram_ram_capacity_mib || q.qsa_select_budget ||
+            q.expert_prefill_activation) {
+            throw std::invalid_argument("n-gram, QSA and expert prefill options require Qwen4");
+        }
+    }
+}
+
+ConstructedTarget construct_target(const EngineOptions& options, DeviceContext& device,
+                                   artifact::Reader& reader, TargetKind kind) {
+    const auto load_start = Clock::now();
+    if (kind == TargetKind::Qwen3_8_27B) {
+        return construct_registered<qwen3_8_27b::Package, LoadedQwen3_8_27B, Qwen3_8_27BInstance>(
+            options, device, reader, load_start, qwen3_8_27b::Package::target_key);
+    }
+    using qwen4_35b_a3b::Instance;
+    auto progress = artifact_progress(options.load_progress);
+    auto loaded = std::make_unique<Instance::Loaded>(reader, device, &progress);
+    const auto stats = loaded->model.materialization_stats();
+    auto instance = std::make_unique<Instance>(std::move(loaded), device, options, &progress);
+    device.synchronize();
+    const auto& identity = reader.identity();
+    LoadSummary summary;
+    summary.target = qwen4_35b_a3b::Package::target_key;
+    summary.model_id = identity.model_id;
+    summary.weights_id = identity.weights_id;
+    summary.load_seconds = std::chrono::duration<double>(Clock::now() - load_start).count();
+    summary.upload_seconds = stats.upload_seconds;
+    summary.artifact_bytes_read = stats.file_bytes + qwen4::kExpertBankBytes;
+    const auto memory = instance->program->memory_summary();
+    summary.host_to_device_bytes = stats.h2d_bytes + memory.resident_expert_bytes;
+    summary.mapped_host_bytes = stats.mapped_host_bytes + memory.mapped_host_expert_bytes;
+    summary.peak_staging_bytes = stats.peak_staging_bytes;
+    summary.tensor_count = stats.tensor_count + 1; // routed bank is streamed separately
+    summary.resource_count = stats.resource_count;
+    return {ActiveTarget(std::move(instance)), std::move(summary),
+            qwen4_35b_a3b::Package::sampling_defaults};
 }
 
 } // namespace ninfer::targets

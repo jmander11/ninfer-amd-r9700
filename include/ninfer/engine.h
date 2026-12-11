@@ -8,6 +8,9 @@
 
 namespace ninfer {
 
+namespace targets { class TargetStartup; }
+
+// Owning host value; can outlive its Engine, but can only run on the same target frontend.
 class PreparedPrompt {
 public:
     PreparedPrompt() noexcept;
@@ -115,6 +118,8 @@ public:
     void reset_memory_peaks() noexcept;
 
 private:
+    friend class targets::TargetStartup;
+    Engine(EngineOptions&& options, targets::TargetStartup startup);
     class Impl;
     std::shared_ptr<Impl> impl_;
 };

@@ -19,25 +19,6 @@ constexpr std::int32_t kSelectorRank = 256;
 
 std::uint64_t u64(std::int32_t value) { return static_cast<std::uint64_t>(value); }
 
-DflashMatrixPlan bind_matrix(artifact::Binder& binder, const std::string& name, std::int32_t rows,
-                             std::int32_t columns) {
-    DflashMatrixPlan plan{.object = artifact::bind_device_tensor(binder, name, NumericFormat::NVFP4,
-                                                                 {u64(rows), u64(columns)}),
-                          .rows   = rows,
-                          .columns = columns};
-    plan.weight_scale_divisor = artifact::nvfp4_weight_divisor(binder, plan.object);
-    return plan;
-}
-
-artifact::ObjectHandle bind_vector(artifact::Binder& binder, const std::string& name,
-                                   std::int32_t elems) {
-    return artifact::bind_device_tensor(binder, name, NumericFormat::BF16, {u64(elems)});
-}
-
-artifact::ObjectHandle bind_kernel(artifact::Binder& binder, const std::string& name) {
-    return artifact::bind_device_tensor(binder, name, NumericFormat::BF16, {u64(kHidden), 2, 2});
-}
-
 Weight matrix(const artifact::MaterializedArtifact& materialized, const DflashMatrixPlan& plan) {
     return artifact::materialized_nvfp4_weight(materialized, plan.object, plan.rows, plan.columns,
                                                plan.weight_scale_divisor);
@@ -55,42 +36,45 @@ Tensor kernel(const artifact::MaterializedArtifact& materialized, artifact::Obje
 
 } // namespace
 
-std::optional<DflashCompanionPlan> bind_dflash_companion(artifact::Binder& binder) {
+std::optional<DflashCompanionPlan> bind_dflash_companion(artifact::Binder& binder,
+                                                       artifact::TensorPlacement placement) {
     if (!binder.contains("dflash/feature_projection")) { return std::nullopt; }
+    const auto bind_bf16 = [&](std::string_view name, std::initializer_list<std::uint64_t> shape) {
+        return artifact::bind_tensor(binder, name, NumericFormat::BF16, shape, placement);
+    };
+    const auto bind_matrix = [&](std::string_view name, int rows, int columns) {
+        const auto object = artifact::bind_tensor(binder, name, NumericFormat::NVFP4,
+                                                  {u64(rows), u64(columns)}, placement);
+        return DflashMatrixPlan{object, rows, columns, artifact::nvfp4_weight_divisor(binder, object)};
+    };
     DflashCompanionPlan plan;
-    plan.feature_projection =
-        bind_matrix(binder, "dflash/feature_projection", kHidden, kDflashFeatures);
-    plan.context_norm = bind_vector(binder, "dflash/context_norm", kHidden);
+    plan.feature_projection = bind_matrix("dflash/feature_projection", kHidden, kDflashFeatures);
+    plan.context_norm = bind_bf16("dflash/context_norm", {u64(kHidden)});
     for (std::size_t layer = 0; layer < plan.layers.size(); ++layer) {
         const std::string prefix = "dflash/layers/" + std::to_string(layer) + "/";
-        DflashLayerPlan& target  = plan.layers.at(layer);
-        target.input_norm        = bind_vector(binder, prefix + "input_norm", kHidden);
-        target.query_key_value   = bind_matrix(binder, prefix + "attention/query_key_value",
-                                               kDflashQueryDim + 2 * kDflashKvDim, kHidden);
-        target.query_norm = bind_vector(binder, prefix + "attention/query_norm", kDflashHeadDim);
-        target.key_norm   = bind_vector(binder, prefix + "attention/key_norm", kDflashHeadDim);
-        target.attention_output =
-            bind_matrix(binder, prefix + "attention/output", kHidden, kDflashQueryDim);
-        target.attention_kernel = bind_kernel(binder, prefix + "attention_conv/base_kernel");
+        DflashLayerPlan& target = plan.layers.at(layer);
+        target.input_norm = bind_bf16(prefix + "input_norm", {u64(kHidden)});
+        target.query_key_value = bind_matrix(prefix + "attention/query_key_value",
+                                             kDflashQueryDim + 2 * kDflashKvDim, kHidden);
+        target.query_norm = bind_bf16(prefix + "attention/query_norm", {u64(kDflashHeadDim)});
+        target.key_norm = bind_bf16(prefix + "attention/key_norm", {u64(kDflashHeadDim)});
+        target.attention_output = bind_matrix(prefix + "attention/output", kHidden, kDflashQueryDim);
+        target.attention_kernel = bind_bf16(prefix + "attention_conv/base_kernel", {u64(kHidden), 2, 2});
         target.attention_kernel_projection =
-            bind_matrix(binder, prefix + "attention_conv/kernel_projection", kKernelRows, kHidden);
-        target.post_attention_norm = bind_vector(binder, prefix + "post_attention_norm", kHidden);
-        target.gate_up =
-            bind_matrix(binder, prefix + "mlp/gate_up", 2 * kDflashIntermediate, kHidden);
-        target.down       = bind_matrix(binder, prefix + "mlp/down", kHidden, kDflashIntermediate);
-        target.mlp_kernel = bind_kernel(binder, prefix + "mlp_conv/base_kernel");
+            bind_matrix(prefix + "attention_conv/kernel_projection", kKernelRows, kHidden);
+        target.post_attention_norm = bind_bf16(prefix + "post_attention_norm", {u64(kHidden)});
+        target.gate_up = bind_matrix(prefix + "mlp/gate_up", 2 * kDflashIntermediate, kHidden);
+        target.down = bind_matrix(prefix + "mlp/down", kHidden, kDflashIntermediate);
+        target.mlp_kernel = bind_bf16(prefix + "mlp_conv/base_kernel", {u64(kHidden), 2, 2});
         target.mlp_kernel_projection =
-            bind_matrix(binder, prefix + "mlp_conv/kernel_projection", kKernelRows, kHidden);
+            bind_matrix(prefix + "mlp_conv/kernel_projection", kKernelRows, kHidden);
     }
-    plan.final_norm = bind_vector(binder, "dflash/final_norm", kHidden);
-    plan.hidden_projection =
-        bind_matrix(binder, "dflash/selector/hidden_projection", kSelectorRank, kHidden);
-    plan.predecessor_codebook =
-        artifact::bind_device_tensor(binder, "dflash/selector/predecessor_codebook",
-                                     NumericFormat::BF16, {u64(kSelectorRank), u64(kVocabRows)});
-    plan.successor_codebook =
-        artifact::bind_device_tensor(binder, "dflash/selector/successor_codebook",
-                                     NumericFormat::BF16, {u64(kSelectorRank), u64(kVocabRows)});
+    plan.final_norm = bind_bf16("dflash/final_norm", {u64(kHidden)});
+    plan.hidden_projection = bind_matrix("dflash/selector/hidden_projection", kSelectorRank, kHidden);
+    plan.predecessor_codebook = bind_bf16("dflash/selector/predecessor_codebook",
+                                          {u64(kSelectorRank), u64(kVocabRows)});
+    plan.successor_codebook = bind_bf16("dflash/selector/successor_codebook",
+                                        {u64(kSelectorRank), u64(kVocabRows)});
     return plan;
 }
 

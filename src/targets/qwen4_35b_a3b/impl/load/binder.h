@@ -14,14 +14,14 @@ namespace ninfer::targets::qwen4_35b_a3b {
 inline constexpr std::string_view kModelId   = "qwen4-35b-a3b";
 inline constexpr std::string_view kWeightsId = "nvfp4-fp8";
 
-// Owns all dense storage (device except for the mapped BF16 embedding), including the companion
-// if present. Closes the artifact inventory before allocation, without touching the routed bank.
+// Owns all dense storage (device except for the mapped BF16 embedding). Closes the complete
+// inventory before allocation, including a disabled companion, without touching the routed bank.
 // The Reader only needs to live through construction; the opened file must remain immutable
 // for later routed-record streaming. No runtime repacking occurs.
 class LoadedModel {
 public:
     LoadedModel(const artifact::Reader& reader, DeviceContext& device,
-                artifact::LoadProgress* progress = nullptr);
+                artifact::LoadProgress* progress = nullptr, bool enable_dflash = true);
 
     LoadedModel(const LoadedModel&)            = delete;
     LoadedModel& operator=(const LoadedModel&) = delete;

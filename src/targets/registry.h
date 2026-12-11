@@ -2,11 +2,14 @@
 
 #include "ninfer/types.h"
 #include "runtime/engine/request_memory.h"
+#include "targets/identity.h"
+#include "targets/qwen4_35b_a3b/impl/package.h"
 #include <ninfer/targets/qwen3_8_27b/package.h>
 
 #include <memory>
 #include <optional>
 #include <string_view>
+#include <variant>
 
 namespace ninfer {
 
@@ -17,6 +20,7 @@ namespace targets {
 [[nodiscard]] constexpr std::optional<std::string_view>
 registered_target_key(std::string_view model_id) noexcept {
     if (model_id == qwen3_8_27b::Package::model_id) { return qwen3_8_27b::Package::target_key; }
+    if (model_id == qwen4_35b_a3b::kModelId) { return qwen4_35b_a3b::Package::target_key; }
     return std::nullopt;
 }
 
@@ -50,7 +54,12 @@ struct Qwen3_8_27BInstance {
     Qwen3_8_27BInstance& operator=(const Qwen3_8_27BInstance&) = delete;
 };
 
-using ActiveTarget = std::unique_ptr<Qwen3_8_27BInstance>;
+[[nodiscard]] TargetKind resolve_target(const artifact::ArtifactIdentity& identity);
+
+void validate_target_startup(const EngineOptions& options, TargetKind kind);
+
+using ActiveTarget = std::variant<std::unique_ptr<Qwen3_8_27BInstance>,
+                                  std::unique_ptr<qwen4_35b_a3b::Instance>>;
 
 struct ConstructedTarget {
     ActiveTarget active;
@@ -59,7 +68,8 @@ struct ConstructedTarget {
 };
 
 [[nodiscard]] ConstructedTarget construct_target(const EngineOptions& options,
-                                                 DeviceContext& device);
+                                                 DeviceContext& device, artifact::Reader& reader,
+                                                 TargetKind kind);
 
 } // namespace targets
 } // namespace ninfer

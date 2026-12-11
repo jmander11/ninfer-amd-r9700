@@ -142,6 +142,9 @@ std::string usage_text(const char* argv0) {
            "Structured message content accepts text, image/image_url, and video/video_url parts;\n"
            "media sources may be local paths, HTTP(S) URLs, or base64 data URIs.\n"
            "--vision enables image/video input and loads the fixed Vision GPU allocations.\n"
+           "Qwen4 requires --ngram-table FILE. Optional: --ngram-ram-capacity MiB,\n"
+           "--qsa-select-budget 512|1024|2048, --expert-prefill-activation a16|a8,\n"
+           "--prefill-chunk 1..16384. Qwen4 uses --spec none and nvfp4 or tq-k4-v3.\n"
            "--kv-cache selects the growing Text/MTP KV codec: nvfp4 (default), fp8-int4\n"
            "(opt-in), or tq-k4-v3 (opt-in rotated 4-bit K / 3-bit V). NVFP4 and TQ require\n"
            "a G16 build; with a G32 evaluation build select --kv-cache fp8-int4 explicitly.\n"
@@ -160,8 +163,10 @@ std::string usage_text(const char* argv0) {
            "require --spec mtp or dflash).\n"
            "--capture-context-checkpoint pins the current resume frontier on an exact-hit "
            "(no-op on a fresh one-shot run).\n"
-           "Speculation defaults to DFlash with the optimized draft head and adaptive drafting up "
-           "to 7 tokens; "
+           "On Qwen3.8-27B, --prefill-chunk accepts multiples of 128 in [128,8192] and the native "
+           "context ceiling is 262144 tokens. Qwen4 has a 1048576-token logical ceiling, subject to memory.\n"
+           "On Qwen3.8-27B, speculation defaults to DFlash with the optimized draft head and "
+           "adaptive drafting up to 7 tokens; "
            "--spec none disables speculation, --no-lm-head-draft selects the full head, and "
            "--no-adaptive-draft fixes the draft length.\n"
            "P-less sampling is enabled by default and uses temperature (default 1.5) and seed "
@@ -169,7 +174,8 @@ std::string usage_text(const char* argv0) {
            "--no-p-less-sampling opts into the registered production sampler.\n";
 }
 
-Options parse_options(int argc, char** argv) {
+Options parse_options(int argc, char** argv, targets::TargetKind target) {
+    const bool qwen4 = target == targets::TargetKind::Qwen4_35B_A3B;
     Options options;
     if (argc >= 2 && (std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "-h")) {
         options.help_requested = true;
@@ -177,6 +183,7 @@ Options parse_options(int argc, char** argv) {
     }
     if (argc < 2) { throw std::invalid_argument(".ninfer model path is required"); }
     options.artifact_path        = argv[1];
+    bool spec_explicit           = false;
     bool draft_tokens_explicit   = false;
     bool proposal_head_explicit  = false;
     bool adaptive_draft_explicit = false;
@@ -227,9 +234,21 @@ Options parse_options(int argc, char** argv) {
             options.kv_disk_compress = parse_kv_disk_compress(value(arg));
         } else if (arg == "--prefill-chunk") {
             options.prefill_chunk = parse_u32(value(arg), "prefill-chunk");
+        } else if (arg == "--ngram-table") {
+            options.qwen4.ngram_table = value(arg);
+        } else if (arg == "--ngram-ram-capacity") {
+            options.qwen4.ngram_ram_capacity_mib = parse_u64(value(arg), "ngram-ram-capacity");
+        } else if (arg == "--qsa-select-budget") {
+            options.qwen4.qsa_select_budget = parse_u32(value(arg), "qsa-select-budget");
+        } else if (arg == "--expert-prefill-activation") {
+            const std::string_view activation = value(arg);
+            if (activation == "a16") options.qwen4.expert_prefill_activation = ExpertPrefillActivation::A16;
+            else if (activation == "a8") options.qwen4.expert_prefill_activation = ExpertPrefillActivation::A8;
+            else throw std::invalid_argument("--expert-prefill-activation must be a16 or a8");
         } else if (arg == "--device") {
             options.device = parse_device(value(arg));
         } else if (arg == "--spec") {
+            spec_explicit = true;
             options.speculative.backend = product::parse_speculative_backend(value(arg));
         } else if (arg == "--draft-tokens") {
             draft_tokens_explicit            = true;
@@ -342,8 +361,8 @@ Options parse_options(int argc, char** argv) {
     if (has_prompt == has_messages) {
         throw std::invalid_argument("pass exactly one of --prompt or --messages");
     }
-    if (options.prefill_chunk == 0 || options.prefill_chunk % 128 != 0 ||
-        options.prefill_chunk > ninfer::kMaximumPrefillChunk) {
+    if (!qwen4 && (options.prefill_chunk == 0 || options.prefill_chunk % 128 != 0 ||
+                   options.prefill_chunk > ninfer::kMaximumPrefillChunk)) {
         throw std::invalid_argument("--prefill-chunk must be a multiple of 128 in [128,8192]");
     }
     if (options.kv_capacity.mode == KvCapacityMode::Explicit &&
@@ -353,8 +372,13 @@ Options parse_options(int argc, char** argv) {
     validate_kv_system_prompt_options(options.kv_ram_capacity_bytes, options.kv_ram_system_prompts);
     validate_kv_disk_options(options.kv_ram_capacity_bytes, options.kv_disk_capacity_bytes,
                              options.kv_disk_location);
-    product::resolve_speculative_cli_options(options.speculative, draft_tokens_explicit,
-                                             adaptive_draft_explicit, proposal_head_explicit);
+    if (qwen4) {
+        product::resolve_qwen4_speculative_options(options.speculative, spec_explicit,
+            draft_tokens_explicit || adaptive_draft_explicit || proposal_head_explicit);
+    } else {
+        product::resolve_speculative_cli_options(options.speculative, draft_tokens_explicit,
+                                                 adaptive_draft_explicit, proposal_head_explicit);
+    }
     if (options.thinking_token_budget && (!options.enable_thinking || options.raw_output)) {
         throw std::invalid_argument("--thinking-token-budget requires thinking and parsed output");
     }

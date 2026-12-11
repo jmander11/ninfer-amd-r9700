@@ -132,6 +132,7 @@ public:
     [[nodiscard]] QsaLayerRead published_read(const QsaLane& lane, int layer) const;
 
 private:
+    friend class Program;
     friend class QsaLane;
     friend class QsaAppendBatch;
     PagedKVPool pool_;

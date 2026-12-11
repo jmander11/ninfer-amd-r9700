@@ -25,6 +25,9 @@ struct DecodeResult {
     std::array<bool, kMaxLanes> healthy{};
 };
 enum class DecodeExecution { Graph, EagerDiagnostic };
+// Enqueues device consumers of the compact logits before the decode completion wait.
+// Rows with failed QSA results are not licensed for publication.
+using DecodeEpilogue = std::function<void(const Tensor& logits)>;
 
 // Private qualification observer, absent from capture and uninstrumented replay.
 struct DecodeTrace {
@@ -47,9 +50,11 @@ public:
     void clear_decode_graphs(); // startup only, before rebinding a sizing probe's pool
     void prefill_chunk(int lane, std::span<const std::int32_t> tokens, bool retain_tail);
     [[nodiscard]] std::vector<float> score(int lane, std::span<const std::int32_t> tokens,
-                                           const PrefillTrace* trace);
+                                           const PrefillTrace* trace,
+                                           std::span<std::int32_t> argmax = {});
     [[nodiscard]] DecodeResult decode(std::span<const DecodeRow> rows, DecodeExecution execution,
-                                      DecodeTrace* trace = nullptr, int bad_qsa_row = -1);
+                                      DecodeTrace* trace = nullptr, int bad_qsa_row = -1,
+                                      const DecodeEpilogue& epilogue = {});
 
 private:
     struct Chunk {
@@ -65,7 +70,8 @@ private:
     void enqueue_decode(int rows, QsaAppendBatch& append, const ops::QsaAppendPanel& panel,
                         bool* writes_possible = nullptr);
     void run_chunk(int lane, std::span<const std::int32_t> tokens, const PrefillTrace* trace,
-                   bool retain_tail, std::span<const std::int32_t> targets = {}, std::span<float> logprobs = {});
+                   bool retain_tail, std::span<const std::int32_t> targets = {},
+                   std::span<float> logprobs = {}, std::span<std::int32_t> argmax = {});
     void enqueue_layers(Chunk& chunk, int begin_layer, int end_layer, const Tensor& ple_rows,
                         QsaAppendBatch& qsa, const ops::QsaAppendPanel& panel, int max_visible_tokens,
                         int trace_first, const PrefillTrace* trace);
@@ -76,7 +82,8 @@ private:
     void moe(int layer, Chunk& chunk);
     Tensor head(const Tensor& residual, int first, int count);
     void score_chunk(const Tensor& residual, std::span<const std::int32_t> targets,
-                     std::span<float> logprobs, int position, const PrefillTrace* trace);
+                     std::span<float> logprobs, int position, const PrefillTrace* trace,
+                     std::span<std::int32_t> argmax);
     [[nodiscard]] DeviceSpan storage() const noexcept { return {backing_.data(), backing_.size()}; }
     [[nodiscard]] Tensor state_slots(int rows) const;
     void mark(const char* component) const { if (trace_ && trace_->mark) trace_->mark(component, stream_); }

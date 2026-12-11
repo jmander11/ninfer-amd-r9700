@@ -262,11 +262,15 @@ Tensor Program::prefill_chunk(int lane, std::span<const std::int32_t> tokens, bo
     return retain_tail ? tail(lane) : Tensor{};
 }
 std::vector<float> Program::score(int lane, std::span<const std::int32_t> tokens,
-                                  const PrefillTrace* trace) {
-    return forward_.score(lane, tokens, trace);
+                                  const PrefillTrace* trace, std::span<TokenId> argmax) {
+    return forward_.score(lane, tokens, trace, argmax);
 }
-DecodeResult Program::decode(std::span<const DecodeRow> rows) {
-    return forward_.decode(rows, DecodeExecution::Graph);
+runtime::KvGpuPoolSnapshot Program::pool_snapshot() const {
+    const auto& pool = state_.qsa_->pool_;
+    return {pool.page_group_count(), pool.entitled_pages(), pool.mapped_pages(), pool.free_pages()};
+}
+DecodeResult Program::decode(std::span<const DecodeRow> rows, const DecodeEpilogue& epilogue) {
+    return forward_.decode(rows, DecodeExecution::Graph, nullptr, -1, epilogue);
 }
 DecodeResult Program::decode_eager_diagnostic(std::span<const DecodeRow> rows) {
     return forward_.decode(rows, DecodeExecution::EagerDiagnostic);

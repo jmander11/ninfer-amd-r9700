@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ninfer/types.h"
+#include "targets/identity.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -35,6 +36,7 @@ struct Options {
     int device                      = 0;
 
     SpeculativeOptions speculative{.backend = SpeculativeBackend::DFlash};
+    Qwen4Options qwen4;
     bool enable_vision    = false;
     bool use_device_graph = true;
 
@@ -55,7 +57,8 @@ struct Options {
     bool greedy = false;
 };
 
-[[nodiscard]] Options parse_options(int argc, char** argv);
+[[nodiscard]] Options parse_options(int argc, char** argv,
+                                    targets::TargetKind target = targets::TargetKind::Qwen3_8_27B);
 [[nodiscard]] std::string usage_text(const char* argv0);
 
 } // namespace ninfer::cli
