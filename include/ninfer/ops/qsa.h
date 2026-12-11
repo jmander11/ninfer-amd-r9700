@@ -9,6 +9,7 @@ namespace ninfer::ops {
 
 inline constexpr int kQsaHeadDim = 256;
 inline constexpr int kQsaKvHeads = 2;
+inline constexpr int kQsaQueryHeads = 16;
 inline constexpr int kQsaIndexHeadDim = 128;
 inline constexpr int kQsaIndexQueryHeads = 4;
 inline constexpr int kQsaBlockTokens = 4;
@@ -52,6 +53,9 @@ private:
     friend void qsa_index_select(const Tensor&, const Tensor&, const QsaAppendPanel&,
                                  const QsaPagedLayer&, QsaSelectBudget, int, const Tensor&,
                                  const Tensor&, DeviceSpan, hipStream_t);
+    friend void qsa_selected_attention(const Tensor&, const Tensor&, const QsaAppendPanel&,
+                                       const QsaPagedLayer&, QsaSelectBudget, int, const Tensor&,
+                                       const Tensor&, const Tensor&, DeviceSpan, hipStream_t);
     QsaPagedLayer(const PagedKVPool& pool, Fp8KInt4VPagedKVLayerView core, Tensor index_keys,
                   Tensor positions, Tensor block_keys)
         : pool_(&pool), core_(core), index_keys_(index_keys), positions_(positions), block_keys_(block_keys) {}
@@ -192,5 +196,36 @@ void qsa_index_select(const Tensor& index_q, const Tensor& q_norm, const QsaAppe
                       const QsaPagedLayer& layer, QsaSelectBudget budget, int max_visible_tokens,
                       const Tensor& selected_ids, const Tensor& selected_count, DeviceSpan scratch,
                       hipStream_t stream);
+
+/**
+ * Core QSA attention on the pending layer and selection from qsa_index_select.
+ * BF16 raw q and BF16 output are [256,16,W,B], q_norm is BF16 [256] (zero-centered).
+ * Apply RMSNorm (epsilon 1e-6, gamma 1 + q_norm), BF16 cast, then the core FP32
+ * rotate-half RoPE on the first 64 features and BF16 cast, as for K in append.
+ * Heads 0..7 read KV head 0, heads 8..15 read KV head 1. Attend to the selected
+ * complete blocks and incomplete causal tail with scale 1/sqrt(256). At the fourth
+ * slot of a block the query's own key is eligible, not mandatory: it is visible only
+ * if that complete block wins selection. No separate self-key, sink or window.
+ *
+ * Read represented NVFP4 or TQ K/V directly via the lane's page table. With TQ,
+ * rotate the represented Q before its dot and inverse-rotate the reduced V before
+ * rounding the output to BF16. The output is ungated; the caller applies the
+ * sigmoid gate (raw rows of attn_input_proj) to this BF16 result, then projects.
+ * Padded columns and rows with failed status emit exact +0. A malformed selection,
+ * invalid visible address or nonfinite Q sets the pending row status before attention.
+ * A failed row is always rejected, but its diagnostic bits need not report every
+ * defect: other columns may skip validation once the row has failed.
+ * Use the same budget and max_visible_tokens envelope as selection. Inputs and
+ * consumed scratch are disjoint from the pool and writes cannot overlap live inputs.
+ * Scratch is caller-owned, 256-byte aligned. No allocation/readback; graph safe on
+ * the same explicit stream as append and selection.
+ */
+[[nodiscard]] std::size_t qsa_selected_attention_workspace_bytes(int width, int rows,
+                                                                 int max_visible_tokens,
+                                                                 QsaSelectBudget budget);
+void qsa_selected_attention(const Tensor& q, const Tensor& q_norm, const QsaAppendPanel& panel,
+                            const QsaPagedLayer& layer, QsaSelectBudget budget, int max_visible_tokens,
+                            const Tensor& selected_ids, const Tensor& selected_count,
+                            const Tensor& output, DeviceSpan scratch, hipStream_t stream);
 
 } // namespace ninfer::ops

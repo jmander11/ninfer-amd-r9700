@@ -146,7 +146,8 @@ if(NINFER_R9700_KV_VALUE_GROUP STREQUAL "16")
     ops/test_qwen4_qsa_append.cpp
     ${PROJECT_SOURCE_DIR}/src/targets/qwen4/impl/runtime/qsa_state.cpp)
   target_include_directories(ninfer_r9700_qwen4_qsa_append_qual PRIVATE
-    ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR})
+    ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR})
   set_source_files_properties(ops/test_qwen4_qsa_append.cpp PROPERTIES LANGUAGE HIP)
   set_target_properties(ninfer_r9700_qwen4_qsa_append_qual PROPERTIES HIP_ARCHITECTURES gfx1201)
   target_compile_options(ninfer_r9700_qwen4_qsa_append_qual PRIVATE -ffp-contract=off)
@@ -160,6 +161,14 @@ if(NINFER_R9700_KV_VALUE_GROUP STREQUAL "16")
   target_link_libraries(ninfer_r9700_qwen4_qsa_index_qual PRIVATE ninfer_r9700_core hip::host)
   add_test(NAME ninfer_qwen4_qsa_index_plan_test COMMAND ninfer_r9700_qwen4_qsa_index_qual --host-only)
   set_tests_properties(ninfer_qwen4_qsa_index_plan_test PROPERTIES LABELS "host")
+  add_executable(ninfer_r9700_qwen4_qsa_attention_qual ops/test_qwen4_qsa_attention.hip)
+  target_include_directories(ninfer_r9700_qwen4_qsa_attention_qual PRIVATE
+    ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+  set_target_properties(ninfer_r9700_qwen4_qsa_attention_qual PROPERTIES HIP_ARCHITECTURES gfx1201)
+  target_compile_options(ninfer_r9700_qwen4_qsa_attention_qual PRIVATE -ffp-contract=off)
+  target_link_libraries(ninfer_r9700_qwen4_qsa_attention_qual PRIVATE ninfer_r9700_core hip::host)
+  add_test(NAME ninfer_qwen4_qsa_attention_plan_test COMMAND ninfer_r9700_qwen4_qsa_attention_qual --host-only)
+  set_tests_properties(ninfer_qwen4_qsa_attention_plan_test PROPERTIES LABELS "host")
 endif()
 
 ninfer_add_r9700_test(ninfer_qwen4_resident_plan_test
@@ -474,6 +483,7 @@ set(ninfer_r9700_qualifiers
   ninfer_r9700_kv_cache_append_prefix_qual
   ninfer_r9700_qwen4_qsa_append_qual
   ninfer_r9700_qwen4_qsa_index_qual
+  ninfer_r9700_qwen4_qsa_attention_qual
   ninfer_r9700_qwen4_ple_qual
   ninfer_r9700_qwen4_moe_qual
   ninfer_r9700_qwen4_hyper_connection_qual

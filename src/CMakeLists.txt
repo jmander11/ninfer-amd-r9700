@@ -72,6 +72,7 @@ add_library(ninfer_r9700_core STATIC
   ops/r9700/kv/fp8_int4_kv_append.hip
   ops/r9700/qsa/qsa_append.hip
   ops/r9700/qsa/qsa_index.hip
+  ops/r9700/qsa/qsa_attention.hip
   ops/r9700/qsa/qsa_paged_state.cpp
   ops/r9700/kv/fp8_int4_kv_compact.hip
   ops/r9700/kv/tq_rotation.hip

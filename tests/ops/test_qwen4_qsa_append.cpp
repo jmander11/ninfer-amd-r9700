@@ -6,6 +6,7 @@
 #include "ops/nvfp4_kv_oracle.h"
 #include "ops/r9700/kv/fp8_int4_kv_append.h"
 #include "ops/tq_kv_oracle.h"
+#include "tools/r9700/qualification_device_guard.h"
 
 #include <algorithm>
 #include <array>
@@ -333,7 +334,14 @@ public:
         const auto query = select ? work_.alloc(DType::BF16, {kIndex, 4, w, b}) : Tensor{};
         const auto ids = select ? work_.alloc(DType::I32, {selected_capacity, w, b}) : Tensor{};
         const auto counts = select ? work_.alloc(DType::I32, {w, b}) : Tensor{};
-        if (select) HIP_CHECK(hipMemsetAsync(query.data, 0, query.bytes(), stream_));
+        const auto core_query = select ? work_.alloc(DType::BF16, {kCore, qsa::kQsaQueryHeads, w, b}) : Tensor{};
+        const auto attention = select ? work_.alloc(DType::BF16, {kCore, qsa::kQsaQueryHeads, w, b}) : Tensor{};
+        const auto attention_work = select ? work_.alloc_bytes(qsa::qsa_selected_attention_workspace_bytes(
+            w, b, kContext, state::kQsaDefaultSelectBudget)) : DeviceSpan{};
+        if (select) {
+            HIP_CHECK(hipMemsetAsync(query.data, 0, query.bytes(), stream_));
+            HIP_CHECK(hipMemsetAsync(core_query.data, 0, core_query.bytes(), stream_));
+        }
         const auto append_layers = [&](state::QsaAppendBatch& tx) {
             for (int l = 0; l < kLayers; ++l) {
                 tx.append_layer(l, k.slice(3, l * b, b), v.slice(3, l * b, b),
@@ -344,8 +352,13 @@ public:
                 }
                 // On a late layer for eager failures (codec failure is injected at L4),
                 // and inside the graph for graph rounds with permuted live membership.
-                if (select && l == (graph ? 0 : kLayers - 1))
+                if (select && l == (graph ? 0 : kLayers - 1)) {
                     tx.select_layer(l, query, iw, kContext, ids, counts, {});
+                    const auto read = tx.pending_read(l, 0);
+                    require(read.valid_for(stream_), "selected attention lost pending-read authority");
+                    qsa::qsa_selected_attention(core_query, kw, panel, read.layer(), state::kQsaDefaultSelectBudget,
+                                                kContext, ids, counts, attention, attention_work, stream_);
+                }
                 if (graph && l == 0) {
                     for (int r = 0; r < b; ++r) {
                         const auto pending = tx.pending_read(l, r);
@@ -416,9 +429,12 @@ public:
         if (graph) HIP_CHECK(hipMemcpyAsync(actual.data(), probes, b * sizeof(Probe), hipMemcpyDeviceToHost, stream_));
         std::vector<int> selected_counts(select ? w * b : 0);
         std::vector<int> selected_ids(select ? w * b * selected_capacity : 0);
+        constexpr int attention_features = kCore * qsa::kQsaQueryHeads;
+        std::vector<std::uint16_t> attention_output(select ? w * b * attention_features : 0);
         if (select) {
             HIP_CHECK(hipMemcpyAsync(selected_counts.data(), counts.data, counts.bytes(), hipMemcpyDeviceToHost, stream_));
             HIP_CHECK(hipMemcpyAsync(selected_ids.data(), ids.data, ids.bytes(), hipMemcpyDeviceToHost, stream_));
+            HIP_CHECK(hipMemcpyAsync(attention_output.data(), attention.data, attention.bytes(), hipMemcpyDeviceToHost, stream_));
         }
         if (check == RoundCheck::BusyAfterCopy) {
             transaction.wait_results();
@@ -443,6 +459,11 @@ public:
                 const int n = row != invalid_row && row != codec_failure && j < active[row]
                                   ? slot[col] + 1 : 0;
                 require(selected_counts[col] == n, "pending selector saw wrong row, slot or status");
+                const auto features = std::span(attention_output).subspan(col * attention_features, attention_features);
+                require(std::all_of(features.begin(), features.end(), [](auto x) { return std::isfinite(bf16(x)); }),
+                        "pending attention emitted a nonfinite value");
+                require((n == 0) == std::all_of(features.begin(), features.end(), [](auto x) { return x == 0; }),
+                        "pending attention activity did not match the valid selector prefix");
                 for (int i = 0; i < selected_capacity; ++i)
                     require(selected_ids[col * selected_capacity + i] == (i < n ? i : -1),
                             "pending selector listed an incorrect prefix or tail");
@@ -743,6 +764,76 @@ void qualify(KvCacheFormat codec, hipStream_t stream) {
             "abandoning the incomplete round should poison, not publish");
 }
 
+void timing(KvCacheFormat codec, hipStream_t stream) {
+    using enum Fp8KInt4VPlaneLayout;
+    const Fp8KInt4VPagedKVSpec spec{.format = codec, .page_group_count = 1,
+        .logical_page_capacity = 1, .table_rows = 1, .layer_count = 1, .head_dim = kCore,
+        .num_kv_heads = 2, .value_group = 16,
+        .plane_layouts = {TokenFastestHeadMajor, FeatureFastestPageMajor, FeatureFastestPageMajor}};
+    LayoutBuilder builder;
+    const auto layout = plan_paged_kv_pool(builder, {.page_group_count = 1,
+        .logical_page_capacity = 1, .table_rows = 1, .planes = qsa::qsa_paged_plane_specs(spec)});
+    DeviceBuffer storage(builder.finish());
+    PagedKVPool pool({storage.data(), storage.size()}, layout);
+    const auto layer = qsa::bind_qsa_paged_layer(pool, spec, 0);
+    HIP_CHECK(hipMemsetAsync(layer.block_tables().data, 0, layer.block_tables().bytes(), stream));
+    hipEvent_t start, stop;
+    HIP_CHECK(hipEventCreate(&start));
+    HIP_CHECK(hipEventCreate(&stop));
+    for (const int w : {1, 8, 64}) {
+        WorkspaceArena arena(5 * kPage * kCore * sizeof(Core::value_type) + 4096);
+        const auto kv = arena.alloc(DType::BF16, {kCore, 2, w, 1});
+        const auto index = arena.alloc(DType::BF16, {kIndex, w, 1});
+        const auto kw = arena.alloc(DType::BF16, {kCore});
+        const auto iw = arena.alloc(DType::BF16, {kIndex});
+        const auto rep = arena.alloc(DType::BF16, {kCore, 2, w, 1});
+        const qsa::QsaAppendPanel panel{arena.alloc(DType::I32, {w, 1}),
+            arena.alloc(DType::I32, {w, 3, 1}),
+            static_cast<qsa::QsaAppendLane*>(arena.alloc_bytes(sizeof(qsa::QsaAppendLane)).data),
+            static_cast<qsa::QsaAppendResult*>(arena.alloc_bytes(sizeof(qsa::QsaAppendResult)).data)};
+        std::vector<Core> keys(w);
+        std::vector<Index> index_keys(w);
+        std::vector<int> slots(w), positions(w * 3);
+        for (int j = 0; j < w; ++j) {
+            const auto input = token(0, 0, j, 0);
+            keys[j] = input.k;
+            index_keys[j] = input.index;
+            slots[j] = j;
+            for (int a = 0; a < 3; ++a) positions[a * w + j] = input.pos[a];
+        }
+        const qsa::QsaAppendLane lane{0, 0, static_cast<unsigned>(w), 1, 1, 1};
+        const auto upload = [&](void* dst, const void* src, std::size_t bytes) {
+            HIP_CHECK(hipMemcpyAsync(dst, src, bytes, hipMemcpyHostToDevice, stream));
+        };
+        upload(panel.lanes, &lane, sizeof(lane));
+        upload(panel.slots.data, slots.data(), panel.slots.bytes());
+        upload(panel.positions.data, positions.data(), panel.positions.bytes());
+        upload(kv.data, keys.data(), kv.bytes());
+        upload(index.data, index_keys.data(), index.bytes());
+        for (const auto& norm : {kw, iw}) HIP_CHECK(hipMemsetAsync(norm.data, 0, norm.bytes(), stream));
+        qsa::qsa_prepare_append(panel, pool, stream);
+        const auto append = [&] { qsa::qsa_state_append(kv, kv, index, kw, iw, panel, layer, rep, stream); };
+        for (int i = 0; i < 3; ++i) append();
+        std::array<float, 5> samples{};
+        constexpr int repeats = 50;
+        for (auto& ms : samples) {
+            HIP_CHECK(hipEventRecord(start, stream));
+            for (int i = 0; i < repeats; ++i) append();
+            HIP_CHECK(hipEventRecord(stop, stream));
+            HIP_CHECK(hipEventSynchronize(stop));
+            HIP_CHECK(hipEventElapsedTime(&ms, start, stop));
+        }
+        qsa::QsaAppendResult result{};
+        HIP_CHECK(hipMemcpy(&result, panel.results, sizeof(result), hipMemcpyDeviceToHost));
+        require(result.status == 0 && result.count == w, "append timing panel failed");
+        std::sort(samples.begin(), samples.end());
+        std::cout << "codec=" << (codec == KvCacheFormat::Nvfp4 ? "NVFP4" : "TQ-K4-V3")
+                  << " width=" << w << " append_us=" << samples[2] * (1000.F / repeats) << '\n';
+    }
+    HIP_CHECK(hipEventDestroy(stop));
+    HIP_CHECK(hipEventDestroy(start));
+}
+
 void qualify_native_plan() {
     for (const auto [codec, expected] : {std::pair{KvCacheFormat::Nvfp4, 10'192'158'720ULL},
                                         std::pair{KvCacheFormat::TqK4V3, 8'933'867'520ULL}}) {
@@ -762,7 +853,18 @@ int main(int argc, char** argv) {
             std::cout << "QSA native 1,048,576-token payload plans passed\n";
             return 0;
         }
-        require(argc == 1, "usage: ninfer_r9700_qwen4_qsa_append_qual [--host-only]");
+        if (argc == 2 && std::string_view(argv[1]) == "--timing") {
+            auto& guard = r9700_qualification::device_guard();
+            guard.select();
+            hipStream_t stream;
+            HIP_CHECK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+            timing(KvCacheFormat::Nvfp4, stream);
+            timing(KvCacheFormat::TqK4V3, stream);
+            HIP_CHECK(hipStreamDestroy(stream));
+            guard.check("after-QSA-append-timing");
+            return 0;
+        }
+        require(argc == 1, "usage: ninfer_r9700_qwen4_qsa_append_qual [--host-only|--timing]");
         ninfer::DeviceContext device(0);
         qualify(ninfer::KvCacheFormat::Nvfp4, device.stream);
         qualify(ninfer::KvCacheFormat::TqK4V3, device.stream);

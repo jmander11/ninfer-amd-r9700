@@ -169,7 +169,7 @@ The plane layout then maps `(feature-or-group, token_offset, head, physical_page
 
 The layout sweep may instantiate all eight independent plane-order combinations and G16/G32 in qualification tools. Production startup instantiates only one compile-time profile, currently the provisional G16 profile above. After the real model gate, losing groups and layout-dispatch branches must be removed.
 
-### Qwen4 QSA append and index selection (in development)
+### Qwen4 QSA append, index selection, and selected attention (in development)
 
 The Qwen4 port uses ten QSA layers in one pool, with two 256-feature KV heads per layer. Its
 core uses the same NVFP4 or TQ G16 planes and orders described above. Three additional planes per
@@ -229,9 +229,33 @@ query-by-context matrix is needed. `qsa_index_select_workspace_bytes` sizes scra
 call envelope `(W, B, max_visible_tokens, budget)`, not its high-water mark. For example, at `W=16384,
 B=1` the scratch is 100.03 MiB at 262,144 blocks, but 104.06 MiB at 4,112 blocks. A startup arena
 must reserve the maximum across the envelopes actually dispatched. Reserve I32 selected IDs
-(`[4*budget+3,W,B]`, up to 512.19 MiB) and counts (`[W,B]`) separately from scratch. The
-selected-attention consumer and product schedule are later stages; this stage does not enable
-Qwen4 inference.
+(`[4*budget+3,W,B]`, up to 512.19 MiB) and counts (`[W,B]`) separately from scratch.
+
+Selected attention consumes this list and the same pending control, not a dense gather. A query
+at slot `s` sees `floor((s+1)/4)` eligible complete blocks and the unfinished tail through `s`.
+If it closes a block and that block loses selection, the query's own key is not read. Otherwise
+its key is already present in the selected block or tail; there is no second self-key. A device
+prepass checks the list, selected addresses, and query values before any split reads K/V.
+Failed rows and padded columns write exact `+0` and do not permit additional publication.
+The failure decision is deterministic, but diagnostic bits need not report every defect in a
+multiply malformed row: a column can skip checks once another column has failed the row.
+
+Core Q applies the same zero-centered RMSNorm and FP32-angle, first-64-feature RoPE as K in
+append, with BF16 results at both boundaries. Q heads 0–7 read KV head 0 and heads 8–15 read
+KV head 1. Scores use `1/sqrt(256)`. The HIP route uses wave32 WMMA with FP32 online softmax
+and traverses 64 selected ranks per tile. Short panels can split the listed ranks and merge their
+FP32 `(maximum, mass, numerator)` states in ascending split order. NVFP4 decodes stored codes
+and scales into BF16 matrix operands. Its probability operand is also BF16, so a weight such
+as `exp(-18)` survives multiplication by V; the softmax mass remains FP32. TQ rotates Q after
+RoPE, applies each stored K scale to its logit and V scale to its weight, then inverse-rotates
+the FP32 output after the last reduction. The output is BF16 and ungated: the forward schedule multiplies it by the
+sigmoid of the raw `attn_input_proj` gate before the output projection.
+
+`qsa_selected_attention_workspace_bytes` sizes the represented query and split scratch for the
+exact call envelope, excluding the selection list, counts, and output. The compact B1–12 × W1–8
+scratch is below 2 MiB for all budgets; a 16,384-query prefill panel uses 128 MiB and has no split
+scratch. The same arena range can back selection and attention on the ordered stream. The Op is
+graph-capturable, but this contract alone does not enable Qwen4 product inference.
 
 ## 6. Allocation, entitlement, and mapping
 
