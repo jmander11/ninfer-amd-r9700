@@ -105,7 +105,8 @@ using WorkspaceArena = DeviceArena;
 
 class PinnedHostBuffer {
 public:
-    explicit PinnedHostBuffer(std::size_t size_bytes, std::size_t alignment = 256);
+    explicit PinnedHostBuffer(std::size_t size_bytes, std::size_t alignment = 256,
+                              unsigned int flags = hipHostMallocDefault);
     ~PinnedHostBuffer();
     PinnedHostBuffer(const PinnedHostBuffer&)            = delete;
     PinnedHostBuffer& operator=(const PinnedHostBuffer&) = delete;

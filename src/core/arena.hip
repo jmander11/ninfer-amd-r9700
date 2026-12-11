@@ -246,7 +246,8 @@ DeviceArena::Scope DeviceArena::scope() noexcept { return Scope(*this); }
 
 void DeviceArena::reset() noexcept { offset_ = 0; }
 
-PinnedHostBuffer::PinnedHostBuffer(std::size_t size_bytes, std::size_t alignment) {
+PinnedHostBuffer::PinnedHostBuffer(std::size_t size_bytes, std::size_t alignment,
+                                   unsigned int flags) {
     if (size_bytes == 0) { throw std::invalid_argument("PinnedHostBuffer size must be nonzero"); }
     if (alignment == 0 || (alignment & (alignment - 1)) != 0) {
         throw std::invalid_argument("PinnedHostBuffer alignment must be a power of two");
@@ -257,7 +258,7 @@ PinnedHostBuffer::PinnedHostBuffer(std::size_t size_bytes, std::size_t alignment
 
     require_pinned_capacity(size_bytes + alignment - 1);
     void* ptr            = nullptr;
-    const hipError_t err = hipHostMalloc(&ptr, size_bytes + alignment - 1);
+    const hipError_t err = hipHostMalloc(&ptr, size_bytes + alignment - 1, flags);
     if (err != hipSuccess) {
         if (err == hipErrorMemoryAllocation) {
             const hipError_t pending = hipGetLastError();

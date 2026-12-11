@@ -117,6 +117,17 @@ ninfer_add_r9700_test(ninfer_r9700_a8q4_scalar_base_bounds_test
   LIBRARIES ninfer_r9700_core)
 set_tests_properties(ninfer_r9700_a8q4_scalar_base_bounds_test PROPERTIES LABELS "host")
 
+ninfer_add_r9700_test(ninfer_qwen4_resident_plan_test
+  SOURCES targets/qwen4_35b_a3b/test_resident_plan.cpp
+  LIBRARIES ninfer_qwen4_resident_experts)
+target_link_options(ninfer_qwen4_resident_plan_test PRIVATE -Wl,--wrap=pread)
+set_tests_properties(ninfer_qwen4_resident_plan_test PROPERTIES LABELS "host" TIMEOUT 30)
+ninfer_add_r9700_test(ninfer_qwen4_resident_real_test
+  SOURCES targets/qwen4_35b_a3b/test_resident_real.hip
+  LIBRARIES ninfer_qwen4_resident_experts ninfer_qwen4_35b_a3b_bindings)
+set_tests_properties(ninfer_qwen4_resident_real_test PROPERTIES
+  LABELS "r9700" RESOURCE_LOCK r9700_device SKIP_RETURN_CODE 77 TIMEOUT 180)
+
 ninfer_add_r9700_test(ninfer_r9700_fp8_activation_contract_test
   SOURCES test_r9700_fp8_activation_contract.cpp
   LIBRARIES ninfer_r9700_core)
