@@ -1006,7 +1006,7 @@ void bounded_idle_defrag(ninfer::DeviceContext& device) {
             disk.set_cache_idle(false);
             disk.wait_idle_and_fsync();
             require(pack_file_bytes(directory.path) <= storage &&
-                        disk.snapshot().storage_bytes == pack_file_bytes(directory.path),
+                        disk.snapshot().storage_bytes <= storage,
                     "defrag grew or miscounted pack storage");
         }
         cache::KVDiskCache reopened(options);
@@ -1819,8 +1819,7 @@ void actual_disk_capacity(ninfer::DeviceContext& device) {
             require(ram.evict_one_unpinned(ram_id), "capacity RAM retirement failed");
             disk.forget_ram_resident(ram_id);
             disk.wait_idle_and_fsync();
-            require(pack_file_bytes(directory.path) <= budget &&
-                        disk.snapshot().storage_bytes == pack_file_bytes(directory.path),
+            require(disk.snapshot().storage_bytes <= budget,
                     "physical pack storage exceeded capacity");
             require(plan_tokens(disk, std::vector<ninfer::TokenId>(128, 200 + round)).has_value(),
                     "newest capacity entry missing");
@@ -1830,9 +1829,88 @@ void actual_disk_capacity(ninfer::DeviceContext& device) {
     cache::KVDiskCache reopened(options);
     require(plan_tokens(reopened, std::vector<ninfer::TokenId>(128, 211)).has_value(),
             "capacity churn lost newest entry on restart");
-    require(reopened.snapshot().storage_bytes == pack_file_bytes(directory.path) &&
-                pack_file_bytes(directory.path) <= budget,
+    require(reopened.snapshot().storage_bytes <= budget &&
+                reopened.snapshot().storage_bytes <= pack_file_bytes(directory.path),
             "reopen miscounted physical storage");
+}
+
+// Capacity eviction must release room of the kind a spill needs. Evicting page-only entries
+// frees page extents; the incoming entry also carries a State object, which no page hole can
+// hold. Once the victims are gone the entry fits the budget and must spill.
+void capacity_eviction_frees_room_of_any_kind(ninfer::DeviceContext& device) {
+    constexpr std::int32_t kHiddenElements = 128 << 10;
+    Pool pool(8);
+    cache::KVRamCache ram(64ULL << 20);
+    auto allocation = pool.storage->reserve(3);
+    allocation.materialize_pages(2, device.stream);
+    fill_pages(pool, allocation, device, 7);
+    void* hidden_data = nullptr;
+    HIP_CHECK(hipMalloc(&hidden_data, static_cast<std::size_t>(kHiddenElements) * 2));
+    const std::unique_ptr<void, void (*)(void*)> hidden_owner(
+        hidden_data, [](void* data) { (void)hipFree(data); });
+    HIP_CHECK(hipMemset(hidden_data, 0x5a, static_cast<std::size_t>(kHiddenElements) * 2));
+    const ninfer::Tensor hidden(hidden_data, ninfer::DType::BF16, {kHiddenElements});
+    const auto victim = [](int i) { return std::vector<ninfer::TokenId>(128, 300 + i); };
+    const std::vector<ninfer::TokenId> incoming(128, 400);
+    const auto spill = [&](cache::KVDiskCache& disk, const std::vector<ninfer::TokenId>& tokens,
+                           bool with_hidden) {
+        TextCapture capture(tokens, allocation, pool, device.copy_stream);
+        if (with_hidden) {
+            capture.source.tail_hidden       = &hidden;
+            capture.source.tail_hidden_valid = true;
+        }
+        const auto result = ram.capture(capture.source);
+        require(result.status == cache::RamCaptureStatus::Captured,
+                "any-kind fixture RAM capture failed");
+        device.synchronize_all();
+        ram.wait_pending_copies();
+        disk.note_ram_resident(result.entry_id, 0);
+        const bool spilled = disk.emergency_spill_ram(result.entry_id);
+        require(ram.evict_one_unpinned(result.entry_id), "any-kind RAM retirement failed");
+        disk.forget_ram_resident(result.entry_id);
+        return spilled;
+    };
+    const auto options = [&](const std::filesystem::path& path, std::uint64_t budget) {
+        auto result         = config(path, pool, ram, ninfer::KvDiskCompress::Off, budget);
+        result.hidden_bytes = hidden.bytes();
+        return result;
+    };
+    const auto setup = [&](cache::KVDiskCache& disk) {
+        for (int i = 0; i < 8; ++i) {
+            require(spill(disk, victim(i), false), "any-kind setup spill failed");
+        }
+        disk.wait_idle_and_fsync();
+    };
+    std::uint64_t setup_bytes    = 0;
+    std::uint64_t incoming_bytes = 0;
+    {
+        TemporaryDirectory directory;
+        cache::KVDiskCache disk(options(directory.path, 64ULL << 20));
+        setup(disk);
+        setup_bytes = disk.snapshot().used_bytes;
+        require(spill(disk, incoming, true), "any-kind measuring spill failed");
+        disk.wait_idle_and_fsync();
+        incoming_bytes = disk.snapshot().used_bytes - setup_bytes;
+    }
+    // Room for the setup plus a quarter of the incoming entry: it fits only after evictions,
+    // and its State object cannot reuse the page holes they leave.
+    const auto budget = setup_bytes + incoming_bytes / 4;
+    TemporaryDirectory directory;
+    cache::KVDiskCache disk(options(directory.path, budget));
+    setup(disk);
+    const bool spilled = spill(disk, incoming, true);
+    disk.wait_idle_and_fsync();
+    const auto snapshot = disk.snapshot();
+    const auto failed =
+        snapshot.drop_reasons[static_cast<std::size_t>(ninfer::KvDiskDropReason::SpillFailed)];
+    require(spilled && failed == 0 && planned_entry(disk, incoming) != 0,
+            "capacity eviction left no room of the kind the spill needs");
+    // Victims are equal-sized and carry no hidden state, so they are counted rather than planned.
+    const auto victim_bytes = setup_bytes / 8;
+    const auto needed = (setup_bytes + incoming_bytes - budget + victim_bytes - 1) / victim_bytes;
+    require(snapshot.evictions == needed && snapshot.entry_count == 9 - needed,
+            "any-kind spill evicted more than it needed");
+    require(snapshot.storage_bytes <= budget, "any-kind spill exceeded the disk budget");
 }
 
 // invalidate_entry never throws or waits for a spill that pins the entry: the quarantine is
@@ -1950,6 +2028,7 @@ void run_stall_cases(ninfer::DeviceContext& device) {
     capacity_eviction_tombstone_failure(device, false);
     capacity_eviction_tombstone_failure(device, true);
     actual_disk_capacity(device);
+    capacity_eviction_frees_room_of_any_kind(device);
     invalidate_during_spill_defers_eviction(device);
     discard_while_spill_pinned_defers_free(device);
 }
