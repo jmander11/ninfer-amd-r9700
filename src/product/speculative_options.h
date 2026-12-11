@@ -62,13 +62,23 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
     throw std::invalid_argument("invalid speculative backend");
 }
 
-// Resolve Qwen4 before applying the Qwen3.8 product defaults. S9b never selects a companion.
+// Qwen4 remains off unless explicitly enabled; only the full head and fixed K are admitted.
 inline void resolve_qwen4_speculative_options(SpeculativeOptions& options, bool backend_explicit,
-                                              bool draft_options_explicit) {
-    if ((backend_explicit && options.backend != SpeculativeBackend::None) ||
-        draft_options_explicit || options.dflash_verify_width != 0 ||
-        options.dflash_p_less_draft_temperature) {
-        throw std::invalid_argument("speculative decoding is not enabled for Qwen4; use --spec none");
+                                              bool draft_tokens_explicit, bool adaptive_explicit,
+                                              bool head_explicit) {
+    if (!backend_explicit) options.backend = SpeculativeBackend::None;
+    if (options.backend == SpeculativeBackend::DFlash) {
+        if (!draft_tokens_explicit) options.draft_tokens = kMaximumDFlashDraftTokens;
+        if (options.draft_tokens > kMaximumDFlashDraftTokens || options.adaptive_draft ||
+            (head_explicit && options.proposal_head != ProposalHead::Full) || options.dflash_verify_width) {
+            throw std::invalid_argument("Qwen4 DFlash requires fixed --draft-tokens 0..7 and the full head");
+        }
+        options.proposal_head = ProposalHead::Full;
+        return;
+    }
+    if (options.backend != SpeculativeBackend::None || draft_tokens_explicit || adaptive_explicit ||
+        head_explicit || options.dflash_verify_width || options.dflash_p_less_draft_temperature) {
+        throw std::invalid_argument("Qwen4 draft options require --spec dflash; MTP is not supported");
     }
     options = {};
 }

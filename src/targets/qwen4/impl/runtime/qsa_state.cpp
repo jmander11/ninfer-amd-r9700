@@ -391,6 +391,14 @@ void QsaAppendBatch::wait_results() const {
     check_hip(hipEventSynchronize(cache_.results_done_), "wait for QSA results");
 }
 
+bool QsaAppendBatch::row_complete(std::size_t row) const {
+    if (closed_ || !copying_ || row >= rows_) throw std::logic_error("QSA row has no result");
+    const auto& m = members_[row];
+    const auto [count, status, completed_round] = work_.host_results[row];
+    return mapping_matches(m) && completed_round == round_id_ && status == 0 &&
+           count == static_cast<int>(m.limit);
+}
+
 void QsaAppendBatch::finish(std::span<const std::uint32_t> accept) {
     if (closed_ || !copying_ || accept.size() != rows_)
         throw std::logic_error("QSA append cannot resolve without one result and decision per row");

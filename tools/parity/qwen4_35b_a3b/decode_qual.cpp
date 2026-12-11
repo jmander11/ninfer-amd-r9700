@@ -1,11 +1,14 @@
 #include "core/device.h"
+#include "ninfer/ops/argmax.h"
 #include "ninfer/ops/sampling.h"
 #include "targets/qwen4/impl/runtime/program.h"
+#include "targets/qwen4/impl/runtime/speculation.h"
 #include "targets/qwen4_35b_a3b/impl/load/binder.h"
 
 #include <ninfer/targets/qwen3/prepared_prompt.h>
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -57,7 +60,8 @@ public:
             copy(s.gdn_.conv_slot(l, lane));
             copy(s.gdn_.recurrent_slot(l, lane));
         }
-        copy(s.ple_history_.slice(2, lane, 1));
+        const int ple = program.forward_.spec_ ? program.feeder_.committed_conv_slot(lane) : lane;
+        copy(s.ple_history_.slice(2, ple, 1));
         copy(s.tail(lane));
         const auto pages = pages_for_tokens(frontier);
         std::memset(out + pages * page_bytes, 0, (2 - pages) * page_bytes);
@@ -89,6 +93,68 @@ public:
             }
             ++index;
         }
+    }
+    static void mean_tap_prefill(Program& program, std::span<const TokenId> ids) {
+        auto& f = program.forward_;
+        const int count = ids.size();
+        if (!f.spec_ || count > kDflashWindow) throw std::invalid_argument("invalid tap control extent");
+        PinnedHostBuffer residual(static_cast<std::size_t>(count) * kHidden * 4 * sizeof(std::uint16_t));
+        PinnedHostBuffer features(static_cast<std::size_t>(count) * kDflashFeatures * sizeof(std::uint16_t));
+        auto* source = static_cast<std::uint16_t*>(residual.data());
+        auto* mean = static_cast<std::uint16_t*>(features.data());
+        const PrefillTrace trace{.after_layer = [&](int layer, const Tensor& x, int, hipStream_t stream) {
+            const auto it = std::ranges::find(kDflashFeatureLayers, layer);
+            if (it != kDflashFeatureLayers.end()) {
+                HIP_CHECK(hipMemcpyAsync(source, x.data, x.bytes(), hipMemcpyDeviceToHost, stream));
+                HIP_CHECK(hipStreamSynchronize(stream));
+                const int tap = static_cast<int>(it - kDflashFeatureLayers.begin());
+                for (int t = 0; t < count; ++t) {
+                    for (int h = 0; h < kHidden; ++h) {
+                        float sum = 0;
+                        for (int s = 0; s < 4; ++s) {
+                            sum += std::bit_cast<float>(std::uint32_t(source[(t * 4 + s) * kHidden + h]) << 16);
+                        }
+                        const auto word = std::bit_cast<std::uint32_t>(sum * 0.25F);
+                        mean[t * kDflashFeatures + tap * kHidden + h] = (word + 0x7fff + ((word >> 16) & 1)) >> 16;
+                    }
+                }
+            }
+            if (layer == kLayers - 1) {
+                const auto taps = f.spec_->feature_panel(count);
+                HIP_CHECK(hipMemcpyAsync(taps.data, mean, taps.bytes(), hipMemcpyHostToDevice, stream));
+            }
+        }};
+        f.run_chunk(0, ids, &trace, true);
+    }
+    static Tensor verify_logits(Program& p, int width, int rows) {
+        auto& f = p.forward_;
+        return f.layout_.logits.bind(f.storage()).slice(1, 0, width * rows);
+    }
+    static void append_control_taps(Program& p, int source_column, int lane, int first, int count) {
+        auto& f = p.forward_;
+        auto& s = *f.spec_;
+        // Read the committed input columns directly from the verify tap panel. Bypass both
+        // the pending-tap save/compaction and its position/lane ingress construction.
+        const auto features = s.layout.taps.bind(s.storage()).slice(1, source_column, count)
+                                  .view({kDflashFeatures, count, 1});
+        std::array<int, kDflashWidth> host_pos{};
+        std::iota(host_pos.begin(), host_pos.end(), first);
+        DeviceArena operands(768);
+        auto positions = operands.alloc(DType::I32, {count, 1});
+        auto counts = operands.alloc(DType::I32, {1});
+        auto lanes = operands.alloc(DType::I32, {1});
+        HIP_CHECK(hipMemcpyAsync(positions.data, host_pos.data(), positions.bytes(), hipMemcpyHostToDevice, f.stream_));
+        HIP_CHECK(hipMemcpyAsync(counts.data, &count, counts.bytes(), hipMemcpyHostToDevice, f.stream_));
+        HIP_CHECK(hipMemcpyAsync(lanes.data, &lane, lanes.bytes(), hipMemcpyHostToDevice, f.stream_));
+        s.drafter->append(features, positions, counts, lanes);
+        HIP_CHECK(hipStreamSynchronize(f.stream_));
+    }
+    static void set_pending_taps(Program& p, int lane, int count) { p.state_.members_[lane].draft_pending = count; }
+    static void score_a16(Program& p, int lane, std::span<const TokenId> ids, const PrefillTrace& trace) {
+        auto& f = p.forward_;
+        const auto profile = std::exchange(f.profile_, ops::MoeActivationProfile::A16);
+        (void)f.score(lane, ids, &trace);
+        f.profile_ = profile;
     }
     static constexpr std::size_t page_bytes = 9720 * kPagedKVPageSize;
     static constexpr std::size_t bytes = kGdnLayers *
@@ -148,7 +214,6 @@ void report(q::Program& program, ninfer::DeviceContext& device) {
               << " sampler=" << m.startup.sampler_bytes
               << " dflash_state=" << m.startup.dflash_state_bytes
               << " dflash_workspace=" << m.startup.dflash_workspace_bytes
-              << " dflash_graphs=" << m.startup.dflash_graph_bytes
               << " ram_registration=" << m.startup.ram_registration_bytes
               << " disk_staging=" << m.startup.disk_staging_bytes
               << " tier_host=" << m.startup.tier_host_bytes
@@ -505,22 +570,330 @@ void generate(q::Program& program, const q3::Frontend& frontend, ninfer::DeviceC
     }
     throw std::runtime_error("generation missed EOS");
 }
+int tail_argmax(Tensor tail, hipStream_t stream) {
+    ninfer::DeviceArena buf(256);
+    auto token = buf.alloc(ninfer::DType::I32, {1});
+    ninfer::ops::argmax(tail, token, q::kTokenDomain, stream);
+    int host;
+    HIP_CHECK(hipMemcpyAsync(&host, token.data, sizeof(host), hipMemcpyDeviceToHost, stream));
+    HIP_CHECK(hipStreamSynchronize(stream));
+    return host;
+}
+
+void tap_gate(q::Program& program, hipStream_t stream, const fs::path& root) {
+    using Access = q::ProgramParityAccess;
+    int next_total = 0, mean_total = 0, trials = 0;
+    for (const char* name : {"prose", "code", "chat"}) {
+        const auto ids = load_ids(root / (std::string(name) + ".i32"));
+        int sums[2]{};
+        int n = 0;
+        for (const int f : {96, 127, 191, 255, 383, 479}) {
+            if (f >= static_cast<int>(ids.size())) continue;
+            for (int mean = 0; mean < 2; ++mean) {
+                program.open(0, f + 8);
+                const auto prefix = std::span(ids).first(f);
+                if (mean) Access::mean_tap_prefill(program, prefix);
+                else static_cast<void>(program.prefill_chunk(0, prefix));
+                const std::array rows{q::SpecRow{0, tail_argmax(program.tail(0), stream), 8, {}}};
+                const auto result = program.speculate(rows);
+                require(result.counts[0] >= 1, "tap gate verify failed");
+                sums[mean] += result.accepted[0];
+                constexpr std::array<std::uint32_t, 1> discard{0};
+                program.resolve_speculation(discard);
+                program.close(0);
+            }
+            ++n;
+        }
+        next_total += sums[0]; mean_total += sums[1]; trials += n;
+        std::cout << "tap-gate " << name << " contexts=" << n << " next=" << double(sums[0]) / n
+                  << " stream_mean=" << double(sums[1]) / n << '\n';
+    }
+    std::cout << "tap-gate total contexts=" << trials << " next=" << double(next_total) / trials
+              << " stream_mean=" << double(mean_total) / trials << '\n';
+    require(next_total > mean_total, "next-mixer taps did not beat the stream-mean negative control");
+}
+
+void fold_state(q::Program& program, hipStream_t stream, Ids ids, const fs::path& dir, bool dflash) {
+    using Access = q::ProgramParityAccess;
+    fs::create_directories(dir);
+    ninfer::PinnedHostBuffer before(Access::bytes), after(Access::bytes);
+    int prefix = 0, anchor = -1;
+    std::vector<int> inputs, outputs;
+    if (dflash) {
+        // Try frontiers around a page boundary; choose by licensed depth, never by state error.
+        for (int pos : {63, 62, 61, 60, 64, 65, 66, 67, 68, 70, 72, 56}) {
+            program.open(0, pos + 16);
+            static_cast<void>(program.prefill_chunk(0, ids.first(pos)));
+            Access::read_state(program, 0, before);
+            anchor = tail_argmax(program.tail(0), stream);
+            const std::array rows{q::SpecRow{0, anchor, 8, {}}};
+            const auto first = program.speculate(rows);
+            if (first.counts[0] >= 3) {
+                prefix = pos;
+                inputs.assign(first.verified_inputs.begin(), first.verified_inputs.end());
+                outputs.assign(first.tokens.begin(), first.tokens.end());
+            }
+            constexpr std::array<std::uint32_t, 1> discard{0};
+            program.resolve_speculation(discard);
+            if (prefix) break;
+            program.close(0);
+        }
+        require(prefix != 0, "fold panel requires at least two accepted drafts");
+        Access::read_state(program, 0, after);
+        require(program.position(0) == prefix && !std::memcmp(before.data(), after.data(), Access::bytes),
+                "zero prefix changed committed model state");
+        const std::array rows{q::SpecRow{0, anchor, 8, {}}};
+        const auto replay = program.speculate(rows);
+        require(std::ranges::equal(replay.tokens, outputs) && std::ranges::equal(replay.verified_inputs, inputs),
+                "zero commit changed the retry's drafter/target result");
+        // Keep the anchor and one matched draft; the remainder is unlicensed for publication.
+        constexpr std::array<std::uint32_t, 1> partial{2};
+        program.resolve_speculation(partial);
+        require(program.position(0) == prefix + 2, "partial speculative frontier mismatch");
+        const std::array fixture{prefix, inputs[0], inputs[1], outputs[1]};
+        std::ofstream(dir / "prefix.i32", std::ios::binary)
+            .write(reinterpret_cast<const char*>(fixture.data()), sizeof(fixture));
+        Dump(dir / "verify-logits.bf16").append(program.tail(0), stream);
+        Access::read_state(program, 0, after);
+        std::ofstream(dir / "verify-state.bin", std::ios::binary)
+            .write(static_cast<const char*>(after.data()), Access::bytes);
+        const std::array next{q::SpecRow{0, outputs[1], 8, {}}};
+        const auto continued = program.speculate(next);
+        require(continued.extents[0] == 7 && continued.counts[0] >= 1, "positive-extent retry setup failed");
+        const std::vector proposal(continued.verified_inputs.begin(), continued.verified_inputs.end());
+        const int output = continued.tokens[0];
+        constexpr std::array<std::uint32_t, 1> discard{0}, one{1};
+        program.resolve_speculation(discard); // now the previous prefix had pending ring features
+        constexpr int words = (q::kTokenDomain + 31) / 32;
+        std::vector<std::uint32_t> bits(words);
+        constexpr int forced = 41;
+        bits[forced / 32] = 1U << (forced % 32);
+        ninfer::DeviceArena masks(words * sizeof(std::uint32_t));
+        auto mask = masks.alloc(ninfer::DType::I32, {words});
+        HIP_CHECK(hipMemcpy(mask.data, bits.data(), mask.bytes(), hipMemcpyHostToDevice));
+        const std::array masked{q::SpecRow{0, outputs[1], 8,
+            {.allowed_token_words = static_cast<const std::uint32_t*>(mask.data)}}};
+        const auto root = program.speculate(masked);
+        require(root.extents[0] == 0 && root.counts[0] == 1 && root.tokens[0] == forced,
+                "one-shot bitset licensed more than the root or selected an ineligible token");
+        program.resolve_speculation(discard);
+        const auto retry = program.speculate(next);
+        require(retry.extents[0] == 7 && retry.tokens[0] == output &&
+                std::ranges::equal(retry.verified_inputs, proposal), "pending-tap retry changed the proposal");
+        program.resolve_speculation(one);
+        std::cout << "verify prefix=" << prefix << " next=" << outputs[1] << " continued=" << output << '\n';
+    } else {
+        const auto fixture = load_ids(dir / "prefix.i32");
+        require(fixture.size() == 4, "eager requires fold-dflash's forced-input fixture");
+        prefix = fixture[0];
+        program.open(0, prefix + 16);
+        static_cast<void>(program.prefill_chunk(0, ids.first(prefix)));
+        require(tail_argmax(program.tail(0), stream) == fixture[1], "fold anchor mismatch");
+        for (const auto input : std::span(fixture).subspan(1, 2)) {
+            const q::DecodeRow row{0, input};
+            check_rows(program.decode_eager_diagnostic({&row, 1}), 1);
+        }
+        Dump(dir / "eager-logits.bf16").append(program.tail(0), stream);
+        Access::read_state(program, 0, after);
+        std::ofstream(dir / "eager-state.bin", std::ios::binary)
+            .write(static_cast<const char*>(after.data()), Access::bytes);
+        const q::DecodeRow next{0, fixture[3]};
+        const auto next_argmax = tail_argmax(program.tail(0), stream);
+        check_rows(program.decode_eager_diagnostic({&next, 1}), 1);
+        std::cout << "eager prefix=" << prefix << " next=" << next_argmax
+                  << " continued=" << tail_argmax(program.tail(0), stream) << '\n';
+    }
+    program.close(0);
+}
+
+void ring_wrap(q::Program& program, hipStream_t stream, const fs::path& root) {
+    using Access = q::ProgramParityAccess;
+    constexpr int w = q::kDflashWidth;
+    constexpr std::array<int, 4> history{0, 1, 0, 1};
+    const std::array sequences{load_ids(root / "code.i32"), load_ids(root / "prose.i32")};
+    const auto input = [&](int h, int pos) { return sequences[h][pos % sequences[h].size()]; };
+    for (int lane = 0; lane < 4; ++lane) {
+        program.open(lane, q::kDflashWindow + 64);
+        std::vector<int> prefix(q::kDflashWindow + 2 * history[lane]);
+        for (int pos = 0; pos < static_cast<int>(prefix.size()); ++pos) prefix[pos] = input(history[lane], pos);
+        const int chunk = program.prefill_chunk_limit();
+        for (int pos = 0; pos < static_cast<int>(prefix.size()); pos += chunk) {
+            const auto part = std::span(prefix).subspan(pos, std::min(chunk, static_cast<int>(prefix.size()) - pos));
+            static_cast<void>(program.prefill_chunk(lane, part));
+        }
+    }
+    constexpr std::array<std::uint32_t, 4> discard{};
+    constexpr std::array<std::uint32_t, 2> discard_next{};
+    std::array<std::uint32_t, 4> partial{};
+    std::array<int, 4> next{};
+    for (int step = 0; step != 32; ++step) {
+        std::array<q::SpecRow, 4> rows{};
+        for (int lane = 0; lane < 4; ++lane) rows[lane] = {lane, tail_argmax(program.tail(lane), stream), w, {}};
+        const auto attempt = program.speculate(rows);
+        require(attempt.extents[0] == w - 1 && attempt.extents[1] == w - 1 &&
+            std::ranges::equal(attempt.verified_inputs.first(2 * w), attempt.verified_inputs.last(2 * w)),
+            "ring wrap mirror lanes did not start with identical proposals");
+        // Use unequal strict prefixes so confusing compact-lane ownership is observable.
+        if (attempt.counts[0] > 1 && attempt.counts[1] > 2 && attempt.counts[2] > 1 && attempt.counts[3] > 2) {
+            partial = {1, 2, 1, 2};
+            for (int row = 0; row < 4; ++row) next[row] = attempt.tokens[row * w + partial[row] - 1];
+            require(next[0] == next[2] && next[1] == next[3], "ring wrap mirror anchors disagreed");
+            for (int row : {2, 3}) Access::append_control_taps(program, row * w, row, program.position(row), partial[row]);
+            program.resolve_speculation(partial);
+            for (int row : {2, 3}) Access::set_pending_taps(program, row, 0);
+            break;
+        }
+        program.resolve_speculation(discard);
+        for (int lane = 0; lane < 4; ++lane) {
+            const int forced = input(history[lane], program.position(lane));
+            static_cast<void>(program.prefill_chunk(lane, {&forced, 1}));
+        }
+    }
+    require(partial[0] != 0, "ring wrap fixture found no unequal strict accepted prefixes");
+    const ninfer::ops::SamplingConfig sampling{.temperature = 1.0F, .p_less = 1, .draft_temperature = 0.7F, .seed = 1729};
+    const std::array actual_rows{q::SpecRow{1, next[1], w, sampling}, q::SpecRow{0, next[0], w, sampling}};
+    // A stale ring uses the exact same anchor and frontier. Show that skipping the
+    // append would actually change this test's observable selector probabilities.
+    for (int row : {0, 1}) Access::set_pending_taps(program, row, 0);
+    const auto stale = program.speculate(actual_rows);
+    const std::vector stale_q(stale.proposal_q.begin(), stale.proposal_q.end());
+    program.resolve_speculation(discard_next);
+    for (int row : {0, 1}) Access::set_pending_taps(program, row, partial[row]);
+    const auto actual = program.speculate(actual_rows);
+    require(std::ranges::all_of(actual.extents, [](int n) { return n == w - 1; }), "ring test needs positive extents");
+    const std::vector actual_ids(actual.verified_inputs.begin(), actual.verified_inputs.end());
+    const std::vector actual_q(actual.proposal_q.begin(), actual.proposal_q.end());
+    const auto q_stride = actual_q.size() / 2;
+    require(q_stride == (w - 1) * 16 && !std::ranges::equal(std::span(actual_q).first(q_stride),
+            std::span(actual_q).last(q_stride)), "ring histories did not generate distinct proposals");
+    float stale_delta = std::numeric_limits<float>::infinity();
+    for (int row = 0; row < 2; ++row) {
+        float row_delta = 0;
+        for (std::size_t j = 0; j < q_stride; ++j)
+            row_delta = std::max(row_delta, std::abs(actual_q[row * q_stride + j] - stale_q[row * q_stride + j]));
+        stale_delta = std::min(stale_delta, row_delta);
+    }
+    require(stale_delta > 1e-5F, "ring wrap fixture is insensitive to an omitted append");
+    program.resolve_speculation(discard_next);
+    const std::array controls{q::SpecRow{2, next[2], w, sampling}, q::SpecRow{3, next[3], w, sampling}};
+    const auto control = program.speculate(controls);
+    require(std::ranges::all_of(control.extents, [](int n) { return n == w - 1; }), "ring control needs positive extents");
+    float max_delta = 0;
+    for (int i = 0; i < 2; ++i) {
+        require(std::ranges::equal(std::span(actual_ids).subspan((1 - i) * w, w),
+                control.verified_inputs.subspan(i * w, w)), "committed ring proposal IDs differ from direct append");
+        for (std::size_t j = 0; j < q_stride; ++j)
+            max_delta = std::max(max_delta, std::abs(actual_q[(1 - i) * q_stride + j] - control.proposal_q[i * q_stride + j]));
+    }
+    require(max_delta < 1e-5F, "committed selector probabilities differ from direct ring append");
+    program.resolve_speculation(discard_next);
+    // The retry has no pending features left. Its previously committed ring must be unchanged.
+    const auto retry = program.speculate(actual_rows);
+    require(std::ranges::equal(retry.verified_inputs, actual_ids) && std::ranges::equal(retry.proposal_q, actual_q),
+            "discard changed the wrapped ring's positive-extent retry");
+    program.resolve_speculation(discard_next);
+    std::cout << "wrapped ring frontiers=" << program.position(0) << ',' << program.position(1)
+              << " commits=1,2 extents=7,7 proposal_q_max_delta=" << max_delta
+              << " stale_min_row_max_delta=" << stale_delta << '\n';
+    for (int lane = 0; lane < 4; ++lane) program.close(lane);
+}
+
+void verify_floor(q::Program& program, hipStream_t stream, const fs::path& root,
+                  const fs::path& out, int w, bool packed) {
+    fs::create_directories(out);
+    const std::array inputs{load_ids(root / "prose.i32"), load_ids(root / "code.i32"), load_ids(root / "chat.i32")};
+    for (int panel = 0; panel < 3; ++panel) {
+        const std::string tag = "w" + std::to_string(w) + "-p" + std::to_string(panel);
+        const auto file = out / (tag + ".i32");
+        const auto prefix = [&](int row) {
+            return std::span(inputs[(panel + row) % inputs.size()]).first(63 + 64 * panel + row * 31);
+        };
+        const auto start = [&](int lane, int row) {
+            program.open(lane, 384);
+            return program.prefill_chunk(lane, prefix(row));
+        };
+        if (packed) {
+            // The verifier's actual pending draft chain is the teacher-forced input to
+            // the independent ordinary runs, including columns beyond its greedy walk.
+            std::array<q::SpecRow, 2> rows{};
+            for (int row = 0; row < 2; ++row) rows[row] = {1 - row, tail_argmax(start(1 - row, row), stream),
+                                                         static_cast<std::uint32_t>(w), {}};
+            const auto result = program.speculate(rows);
+            require(std::ranges::all_of(result.errors, [](const auto& e) { return !e; }) &&
+                    std::ranges::all_of(result.extents, [&](int extent) { return extent == w - 1; }),
+                    "packed floor fixture did not verify every column");
+            std::ofstream forced(file, std::ios::binary);
+            forced.exceptions(std::ios::badbit | std::ios::failbit);
+            forced.write(reinterpret_cast<const char*>(result.verified_inputs.data()), result.verified_inputs.size_bytes());
+            Dump dump(out / (tag + "-packed.bf16"));
+            dump.append(q::ProgramParityAccess::verify_logits(program, w, 2), stream);
+            program.resolve_speculation(std::array<std::uint32_t, 2>{});
+            for (const auto& row : rows) program.close(row.lane);
+        } else {
+            const auto ids = load_ids(file);
+            require(ids.size() == static_cast<std::size_t>(2 * w), "bad verify fixture extent");
+            Dump serial(out / (tag + "-serial.bf16")), floor(out / (tag + "-floor.bf16")),
+                 prefill(out / (tag + "-prefill.bf16"));
+            for (int row = 0; row < 2; ++row) {
+                const auto chain = std::span(ids).subspan(row * w, w);
+                static_cast<void>(start(0, row));
+                const auto step = [&](int lane, int token) {
+                    const q::DecodeRow entry{lane, token};
+                    const auto result = program.decode({&entry, 1});
+                    check_rows(result, 1);
+                    return result.logits;
+                };
+                for (int token : chain) serial.append(step(0, token), stream);
+                program.close(0);
+                // B=W independent width-one checkpoints with the same per-column
+                // history as the serial oracle, then one wider ordinary graph.
+                std::vector<q::DecodeRow> columns;
+                for (int col = 0; col < w; ++col) {
+                    const int lane = w - 1 - col;
+                    static_cast<void>(start(lane, row));
+                    for (int token : chain.first(col)) (void)step(lane, token);
+                    columns.push_back({lane, chain[col]});
+                }
+                const auto compact = program.decode(columns);
+                check_rows(compact, w);
+                floor.append(compact.logits, stream);
+                for (const auto& col : columns) program.close(col.lane);
+                // Measure the other ordinary arithmetic profile on the same represented
+                // prefix and chain: A16 prefill exposes all W head columns through score.
+                static_cast<void>(start(0, row));
+                std::vector with_label(chain.begin(), chain.end());
+                with_label.push_back(0); // only needed to request the final scoring column
+                const q::PrefillTrace trace{.logits = [&](const Tensor& logits, int, hipStream_t s) {
+                    prefill.append(logits, s);
+                }};
+                q::ProgramParityAccess::score_a16(program, 0, with_label, trace);
+                program.close(0);
+            }
+        }
+    }
+}
 } // namespace
 
 int main(int argc, char** argv) {
     try {
         const std::string_view mode = argc > 1 ? argv[1] : "";
         const bool sizing = mode == "size" || mode == "size-required" || mode == "size-plan";
+        const bool fold = mode == "fold-eager" || mode == "fold-dflash";
+        const bool verify = mode == "verify-packed" || mode == "verify-floor";
         const int expected = mode == "size-plan" ? 9 : mode == "size-required" ? 8 :
-            mode == "bench" || sizing ? 7 :
-            mode == "teacher" || mode == "teacher-tq" || mode == "compact" ? 6 : 4;
+            mode == "bench" || sizing || verify ? 7 :
+            mode == "teacher" || mode == "teacher-tq" || mode == "compact" || fold ? 6 :
+            mode == "tap-gate" || mode == "ring-wrap" ? 5 : 4;
         if (argc < expected || argc > expected + (mode == "size" ? 2 : 0) ||
             (!sizing && mode != "bench" && mode != "teacher" && mode != "teacher-tq" &&
-             mode != "compact" && mode != "generate")) {
+             mode != "compact" && mode != "generate" && mode != "tap-gate" && mode != "ring-wrap" && !verify && !fold)) {
             std::cerr << "Usage: ninfer_qwen4_decode_qual MODE ARTIFACT TABLE [args]\n"
                          "  teacher|teacher-tq|compact: TOKENS.i32 OUT_DIR\n"
                          "  bench: PREFIX.i32 HELD_OUT.i32 LANES\n"
                          "  generate: no args\n"
+                         "  fold-eager|fold-dflash: TOKENS.i32 OUT_DIR\n"
+                         "  tap-gate|ring-wrap: INPUT_DIR\n"
+                         "  verify-packed|verify-floor: INPUT_DIR OUT_DIR WIDTH\n"
                          "  size: CONTEXT LANES CHUNK [KV_TOKENS [EXPERT_CAP_MiB]]\n"
                          "  size-required: CONTEXT LANES CHUNK HEADROOM_MiB\n"
                          "  size-plan: CONTEXT LANES CHUNK RAM_MiB NGRAM_MiB (companion; reserve disk)\n";
@@ -528,7 +901,24 @@ int main(int argc, char** argv) {
         }
         q::ProgramOptions options;
         if (mode == "teacher-tq") options.codec = ninfer::KvCacheFormat::TqK4V3;
-        if (mode == "teacher" || mode == "teacher-tq" || mode == "compact" || mode == "generate") {
+        const int width = verify ? std::stoi(argv[6]) : 0;
+        if (verify) {
+            require(width >= 2 && width <= q::kDflashWidth, "verify width must be 2..8");
+            options.context_tokens = 384;
+            options.prefill_chunk = 256;
+            options.lanes = mode == "verify-packed" ? 2 : width;
+            if (mode == "verify-packed") options.draft_tokens = width - 1;
+        } else if (mode == "ring-wrap") {
+            options.context_tokens = q::kDflashWindow + 64;
+            options.prefill_chunk = 1024;
+            options.lanes = 4;
+            options.draft_tokens = 7;
+            options.speculation_log = "capture-proposal-q"; // Program-only flag; opens no file
+        } else if (mode == "tap-gate" || fold) {
+            options.context_tokens = mode == "tap-gate" ? 512 : 128;
+            options.prefill_chunk = options.context_tokens;
+            if (mode != "fold-eager") options.draft_tokens = 7;
+        } else if (mode == "teacher" || mode == "teacher-tq" || mode == "compact" || mode == "generate") {
             options.context_tokens = options.prefill_chunk = 128;
             options.lanes = mode == "compact" ? 12 : 1;
             options.prefill_activation = ninfer::ops::MoeActivationProfile::A16;
@@ -542,7 +932,7 @@ int main(int argc, char** argv) {
             options.prefill_chunk = std::stoi(argv[6]);
             if (mode == "size-required") options.headroom_bytes = std::stoull(argv[7]) << 20;
             else if (mode == "size-plan") {
-                options.reserve_dflash = true;
+                options.draft_tokens = 7;
                 options.reserve_kv_ram_bytes = std::stoull(argv[7]) << 20;
                 options.reserve_kv_disk = true;
                 options.ngram_ram_bytes = std::stoull(argv[8]) << 20;
@@ -553,14 +943,22 @@ int main(int argc, char** argv) {
         }
         ninfer::DeviceContext device;
         const ninfer::artifact::Reader reader(argv[2]);
-        const leaf::LoadedModel model(reader, device);
+        const leaf::LoadedModel model(reader, device, nullptr, options.draft_tokens.has_value());
         q::Program program(device, model.view(), q::ExpertRecordSource(model.expert_records()),
                            model.ngram_constants(), argv[3], options);
         report(program, device);
         if (sizing) {
             program.open(0, 1);
-            const q::DecodeRow row{0, 1000};
-            check_rows(program.decode({&row, 1}), 1);
+            if (options.draft_tokens) {
+                const std::array rows{q::SpecRow{0, 1000, 1, {}}};
+                const auto result = program.speculate(rows);
+                if (result.counts.front() != 1) throw std::runtime_error("sizing verify failed");
+                constexpr std::array<std::uint32_t, 1> accept{1};
+                program.resolve_speculation(accept);
+            } else {
+                const q::DecodeRow row{0, 1000};
+                check_rows(program.decode({&row, 1}), 1);
+            }
             residual(program, device, "first-sizing-replay");
         }
         if (mode == "teacher" || mode == "teacher-tq")
@@ -573,6 +971,10 @@ int main(int argc, char** argv) {
         }
         if (mode == "bench") bench(program, device, options.lanes, load_ids(argv[4]), load_ids(argv[5]));
         if (mode == "generate") generate(program, q3::make_frontend(model.frontend_resources(), false), device);
+        if (mode == "tap-gate") tap_gate(program, device.stream, argv[4]);
+        if (fold) fold_state(program, device.stream, load_ids(argv[4]), argv[5], mode == "fold-dflash");
+        if (mode == "ring-wrap") ring_wrap(program, device.stream, argv[4]);
+        if (verify) verify_floor(program, device.stream, argv[4], argv[5], width, mode == "verify-packed");
     } catch (const q::AutomaticCapacityError& e) {
         std::cerr << "Qwen4 decode qual: " << e.what() << '\n';
         return 3;

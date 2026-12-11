@@ -13,6 +13,7 @@
 #include "ninfer/ops/sigmoid_mul.h"
 #include "ninfer/ops/token_logprobs.h"
 #include "targets/qwen4/impl/runtime/resident_experts.h"
+#include "targets/qwen4/impl/runtime/speculation.h"
 #include "targets/qwen4/impl/runtime/stream_safety.h"
 
 #include <algorithm>
@@ -30,7 +31,8 @@ bool invalid_token(int id) { return id < 0 || id >= kTokenDomain; }
 
 Forward::Forward(const ModelView& model, const ResidentExperts& experts, State& state,
                  PleRowFeeder& feeder, int max_chunk, ops::MoeActivationProfile profile,
-                 ops::QsaSelectBudget select_budget, ForwardLayout layout)
+                 ops::QsaSelectBudget select_budget, ForwardLayout layout, std::optional<int> draft_tokens,
+                 bool capture_proposal_q, bool calibrate)
     : model_(model), experts_(experts), state_(state), feeder_(feeder), stream_(state.stream_),
       max_chunk_(max_chunk), profile_(profile), select_budget_(select_budget), layout_(layout),
       backing_(layout_.bytes), work_(layout_.scratch.bind(storage())),
@@ -38,6 +40,10 @@ Forward::Forward(const ModelView& model, const ResidentExperts& experts, State& 
       append_results_(layout_.append_result.bytes), positions_stage_(layout_.qsa_positions.region.bytes),
       decode_ingress_(state.lanes_ * 3 * sizeof(std::int32_t)),
       decode_ple_rows_(state.lanes_ * kNgramTokenBytes), uploads_(max_chunk) {
+    if (draft_tokens) {
+        spec_ = std::make_unique<Speculation>(model_, state.lanes_, state.context_, max_chunk_,
+                                              *draft_tokens + 1, stream_, capture_proposal_q, calibrate);
+    }
     for (int layer = 0; layer < kLayers; ++layer) {
         model_.layers.at(static_cast<std::size_t>(layer)).experts.expert_table =
             experts.layer_table(layer);
@@ -50,7 +56,7 @@ Forward::Chunk Forward::chunk(int width, int rows, int prefill_lane) const {
     const int t = width * rows;
     return {width, rows, prefill_lane, layout_.residual.bind(storage()).slice(2, 0, t),
             layout_.input.bind(storage()).slice(1, 0, t), layout_.output.bind(storage()).slice(1, 0, t),
-            layout_.write_scale.bind(storage()).slice(1, 0, t)};
+            layout_.write_scale.bind(storage()).slice(1, 0, t), {}, {}, {}};
 }
 
 Tensor Forward::state_slots(int rows) const {
@@ -130,6 +136,11 @@ void Forward::run_chunk(int lane, std::span<const std::int32_t> tokens, const Pr
         const auto staged = ops::staged_embedding(stage, model_.embedding, embedding);
         auto c = chunk(t, 1, lane);
         c.writes_possible = &writes_possible;
+        const int tap_count = spec_ && spec_->width > 1 && targets.empty() ? std::min(t, kDflashWindow) : 0;
+        if (tap_count) {
+            if (member.draft_pending) throw std::logic_error("Qwen4 prefill cannot overwrite pending DFlash taps");
+            c.taps = spec_->feature_panel(tap_count);
+        }
         ops::embedding(staged.slots, staged.table, c.input, stream_);
         ops::hyper_connection_broadcast(c.input, c.residual, stream_);
 
@@ -152,15 +163,21 @@ void Forward::run_chunk(int lane, std::span<const std::int32_t> tokens, const Pr
 
         check_hip(hipMemcpyAsync(state_slots(1).data, &lane, sizeof(lane), hipMemcpyHostToDevice,
                                  stream_), "upload prefill lane index");
+        const auto ple_slot = feeder_.committed_conv_slot(lane);
+        if (spec_) {
+            const auto dst = spec_->in(offsetof(Speculation::Ingress, ple), {1});
+            HIP_CHECK(hipMemcpyAsync(dst.data, &ple_slot, dst.bytes(), hipMemcpyHostToDevice, stream_));
+            c.ple_slots = dst;
+        }
         const int max_visible = qsa_prefill_envelope(first + t, state_.context_, select_budget_);
-        enqueue_layers(c, 0, kPleLayer, {}, append, panel, max_visible, first, trace);
+        enqueue_layers(c, 0, kPleLayer, {}, &append, panel, max_visible, first, trace);
         // The asynchronous gather overlaps embedding and the pre-PLE layer. Ingress is
         // outside both enqueue segments; a replay can order the same fixed-address panel
         // before the second segment without capturing a host wait or a rotating frame.
         auto ple_rows = layout_.ple_rows.bind(storage()).slice(2, 0, t);
         uploads_.upload(feeder_, 0, ple_rows, stream_);
         static_cast<void>(feeder_.begin_part_forward(0));
-        enqueue_layers(c, kPleLayer, kLayers, ple_rows, append, panel, max_visible, first, trace);
+        enqueue_layers(c, kPleLayer, kLayers, ple_rows, &append, panel, max_visible, first, trace);
         append.enqueue_results();
         if (!targets.empty()) {
             score_chunk(c.residual, targets, logprobs, first, trace, argmax);
@@ -170,6 +187,7 @@ void Forward::run_chunk(int lane, std::span<const std::int32_t> tokens, const Pr
                                      logits.bytes(), hipMemcpyDeviceToDevice, stream_),
                       "retain prefill tail");
         }
+        if (tap_count) append_prefill_taps(first + t - tap_count, tap_count);
         drain_or_abort(stream_);
         append.finish(std::span{&count, 1});
         if (!member.qsa->healthy()) {
@@ -200,11 +218,12 @@ void Forward::enqueue_decode(int rows, QsaAppendBatch& append, const ops::QsaApp
     ops::hyper_connection_broadcast(c.input, c.residual, stream_);
     mark("embedding+broadcast");
     const auto ple_rows = layout_.ple_rows.bind(storage()).slice(2, 0, rows);
-    enqueue_layers(c, 0, kLayers, ple_rows, append, panel, state_.context_, 0, nullptr);
+    enqueue_layers(c, 0, kLayers, ple_rows, &append, panel, state_.context_, 0, nullptr);
     static_cast<void>(head(c.residual, 0, rows));
 }
 
 void Forward::capture_decode_graphs() {
+    if (spec_) { capture_spec_graphs(); return; }
     if (!decode_graphs_.empty()) throw std::logic_error("Qwen4 decode graphs already prepared");
     // Capture needs bound rows for descriptor validation, not mapped pages or initialized state.
     // No dummy operation is replayed, and no capture member is retained by the executable.
@@ -224,6 +243,7 @@ void Forward::capture_decode_graphs() {
 
 void Forward::clear_decode_graphs() {
     drain_or_abort(stream_);
+    if (spec_) spec_->graphs.clear();
     decode_graphs_.clear();
 }
 
@@ -326,7 +346,7 @@ DecodeResult Forward::decode(std::span<const DecodeRow> rows, DecodeExecution ex
 }
 
 void Forward::enqueue_layers(Chunk& c, int begin, int end, const Tensor& ple_rows,
-                             QsaAppendBatch& qsa, const ops::QsaAppendPanel& panel, int max_visible,
+                             QsaAppendBatch* qsa, const ops::QsaAppendPanel& panel, int max_visible,
                              int trace_first, const PrefillTrace* trace) {
     for (int layer = begin; layer < end; ++layer) {
         if (layer == kPleLayer) {
@@ -340,8 +360,9 @@ void Forward::enqueue_layers(Chunk& c, int begin, int end, const Tensor& ple_row
         ops::hyper_connection_read(c.residual, weights.mixer_connection, c.input, c.write_scale,
                                    work_, stream_);
         mark("hyper-connection");
+        capture_tap(layer, c);
         if (is_qsa_layer(layer)) {
-            qsa_mixer(layer, c, qsa, panel, max_visible);
+            qsa_mixer(layer, c, *qsa, panel, max_visible);
         } else {
             gdn_mixer(layer, c);
         }
@@ -362,10 +383,16 @@ void Forward::ple(Chunk& c, const Tensor& rows) {
     ops::bf16_projection(s.embedding, model_.ple.value_projection, s.value, stream_);
     const auto& w = model_.ple.inject;
     auto residual = c.residual.view({kHidden, ops::kHyperConnectionStreams, c.width, c.rows});
-    ops::ple_inject(residual, s.key.view({kPleKeyRows, c.width, c.rows}),
-                    s.value.view({kPleValueRows, c.width, c.rows}),
-                    {w.norm_key, w.norm_query, w.norm_conv, w.conv}, state_.ple_history_, {},
-                    state_slots(c.rows), work_, stream_);
+    const auto key = s.key.view({kPleKeyRows, c.width, c.rows});
+    const auto value = s.value.view({kPleValueRows, c.width, c.rows});
+    const ops::PleWeights weights{w.norm_key, w.norm_query, w.norm_conv, w.conv};
+    if (c.valid.data) {
+        ops::ple_inject_snapshot(residual, key, value, weights, state_.ple_history_, c.valid,
+                                 c.ple_slots, feeder_.conv_slots_per_lane(), work_, stream_);
+    } else {
+        ops::ple_inject(residual, key, value, weights, state_.ple_history_, {},
+                        c.ple_slots.data ? c.ple_slots : state_slots(c.rows), work_, stream_);
+    }
 }
 
 void Forward::gdn_mixer(int layer, Chunk& c) {
@@ -375,7 +402,16 @@ void Forward::gdn_mixer(int layer, Chunk& c) {
     const int t = c.tokens();
     auto s = allocate_gdn(work_, t);
     const auto slots = state_slots(c.rows);
-    if (c.decode()) {
+    GdnReplayRecordLayer record;
+    if (c.valid.data) {
+        record = spec_->records.layer(static_cast<int>(index), c.rows);
+        auto q = s.q.view({kGdnKeyDim, c.width, c.rows});
+        auto k = s.k.view({kGdnKeyDim, c.width, c.rows});
+        auto v = s.v.view({kGdnValueDim, c.width, c.rows});
+        auto z = s.z.view({kGdnValueDim, c.width, c.rows});
+        ops::gdn_input_proj_conv_record(c.input.view({kHidden, c.width, c.rows}), w.query_key_value_z,
+            w.convolution, state_.gdn_.conv[index], c.valid, slots, record.conv, q, k, v, z, stream_);
+    } else if (c.decode()) {
         auto q = s.q.view({kGdnKeyDim, 1, t});
         auto k = s.k.view({kGdnKeyDim, 1, t});
         auto v = s.v.view({kGdnValueDim, 1, t});
@@ -396,7 +432,13 @@ void Forward::gdn_mixer(int layer, Chunk& c) {
     const auto q_shape = {kGdnHeadDim, kGdnKeyHeads, c.width, c.rows};
     const auto v_shape = {kGdnHeadDim, kGdnValueHeads, c.width, c.rows};
     const float scale = 1.0F / std::sqrt(static_cast<float>(kGdnHeadDim));
-    if (c.decode()) {
+    if (c.valid.data) {
+        const auto gates = {kGdnValueHeads, c.width, c.rows};
+        auto core = s.core.view(v_shape);
+        ops::gated_delta_net_replay_record(s.q.view(q_shape), s.k.view(q_shape), s.v.view(v_shape),
+            s.decay.view(gates), s.beta.view(gates), scale, state_.gdn_.recurrent[index], c.valid,
+            slots, record.key, record.value, record.gate, core, stream_);
+    } else if (c.decode()) {
         const auto gates = {kGdnValueHeads, 1, t};
         auto core = s.core.view(v_shape);
         ops::gated_delta_net_snapshot(s.q.view(q_shape), s.k.view(q_shape), s.v.view(v_shape),
@@ -468,7 +510,8 @@ void Forward::moe(int layer, Chunk& c) {
     auto scope = work_.scope();
     auto s = allocate_moe(work_, c.tokens());
     ops::bf16_projection(c.input, w.moe_control, s.control, stream_);
-    ops::moe_route(s.control, s.expert_ids, s.route_weights, s.shared_scale, {}, 1, stream_);
+    ops::moe_route(s.control, s.expert_ids, s.route_weights, s.shared_scale, c.valid,
+                   c.valid.data ? c.width : 1, stream_);
     mark("MoE router");
     ops::moe_experts(c.input, s.expert_ids, s.route_weights, s.shared_scale, w.experts,
                      c.decode() ? ops::MoeActivationProfile::A16 : profile_, c.output, work_, stream_);

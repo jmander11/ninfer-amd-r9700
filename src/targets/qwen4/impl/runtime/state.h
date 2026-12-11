@@ -40,6 +40,7 @@ private:
     struct Lane {
         std::optional<QsaLane> qsa;
         int reserve_tokens = 0;
+        int draft_pending = 0; // committed taps not yet projected into the BF16 ring
         bool healthy = false;
         bool tail_ready = false;
     };

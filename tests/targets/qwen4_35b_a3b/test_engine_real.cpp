@@ -1,6 +1,6 @@
 #include "ninfer/engine.h"
 #include "ninfer/ops/qsa.h"
-#include "targets/qwen4/impl/config.h"
+#include "targets/qwen4/impl/runtime/speculation.h"
 
 #include <algorithm>
 #include <array>
@@ -13,9 +13,21 @@
 #include <stdexcept>
 #include <utility>
 
+namespace ninfer::targets::qwen4 {
+class ProgramParityAccess {
+public:
+    using Egress = Forward::Speculation::Egress;
+};
+} // namespace ninfer::targets::qwen4
+
 namespace {
+using SpecEgress = ninfer::targets::qwen4::ProgramParityAccess::Egress;
+std::atomic<bool> scripted_dflash{false};
+SpecEgress* spec_egress = nullptr;
+bool speculative_graph_launched = false; // Engine worker only
 std::atomic<bool> inject_qsa_failure{false};
 std::atomic<bool> inject_sampler_failure{false};
+std::atomic<bool> inject_late_spec_status{false};
 std::atomic<std::size_t> scripted_position{0};
 std::vector<ninfer::TokenId> scripted_samples;
 // Sampler readback ABI: IDs and status first, then selected and alternative logprobs.
@@ -23,18 +35,68 @@ constexpr auto kLanes = ninfer::targets::qwen4::kMaxLanes;
 constexpr auto kSamplerBytes = kLanes * (sizeof(ninfer::TokenId) + sizeof(std::uint32_t) +
     sizeof(float) + ninfer::kMaximumTopLogprobs * (sizeof(ninfer::TokenId) + sizeof(float)));
 bool poison_sampler = false;
+
+void poison_padding_status(void* arg) {
+    static_cast<SpecEgress*>(arg)->status[2 * ninfer::targets::qwen4::kDflashWidth + 7] = 1;
+}
+
+void poison_late_status(void* arg) {
+    auto& result = *static_cast<SpecEgress*>(arg);
+    constexpr int w = ninfer::targets::qwen4::kDflashWidth;
+    if (result.counts[1] < w && inject_late_spec_status.exchange(false)) result.status[2 * w - 1] = 1;
+}
+
+void script_spec_egress(void* arg) {
+    auto& result = *static_cast<SpecEgress*>(arg);
+    const auto first = scripted_position.load();
+    int n = 0;
+    while (n < result.counts[0] && first + n < scripted_samples.size()) {
+        const auto id = scripted_samples[first + n];
+        // Only repeated reasoning-body words may occupy multiple columns. In
+        // particular, don't consume any tool framing past a preview boundary.
+        if (n != 0 && id != scripted_samples.front()) break;
+        result.tokens[n++] = id;
+        if (id != scripted_samples.front()) break;
+    }
+    scripted_position.fetch_add(n);
+    if (n == 0) { result.status[0] = 1; return; }
+    result.counts[0] = n;
+    result.accepted[0] = n - 1;
+}
+}
+
+extern "C" hipError_t __real_hipGraphLaunch(hipGraphExec_t, hipStream_t);
+extern "C" hipError_t __wrap_hipGraphLaunch(hipGraphExec_t graph, hipStream_t stream) {
+    if (scripted_dflash) speculative_graph_launched = true;
+    return __real_hipGraphLaunch(graph, stream);
 }
 
 extern "C" hipError_t __real_hipMemcpyAsync(void*, const void*, std::size_t, hipMemcpyKind, hipStream_t);
 extern "C" hipError_t __wrap_hipMemcpyAsync(void* dst, const void* src, std::size_t size,
                                            hipMemcpyKind kind, hipStream_t stream) {
     using Result = ninfer::ops::QsaAppendResult;
+    if (kind == hipMemcpyDeviceToHost && size == sizeof(SpecEgress)) {
+        // During graph capture this is the fixed readback address, not a live result.
+        spec_egress = static_cast<SpecEgress*>(dst);
+    } else if (kind == hipMemcpyDeviceToHost && size == sizeof(Result) &&
+               std::exchange(speculative_graph_launched, false)) {
+        const auto error = hipLaunchHostFunc(stream, script_spec_egress, spec_egress);
+        if (error != hipSuccess) return error;
+    }
     // After a four-row graph has run, simulate a failed status only for its second row.
     if (kind == hipMemcpyDeviceToHost && size == 4 * sizeof(Result)) {
         if (inject_qsa_failure.exchange(false)) {
             auto* status = const_cast<std::byte*>(static_cast<const std::byte*>(src)) +
                            sizeof(Result) + offsetof(Result, status);
             const auto error = hipMemsetAsync(status, 1, sizeof(Result::status), stream);
+            if (error != hipSuccess) return error;
+            if (spec_egress) {
+                const auto status_error = hipLaunchHostFunc(stream, poison_padding_status, spec_egress);
+                if (status_error != hipSuccess) return status_error;
+            }
+        }
+        if (inject_late_spec_status) {
+            const auto error = hipLaunchHostFunc(stream, poison_late_status, spec_egress);
             if (error != hipSuccess) return error;
         }
         poison_sampler = inject_sampler_failure.exchange(false);
@@ -284,7 +346,7 @@ void fatal_sampler_failure(Engine& engine) {
     std::cout << "sampler integrity failure is Engine-fatal before decode publication\n";
 }
 
-void retry_twice(Engine& engine) {
+void retry_twice(Engine& engine, bool dflash) {
     auto input = chat("Find the current status.", true);
     input.options.tool_jsons = {R"({"type":"function","function":{"name":"status","parameters":{"type":"object","properties":{}}}})"};
     const auto word_prompt = engine.prepare(chat(" hello"));
@@ -316,7 +378,11 @@ void retry_twice(Engine& engine) {
     scripted_samples.push_back(*word);
     scripted_samples.push_back(248046);
     auto opts = request(static_cast<std::uint32_t>(scripted_samples.size() + 64));
+    const auto before = engine.runtime_stats();
+    scripted_dflash = dflash;
     const auto result = engine.generate(std::move(prepared), opts);
+    scripted_dflash = false;
+    const auto after = engine.runtime_stats();
     const auto expected_samples = scripted_samples.size();
     scripted_samples.clear();
     check(scripted_position == expected_samples && result.finish_reason == FinishReason::StopToken &&
@@ -325,6 +391,47 @@ void retry_twice(Engine& engine) {
           result.content.find("hello") != std::string::npos,
           "two cold retries did not discard the duplicate calls and publish the replacement");
     std::cout << "duplicate tool cycle recovered with two cold re-prefills\n";
+    if (dflash) {
+        const auto& stats = result.speculative;
+        const auto rows = after.decode_row_rounds - before.decode_row_rounds;
+        const auto outputs = after.committed_decode_tokens - before.committed_decode_tokens;
+        check(stats.enabled && stats.rounds > 10 && stats.rounds + stats.fallback_steps == rows &&
+              stats.accepted_tokens + rows == outputs && stats.accepted_tokens > 0 &&
+              stats.drafted_tokens >= stats.accepted_tokens,
+              "DFlash recovery lost speculative work from discarded attempts");
+        std::cout << "DFlash retry drafted=" << stats.drafted_tokens << " accepted=" << stats.accepted_tokens
+                  << " rounds=" << stats.rounds << " fallback=" << stats.fallback_steps << '\n';
+    }
+}
+
+void dflash_acceptance(Engine& engine) {
+    // Upstream dflash_acceptance_cases.h: native chat template, thinking on,
+    // greedy with model stops and at most 1,024 outputs per independent prompt.
+    constexpr std::array prompts{
+        "Natalia sold clips to 48 of her friends in April, and then she sold half as many clips "
+        "in May. How many clips did Natalia sell altogether in April and May? Please reason step "
+        "by step, and put your final answer within \\boxed{}.",
+        "A store sells pencils at 3 for $0.75 and erasers at 2 for $0.90. Maya buys 18 pencils "
+        "and 7 erasers, and pays with a $20 bill. How much change does she receive? Please reason "
+        "step by step, and put your final answer within \\boxed{}.",
+        "Find all real x such that x^4 - 5x^2 + 4 = 0, and compute the sum of their squares. "
+        "Please reason step by step, and put your final answer within \\boxed{}.",
+    };
+    std::uint64_t rounds = 0, accepted = 0;
+    auto opts = request(1024);
+    opts.stop.include_model_defaults = true;
+    for (const auto* prompt : prompts) {
+        const auto result = engine.generate(engine.prepare(chat(prompt, true)), opts);
+        const auto& s = result.speculative;
+        check(s.enabled && s.rounds > 0, "math panel did not use DFlash");
+        rounds += s.rounds;
+        accepted += s.accepted_tokens;
+        std::cout << "math outputs=" << result.generated_token_ids.size() << " rounds=" << s.rounds
+                  << " accepted=" << s.accepted_tokens << '\n';
+    }
+    const double length = 1.0 + double(accepted) / rounds;
+    std::cout << "pooled acceptance length=" << length << " (upstream 6.44, threshold 5.5)\n";
+    check(length >= 5.5, "Qwen4 math acceptance below the tap-regression threshold");
 }
 
 std::array<PreparedPrompt, 2> prepare_foreign(const char* artifact) {
@@ -379,12 +486,203 @@ void bench_decode(Engine& engine, const std::filesystem::path& s8, std::uint32_t
                   << " mean_width=" << double(rows) / rounds << " decode_tok/s=" << rows / seconds << '\n';
     }
 }
+void dflash_transaction(Engine& engine, const std::filesystem::path& root) {
+    auto ids = read_panel<TokenId>(root / "input/prose.i32");
+    ids.resize(128);
+    auto opts = request(20);
+    opts.output.raw = true;
+    opts.stop.include_model_defaults = false;
+    opts.output.top_logprobs = 2;
+    const auto before = engine.runtime_stats();
+    std::array<PreparedPrompt, 4> prompts;
+    for (auto& prompt : prompts) prompt = engine.prepare_tokens(ids);
+    std::array<GenerationHandle, 4> handles;
+    inject_qsa_failure = true;
+    for (std::size_t row = 0; row < handles.size(); ++row) {
+        auto row_opts = opts;
+        if (row == 2) row_opts.execution.requested_output_tokens = 2; // root-only row in a W8 round
+        if (row == 3) row_opts.execution.requested_output_tokens = 128;
+        handles[row] = engine.submit(std::move(prompts[row]), row_opts,
+                                     row == 3 ? OutputDelivery::Streaming : OutputDelivery::TerminalOnly);
+    }
+    CancelAfterDelta sink;
+    const auto cancelled = handles[3].wait(&sink, CancellationView([&] { return sink.deltas >= 3; }));
+    check(cancelled.finish_reason == FinishReason::Cancelled && cancelled.generated_token_ids.size() < 128,
+          "DFlash cancellation did not stop publication");
+    bool failed = false;
+    try { (void)handles[1].wait(); }
+    catch (const RequestError& e) { failed = std::string_view(e.what()).find("QSA append failed") != std::string_view::npos; }
+    check(failed && !inject_qsa_failure, "DFlash device status was not isolated to its compact row");
+    const auto full = handles[0].wait();
+    const auto clipped = handles[2].wait();
+    check(full.generated_token_ids.size() == 20 && clipped.generated_token_ids.size() == 2 &&
+          std::ranges::equal(std::span(full.generated_token_ids).first(2), clipped.generated_token_ids),
+          "DFlash clipped/faulted/cancelled peer changed a stable prefix or output budget");
+    for (const auto* result : {&full, &clipped}) {
+        check(result->content_logprobs.size() == result->generated_token_ids.size(), "DFlash lost output logprobs");
+        for (std::size_t i = 0; i < result->generated_token_ids.size(); ++i) {
+            check(result->content_logprobs[i].token == result->generated_token_ids[i], "DFlash logprob column mismatch");
+        }
+    }
+    const auto after = engine.runtime_stats();
+    check(after.committed_decode_tokens - before.committed_decode_tokens ==
+          19 + 1 + cancelled.generated_token_ids.size() - 1 && engine.available() &&
+          after.gpu_kv_main_entitled_pages == 0 && after.gpu_kv_main_mapped_pages == 0,
+          "DFlash publication charged a discarded prefix or left an active reservation");
+    std::cout << "DFlash C4: padding status ignored; row-local QSA fault, cancellation and logprob alignment passed\n";
+
+    // A bad but real logit column beyond the licensed chain must fail only its row.
+    auto wide = opts;
+    wide.execution.requested_output_tokens = 64;
+    for (auto& prompt : prompts) prompt = engine.prepare_tokens(ids);
+    inject_late_spec_status = true;
+    for (std::size_t row = 0; row < handles.size(); ++row)
+        handles[row] = engine.submit(std::move(prompts[row]), wide, OutputDelivery::TerminalOnly);
+    failed = false;
+    try { (void)handles[1].wait(); }
+    catch (const RequestError& e) { failed = std::string_view(e.what()).find("speculative sampling failed") != std::string_view::npos; }
+    check(failed && !inject_late_spec_status, "late logical verifier status was ignored");
+    for (int row : {0, 2, 3}) check(handles[row].wait().generated_token_ids.size() == 64,
+                                     "late verifier failure changed a healthy peer");
+    check(engine.available(), "late verifier status escaped its row");
+    std::cout << "DFlash C4: status after the licensed prefix failed only the affected row\n";
+}
+
+void mask_overlap_perf(Engine& engine, std::uint32_t lanes, int k) {
+    for (bool masked : {false, true}) {
+        const auto prepare = [&](bool restricted) {
+            auto input = chat("Write a long article about the history and architecture of Paris.");
+            if (restricted) input.options.output_constraint = OutputConstraint{
+                .kind = OutputConstraintKind::Regex, .source = R"([ -~\n]*)"};
+            return engine.prepare(std::move(input));
+        };
+        auto opts = request(128, false);
+        opts.execution.sampling.p_less = true;
+        opts.execution.sampling.temperature = 1.5F;
+        opts.execution.sampling.seed = 1729;
+        opts.stop.include_model_defaults = false;
+        auto warm = opts;
+        warm.execution.requested_output_tokens = 16;
+        (void)engine.generate(prepare(masked), warm);
+        std::vector<PreparedPrompt> prompts;
+        for (std::uint32_t row = 0; row < lanes; ++row) prompts.push_back(prepare(masked && row == 0));
+        const auto before = engine.runtime_stats();
+        std::vector<GenerationHandle> handles;
+        for (auto& prompt : prompts)
+            handles.push_back(engine.submit(std::move(prompt), opts, OutputDelivery::TerminalOnly));
+        double seconds = 0;
+        std::uint64_t mask_bytes = 0;
+        for (auto& handle : handles) {
+            const auto result = handle.wait();
+            check(result.generated_token_ids.size() == 128, "overlap cohort did not reach the budget");
+            seconds = std::max(seconds, result.timings.decode_seconds);
+            mask_bytes += result.constraint.mask_upload_bytes;
+        }
+        const auto after = engine.runtime_stats();
+        const auto rounds = after.decode_rounds - before.decode_rounds;
+        const auto rows = after.decode_row_rounds - before.decode_row_rounds;
+        const auto tokens = after.committed_decode_tokens - before.committed_decode_tokens;
+        std::cout << "overlap " << (masked ? "masked" : "unmasked") << " C=" << lanes << " K=" << k
+                  << " mean_width=" << double(rows) / rounds << " tokens=" << tokens
+                  << " mask_bytes=" << mask_bytes << " decode_tok/s=" << tokens / seconds << '\n';
+    }
+}
+
+void fixed_dflash(Engine& engine, const std::filesystem::path& root, std::uint32_t lanes,
+                  int k, bool performance) {
+    for (const char* name : {"prose", "code", "chat"}) {
+        auto ids = read_panel<TokenId>(root / "input" / (std::string(name) + ".i32"));
+        ids.resize(128);
+        const std::string_view panel(name);
+        if (!performance && panel == "code") {
+            // Teacher-force through the ordinary route's exact top-1 tie immediately
+            // after this frontier. The independently qualified suffix then starts on
+            // the same represented token history at every capture width.
+            ids.insert(ids.end(), {580, 4561});
+        }
+        auto opts = request(performance ? 128 : panel == "prose" ? 20 : panel == "code" ? 16 : 6,
+                            !performance);
+        opts.output.raw = true;
+        opts.stop.include_model_defaults = false;
+        if (!performance) opts.output.top_logprobs = 2;
+        if (performance) {
+            opts.execution.sampling.p_less = true;
+            opts.execution.sampling.temperature = 1.5F;
+            opts.execution.sampling.seed = 1729;
+        }
+        // Warm up the backend and give every cell the same prompt and output budget.
+        if (performance) {
+            auto warm = opts;
+            warm.execution.requested_output_tokens = 12;
+            (void)engine.generate(engine.prepare_tokens(ids), warm);
+        }
+        const auto before = engine.runtime_stats();
+        std::vector<GenerationHandle> handles;
+        for (std::uint32_t lane = 0; lane < lanes; ++lane)
+            handles.push_back(engine.submit(engine.prepare_tokens(ids), opts, OutputDelivery::TerminalOnly));
+        double seconds = 0;
+        std::uint64_t accepted = 0, drafted = 0, rounds = 0, fallback = 0;
+        for (std::size_t row = 0; row < handles.size(); ++row) {
+            const auto r = handles[row].wait();
+            check(r.generated_token_ids.size() == opts.execution.requested_output_tokens, "fixed-DFlash budget mismatch");
+            check(r.speculative.enabled == (k >= 0), "wrong backend at publication");
+            if (k >= 0) {
+                check(r.speculative.draft_window == static_cast<std::uint32_t>(k) &&
+                    r.speculative.accepted_tokens <= r.speculative.drafted_tokens,
+                    "fixed-DFlash statistics do not describe the published chain");
+            }
+            accepted += r.speculative.accepted_tokens;
+            drafted += r.speculative.drafted_tokens;
+            rounds += r.speculative.rounds;
+            fallback += r.speculative.fallback_steps;
+            seconds = std::max(seconds, r.timings.decode_seconds);
+            if (!performance) {
+                std::cout << "tokens " << name << ' ' << row;
+                for (auto token : r.generated_token_ids) std::cout << ' ' << token;
+                std::cout << '\n';
+                check(r.content_logprobs.size() == r.generated_token_ids.size(), "missing fixed-DFlash raw logprobs");
+                std::cout << "margins " << name << ' ' << row;
+                for (std::size_t at = 0; at < r.content_logprobs.size(); ++at) {
+                    const auto& record = r.content_logprobs[at];
+                    check(record.token == r.generated_token_ids[at] && record.top[0].token == record.token,
+                          "greedy logprob alignment failed");
+                    std::cout << ' ' << record.top[0].logprob - record.top[1].logprob;
+                }
+                std::cout << '\n';
+            }
+        }
+        const auto after = engine.runtime_stats();
+        const auto batch_rounds = after.decode_rounds - before.decode_rounds;
+        const auto row_rounds = after.decode_row_rounds - before.decode_row_rounds;
+        const auto tokens = after.committed_decode_tokens - before.committed_decode_tokens;
+        check(tokens == lanes * (opts.execution.requested_output_tokens - 1), "decode publication counter mismatch");
+        if (k >= 0) check(rounds + fallback == row_rounds && accepted + rounds + fallback == tokens,
+                          "speculative stats disagree with the executor's published token count");
+        std::cout << "fixed " << name << " C=" << lanes << " K=" << k << " row_rounds=" << row_rounds
+                  << " mean_width=" << double(row_rounds) / batch_rounds << " accepted=" << accepted
+                  << " drafted=" << drafted << " length=" << double(tokens) / row_rounds
+                  << " decode_tok/s=" << tokens / seconds << '\n';
+    }
+    if (!performance) {
+        auto input = chat("Answer with a JSON object: {\"city\":\"Paris\"}.");
+        input.options.output_constraint = OutputConstraint{.kind = OutputConstraintKind::Regex,
+            .source = R"(\{"city":"Paris"\})"};
+        auto opts = request(32);
+        opts.output.top_logprobs = 5;
+        const auto result = engine.generate(engine.prepare(std::move(input)), opts);
+        check(result.content == R"({"city":"Paris"})", "masked fixed-DFlash decode failed");
+        std::cout << "masked";
+        for (auto id : result.generated_token_ids) std::cout << ' ' << id;
+        std::cout << '\n';
+    }
+}
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 4 || argc > 6) {
+    if (argc < 4 || argc > 7) {
         std::cerr << "usage: ninfer_qwen4_engine_real_test MODEL TABLE S8A_DIR "
-                     "[--tq|--retry-twice|--foreign MODEL27B|--bench-c1|--bench-c4|--bench-c12]\n";
+                     "[--tq|--retry-twice|--retry-dflash TRACE.jsonl|--dflash-acceptance|--foreign MODEL27B|--bench-c1|--bench-c4|--bench-c12|\n"
+                     " --fixed-greedy C K|--fixed-perf C K|--mask-overlap-perf C K|--dflash-transaction] (K=-1: ordinary)\n";
         return 2;
     }
     try {
@@ -396,13 +694,39 @@ int main(int argc, char** argv) {
         o.max_concurrency = 4;
         o.kv_capacity = KvCapacityPolicy::automatic();
         const std::string_view mode = argc >= 5 ? argv[4] : "";
-        if (mode == "--retry-twice") {
-            o.max_context = 2048;
+        if (mode == "--dflash-transaction") {
+            o.speculative = {.backend = SpeculativeBackend::DFlash, .draft_tokens = 7};
+            Engine engine(o);
+            dflash_transaction(engine, argv[3]);
+            return 0;
+        }
+        if (mode == "--fixed-greedy" || mode == "--fixed-perf" || mode == "--mask-overlap-perf") {
+            check(argc == 7, "fixed DFlash qualification requires C and K");
+            o.max_concurrency = std::stoul(argv[5]);
+            const int k = std::stoi(argv[6]);
+            check(k >= -1 && k <= 7, "invalid qualification K");
+            if (k >= 0) o.speculative = {.backend = SpeculativeBackend::DFlash, .draft_tokens = std::uint32_t(k)};
+            o.prefill_chunk = 256;
+            Engine engine(o);
+            if (mode == "--mask-overlap-perf") mask_overlap_perf(engine, o.max_concurrency, k);
+            else fixed_dflash(engine, argv[3], o.max_concurrency, k, mode == "--fixed-perf");
+            return 0;
+        }
+        if (mode == "--retry-twice" || mode == "--retry-dflash" || mode == "--dflash-acceptance") {
+            const bool acceptance = mode == "--dflash-acceptance";
+            const bool dflash = mode != "--retry-twice";
+            o.max_context = acceptance ? 4096 : 2048;
             o.max_concurrency = 1;
-            o.kv_capacity = KvCapacityPolicy::explicit_capacity(2048);
+            o.kv_capacity = KvCapacityPolicy::explicit_capacity(o.max_context);
+            if (dflash) o.speculative = {.backend = SpeculativeBackend::DFlash, .draft_tokens = 7};
+            if (mode == "--retry-dflash") {
+                check(argc == 6, "DFlash retry requires a numeric trace path");
+                o.qwen4.speculation_log = argv[5];
+            }
             Engine engine(o);
             check(engine.memory_summary().kv_capacity_headroom_bytes == 0, "explicit capacity charged automatic headroom");
-            retry_twice(engine);
+            if (acceptance) dflash_acceptance(engine);
+            else retry_twice(engine, dflash);
             return 0;
         }
         if (mode == "--bench-c1" || mode == "--bench-c4" || mode == "--bench-c12") {

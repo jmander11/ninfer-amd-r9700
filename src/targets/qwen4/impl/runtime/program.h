@@ -18,15 +18,17 @@ struct ProgramOptions {
     std::optional<std::size_t> diagnostic_expert_cap_bytes;
     std::uint64_t ngram_ram_bytes = 0;
     bool sampler_enabled = true;
-    // Reservation selectors only; execution is wired by S10b/S13, not this Program.
-    bool reserve_dflash = false;
+    std::optional<int> draft_tokens; // null: ordinary; zero: transactional DFlash K0
+    std::optional<float> draft_temperature;
+    std::filesystem::path speculation_log;
+    // Reservation selectors for S13.
     std::size_t reserve_kv_ram_bytes = 0;
     bool reserve_kv_disk = false;
 };
 
 struct StartupMemoryPlan {
     std::size_t sampler_bytes = 0;
-    std::size_t dflash_state_bytes = 0, dflash_workspace_bytes = 0, dflash_graph_bytes = 0;
+    std::size_t dflash_state_bytes = 0, dflash_workspace_bytes = 0;
     std::size_t ram_registration_bytes = 0, disk_staging_bytes = 0;
     std::size_t tier_host_bytes = 0;
     std::size_t driver_allowance_bytes = 0;
@@ -78,6 +80,8 @@ public:
     [[nodiscard]] DecodeResult decode(std::span<const DecodeRow> rows,
                                       const DecodeEpilogue& epilogue = {});
     [[nodiscard]] DecodeResult decode_eager_diagnostic(std::span<const DecodeRow> rows);
+    [[nodiscard]] SpecResult speculate(std::span<const SpecRow> rows) { return forward_.speculate(rows); }
+    void resolve_speculation(std::span<const std::uint32_t> counts) { forward_.resolve_speculation(counts); }
 
 private:
     friend class ProgramParityAccess;

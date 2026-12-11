@@ -13,7 +13,7 @@ struct StateLayout {
     std::size_t bytes;
 };
 
-[[nodiscard]] StateLayout plan_state(int lanes);
+[[nodiscard]] StateLayout plan_state(int lanes, int ple_slots = 1);
 [[nodiscard]] std::size_t qsa_pool_bytes(int context, KvCacheFormat codec, int lanes,
                                          std::uint32_t pages);
 
@@ -28,7 +28,8 @@ struct ForwardLayout {
 };
 
 [[nodiscard]] ForwardLayout plan_forward(int max_chunk, ops::MoeActivationProfile profile,
-                                          int qsa_context, ops::QsaSelectBudget budget, int lanes);
+                                          int qsa_context, ops::QsaSelectBudget budget, int lanes,
+                                          int verify_width = 1);
 [[nodiscard]] int qsa_prefill_envelope(int visible, int context, ops::QsaSelectBudget budget);
 
 // Shared by the arena dry run and by enqueue. Only one phase's scratch is live at a time;

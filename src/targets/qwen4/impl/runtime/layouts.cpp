@@ -56,7 +56,7 @@ int qsa_prefill_envelope(int visible, int context, ops::QsaSelectBudget budget) 
                                  kQsaPrefillEnvelopeStep * kQsaPrefillEnvelopeStep);
 }
 
-StateLayout plan_state(int lanes) {
+StateLayout plan_state(int lanes, int ple_slots) {
     if (lanes < 1 || lanes > kMaxLanes) throw std::invalid_argument("Qwen4: invalid lane count");
     LayoutBuilder l;
     StateLayout out;
@@ -67,7 +67,7 @@ StateLayout plan_state(int lanes) {
                                                    .value_head_dim = kGdnHeadDim,
                                                    .key_head_dim = kGdnHeadDim,
                                                    .slot_count = lanes});
-    out.ple_history = l.add_tensor(DType::BF16, {ops::kPleHistory, kPleChannels, lanes}, 256,
+    out.ple_history = l.add_tensor(DType::BF16, {ops::kPleHistory, kPleChannels, lanes * ple_slots}, 256,
                                    "PLE history");
     out.tail_logits = l.add_tensor(DType::BF16, {kVocabRows, lanes}, 256, "retained tail logits");
     out.bytes = l.finish(256);
@@ -81,7 +81,7 @@ std::size_t qsa_pool_bytes(int context, KvCacheFormat codec, int lanes, std::uin
 }
 
 ForwardLayout plan_forward(int max_chunk, ops::MoeActivationProfile profile, int qsa_context,
-                           ops::QsaSelectBudget budget, int lanes) {
+                           ops::QsaSelectBudget budget, int lanes, int verify_width) {
     if (max_chunk < 1 || max_chunk > kMaxPrefillChunk) {
         throw std::invalid_argument("Qwen4 prefill: chunk outside [1, 16384]");
     }
@@ -92,7 +92,8 @@ ForwardLayout plan_forward(int max_chunk, ops::MoeActivationProfile profile, int
     if (qsa_context < 1 || qsa_context > kMaxContext) {
         throw std::invalid_argument("Qwen4 QSA prefill: invalid context");
     }
-    const int t = std::max(max_chunk, lanes);
+    const int verify_tokens = lanes * verify_width;
+    const int t = std::max(max_chunk, verify_tokens);
     WorkspaceLayoutBuilder work;
     {
         auto scope = work.scope();
@@ -117,8 +118,8 @@ ForwardLayout plan_forward(int max_chunk, ops::MoeActivationProfile profile, int
         auto peak = qsa_scratch_capacity(max_chunk, qsa_context, budget);
         for (int b = 1; b <= lanes; ++b) {
             peak = std::max({peak,
-                ops::qsa_index_select_workspace_bytes(1, b, qsa_context, budget),
-                ops::qsa_selected_attention_workspace_bytes(1, b, qsa_context, budget)});
+                ops::qsa_index_select_workspace_bytes(verify_width, b, qsa_context, budget),
+                ops::qsa_selected_attention_workspace_bytes(verify_width, b, qsa_context, budget)});
         }
         static_cast<void>(work.alloc_bytes(peak));
     }
@@ -130,9 +131,9 @@ ForwardLayout plan_forward(int max_chunk, ops::MoeActivationProfile profile, int
     }
     {
         auto scope = work.scope();
-        static_cast<void>(allocate_moe(work, lanes));
+        static_cast<void>(allocate_moe(work, verify_tokens));
         static_cast<void>(work.alloc_bytes(ops::moe_experts_workspace_capacity_bytes(
-            kMoe, 1, lanes, ops::MoeActivationProfile::A16)));
+            kMoe, 1, verify_tokens, ops::MoeActivationProfile::A16)));
     }
     LayoutBuilder l;
     const auto buf = [&](DType type, std::initializer_list<std::int32_t> dims, const char* label) {
@@ -148,7 +149,7 @@ ForwardLayout plan_forward(int max_chunk, ops::MoeActivationProfile profile, int
     out.input = buf(DType::BF16, {kHidden, t}, "block input");
     out.output = buf(DType::BF16, {kHidden, t}, "block output");
     out.write_scale = buf(DType::FP32, {ops::kHyperConnectionStreams, t}, "HC write scale");
-    out.logits = buf(DType::BF16, {kVocabRows, group}, "logits group");
+    out.logits = buf(DType::BF16, {kVocabRows, std::max(group, verify_tokens)}, "logits group");
     out.score_targets = buf(DType::I32, {t}, "score targets");
     out.score_logprobs = buf(DType::FP32, {t}, "score log-probabilities");
     out.score_top_id = buf(DType::I32, {1, group}, "score top id");

@@ -2,12 +2,7 @@
 
 #include "core/device.h"
 #include "core/startup_phase.h"
-#include "core/cyclic_kv_cache.h"
-#include "ninfer/ops/dflash2_path_select.h"
-#include "ninfer/ops/dflash_linear.h"
-#include "ninfer/ops/grouped_dynamic_conv.h"
 #include "ninfer/ops/sampling.h"
-#include "ninfer/ops/swa.h"
 #include "targets/qwen4/impl/runtime/stream_safety.h"
 
 #include <algorithm>
@@ -17,6 +12,12 @@
 
 namespace ninfer::targets::qwen4 {
 namespace {
+
+int verify_width(const ProgramOptions& o) {
+    const int k = o.draft_tokens.value_or(0);
+    if (k < 0 || k > kDflashMaxK) throw std::invalid_argument("Qwen4 DFlash requires K in [0,7]");
+    return k + 1;
+}
 
 int chunk_limit(const ProgramOptions& o) {
     if (o.context_tokens < 1 || o.context_tokens > kMaxContext ||
@@ -61,7 +62,7 @@ std::size_t round_allocation(std::size_t bytes) {
     return (bytes + kAllocationUnit - 1) / kAllocationUnit * kAllocationUnit;
 }
 
-StartupMemoryPlan plan_startup(const ProgramOptions& o, const ModelView& model) {
+StartupMemoryPlan plan_startup(const ProgramOptions& o) {
     StartupMemoryPlan p;
     // Lazy ordinary prefill, decode, scoring and sampling residency is NInfer-owned.
     p.driver_allowance_bytes = 16 * kMiB;
@@ -71,35 +72,6 @@ StartupMemoryPlan plan_startup(const ProgramOptions& o, const ModelView& model) 
             4 * sizeof(std::int32_t); // positions, output, status and alignment
         p.sampler_bytes = round_allocation(o.lanes * per_lane +
             ops::sampling_workspace_capacity_bytes(kTokenDomain, 1, o.lanes));
-    }
-    if (o.reserve_dflash) {
-        if (!model.dflash) throw std::invalid_argument("Qwen4: DFlash reservation requires the companion");
-        const int b = o.lanes, w = kDflashWidth, k = kDflashMaxK;
-        LayoutBuilder ring;
-        static_cast<void>(plan_cyclic_kv_cache(ring, kDflashLayers, kDflashWindow,
-                                             kDflashKvHeads, kDflashHeadDim, b));
-        p.dflash_state_bytes = round_allocation(ring.finish() +
-            sizeof(std::uint16_t) * kDflashFeatures * w * b + 256U * b);
-        // Pack the previous round's pending taps or one prefill suffix (only a window can
-        // survive in the committed ring), then reuse scratch across all five drafter layers.
-        const int append = std::max(w * b, std::min(chunk_limit(o), kDflashWindow));
-        const auto append_images = sizeof(std::uint16_t) * append *
-            (kDflashFeatures + 2 * kHidden + 2 * kDflashKvDim) + sizeof(std::int32_t) * append;
-        const auto block_images = sizeof(std::uint16_t) * w * b *
-            (7 * kHidden + 4 * kDflashKvDim + kDflashQueryDim + 3 * kDflashIntermediate + 256);
-        const auto full_head = sizeof(std::uint16_t) * kVocabRows * k * b;
-        const auto scratch = std::max({
-            ops::causal_swa_workspace_capacity_bytes({0, kDflashWindow + w - 1}, 1, w, b),
-            ops::grouped_dynamic_conv_prepare_workspace_capacity_bytes(w, b),
-            ops::dflash2_path_select_workspace_capacity_bytes(QType::NVFP4, kHidden, 1, k, b),
-            ops::dflash_linear_workspace_capacity_bytes(2 * kDflashIntermediate, w * b),
-            ops::dflash_linear_workspace_capacity_bytes(kHidden, append)});
-        p.dflash_workspace_bytes = round_allocation(append_images + block_images + full_head + scratch +
-                                                     256U * w * b);
-        // AMD immutable executable bound (same 4 MiB/executable policy as 27B).
-        // Proposal, unmasked target verify, and masked target verify across B and arms K0..7.
-        // S10b must reconcile this reservation with its actual uploaded HIP inventory.
-        p.dflash_graph_bytes = 4 * kMiB * 3 * w * b;
     }
     if (o.reserve_kv_ram_bytes) {
         // Budget one region's GPU page tables (4 KiB base pages, 8-byte PTEs) and mapping overhead.
@@ -125,7 +97,7 @@ StartupMemoryPlan plan_startup(const ProgramOptions& o, const ModelView& model) 
 } // namespace
 
 std::size_t StartupMemoryPlan::device_reservation_bytes() const {
-    return sampler_bytes + dflash_state_bytes + dflash_workspace_bytes + dflash_graph_bytes +
+    return sampler_bytes +
            ram_registration_bytes + disk_staging_bytes + driver_allowance_bytes;
 }
 
@@ -133,21 +105,23 @@ Program::Program(DeviceContext& device, const ModelView& model, const ExpertReco
                  const NgramHashConstants& ngram, const std::filesystem::path& ngram_path,
                  ProgramOptions options, const artifact::LoadProgress* progress)
     : Program(device, model, records, ngram, ngram_path, options, progress,
-              plan_state(options.lanes),
+              plan_state(options.lanes, options.draft_tokens ? verify_width(options) + 1 : 1),
               plan_forward(chunk_limit(options), options.prefill_activation, options.context_tokens,
-                           options.select_budget, options.lanes)) {}
+                           options.select_budget, options.lanes, verify_width(options))) {}
 
 Program::Program(DeviceContext& device, const ModelView& model, const ExpertRecordSource& records,
                  const NgramHashConstants& ngram, const std::filesystem::path& ngram_path,
                  ProgramOptions o, const artifact::LoadProgress* progress,
                  StateLayout state_layout, ForwardLayout forward_layout)
     : chunk_(chunk_limit(o)), experts_(device), table_({.path = ngram_path}, ngram),
-      feeder_(table_, chunk_, o.lanes, 1), state_(o.context_tokens, o.lanes, device.stream, state_layout),
+      feeder_(table_, chunk_, o.lanes, verify_width(o)), state_(o.context_tokens, o.lanes, device.stream, state_layout),
       forward_(model, experts_, state_, feeder_, chunk_, o.prefill_activation, o.select_budget,
-               forward_layout) {
+               forward_layout, o.draft_tokens, !o.speculation_log.empty(), !o.draft_temperature) {
     if (o.headroom_bytes >= device.total_vram())
         throw std::invalid_argument("Qwen4: requested device headroom exceeds VRAM");
-    memory_.startup = plan_startup(o, model);
+    memory_.startup = plan_startup(o);
+    memory_.startup.dflash_state_bytes = forward_.dflash_state_bytes();
+    memory_.startup.dflash_workspace_bytes = forward_.dflash_workspace_bytes();
     const auto reserve = o.headroom_bytes + memory_.startup.device_reservation_bytes();
     const auto ngram_peak = o.ngram_ram_bytes ? table_.resident_peak_bytes(o.ngram_ram_bytes) : 0;
     if (ngram_peak > SIZE_MAX - memory_.startup.tier_host_bytes)
@@ -157,8 +131,8 @@ Program::Program(DeviceContext& device, const ModelView& model, const ExpertReco
         .future_pinned_bytes = memory_.startup.tier_host_bytes};
     memory_.context_tokens = o.context_tokens;
     memory_.headroom_bytes = o.headroom_bytes;
-    memory_.state_bytes = state_layout.bytes;
-    memory_.forward_bytes = forward_layout.bytes;
+    memory_.state_bytes = state_layout.bytes + memory_.startup.dflash_state_bytes;
+    memory_.forward_bytes = forward_layout.bytes + memory_.startup.dflash_workspace_bytes;
     const auto lane_pages = pages_for_tokens(o.context_tokens);
     const auto min_pages = std::max(lane_pages, static_cast<std::uint32_t>(o.lanes));
     const auto max_pages = lane_pages * o.lanes;
@@ -255,7 +229,10 @@ void Program::open(int lane, int reserve_tokens) {
     state_.open(lane, reserve_tokens);
     feeder_.reset(lane);
 }
-void Program::close(int lane) { state_.close(lane); }
+void Program::close(int lane) {
+    forward_.abandon_speculation();
+    state_.close(lane);
+}
 
 Tensor Program::prefill_chunk(int lane, std::span<const std::int32_t> tokens, bool retain_tail) {
     forward_.prefill_chunk(lane, tokens, retain_tail);

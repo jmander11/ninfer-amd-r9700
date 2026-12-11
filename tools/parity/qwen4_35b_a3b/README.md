@@ -130,5 +130,44 @@ all routed experts in VRAM and probes the adjacent physical page boundary. Expli
 can place a fixed cold expert tail in mapped host memory only if the requested pool, the tail,
 record staging and optional resident n-gram table fit together. The external reserve is never
 used for the sampler, driver residency, or tier and companion reservations. `size-plan` on the
-companion artifact takes `CONTEXT LANES CHUNK RAM_MiB NGRAM_MiB` and exercises the DFlash, RAM
-registration, disk stage and resident-table budgets; it does not execute DFlash or KV tier I/O.
+companion artifact takes `CONTEXT LANES CHUNK RAM_MiB NGRAM_MiB`, uploads the fixed K7 graph
+inventory and runs a clipped verification round. It reserves the still-unimplemented RAM/disk
+budgets without executing KV tier I/O.
+
+### Fixed DFlash verification
+
+Use the explicit companion artifact and its external n-gram table for every run (including
+ordinary controls), with the R9700 lock held. `ninfer_qwen4_engine_real_test ARTIFACT TABLE S8A_DIR
+--fixed-greedy C K` emits raw greedy tokens and ordinary top-2 margins for short prose/code/chat
+panels, plus a masked JSON case. Use C1 and C4, K=-1 (ordinary) and K=0..7, saving stdout to
+`exact-c${C}-k${K}.log`. `--fixed-perf C K` uses 128-token prefixes from the same three input
+panels, p-less 1.5/seed 1729, and a 128-output cohort; it reports aggregate settled decode rate
+and committed tokens per row-round (including the target token) at the achieved compact width.
+`--mask-overlap-perf C K` pairs an unmasked cohort with the same chat cohort with one ASCII
+regex-constrained row. It reports the same settled throughput and reports charged mask H2D
+bytes (including prefill's root mask, excluding ordinary sampling controls). Run at C1/C12,
+K3/K7 to measure the matcher overlap without mixing different workloads.
+
+`ninfer_qwen4_decode_qual tap-gate ARTIFACT TABLE S8A_DIR/input` compares next-mixer reads with
+the stream-mean control using the same causal K7 verifier, weights and target-generated anchors.
+`fold-dflash ARTIFACT TABLE PROSE.i32 EVIDENCE/fold` checks zero-commit retry and writes the
+strictly partial accepted-prefix state. `fold-eager` with the same arguments follows that run and
+consumes its forced-input fixture. Run `check_dflash.py EVIDENCE` with Python 3.11 to compare
+state and exact greedy records. K0 must match all tokens; positive K compares through the
+ordinary route's first top-2 gap at or below 0.25 logit units and compares all masked tokens.
+This avoids treating BF16 width-dependent near ties as a state or acceptance-law failure.
+
+`ring-wrap ARTIFACT TABLE S8A_DIR/input` compares positive-extent IDs and selector probabilities
+from two distinct, permuted lanes after unequal partial commits past the 2,048-token ring wrap.
+Its mirror lanes append the same committed verify features directly at the known positions.
+`verify-packed ARTIFACT TABLE S8A_DIR/input EVIDENCE/verify W` dumps every target column of
+three distinct two-row batches. Then `verify-floor` with the same arguments forces those exact
+input chains through ordinary serial decode, wider compact decode and A16 block prefill. Run
+both modes for W2–8, then `check_dflash.py EVIDENCE --verify-floor` to check every column's
+full-domain KL against the measured same-history numerical floor.
+
+The Engine test's `--dflash-acceptance` mode reproduces upstream's three thinking-on math
+prompts at greedy C1/K7 with native chat framing, model stops and a 1,024-output budget. It
+checks pooled `1 + accepted drafts / speculative rounds` against the 5.5 tap-regression floor.
+`--retry-dflash TRACE.jsonl` drives two cold retries with DFlash and reconciles the resulting
+acceptance and round counters with the settled work across all attempts.

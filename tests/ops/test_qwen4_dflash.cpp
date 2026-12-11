@@ -6,6 +6,7 @@
 #include "ninfer/ops/normalized_rope_kv_append.h"
 #include "ninfer/ops/prepare_masked_block.h"
 #include "ninfer/ops/swa.h"
+#include "ninfer/ops/speculative_round.h"
 
 #include "../../tools/r9700/qualification_device_guard.h"
 
@@ -570,12 +571,109 @@ void selector(const DeviceContext& dev) {
             std::cout << "selector B" << b << " us=" << timing(dev, run) << '\n';
     }
 }
+
+// K1 isolates the accept/correction law. Both Qwen4 samplers must publish the target
+// marginal, including when the selected proposal's q is far above target mass.
+void verification_law(DeviceContext& dev) {
+    constexpr int Rows = 248320, Domain = 248077, B = 12, Repeats = 640;
+    constexpr std::array<int, 3> hot{41, 768, 248076};
+    constexpr std::array<float, 3> proposal{.12F, .26F, .62F};
+    constexpr std::array<double, 3> z{0, -.125, -.25};
+    DeviceArena mem(16U << 20);
+    auto logits = mem.alloc(DType::BF16, {Rows, 2, B});
+    auto targets = mem.alloc(DType::I32, {2, B});
+    auto drafts = mem.alloc(DType::I32, {1, B});
+    auto extents = mem.alloc(DType::I32, {B});
+    auto lengths = mem.alloc(DType::I32, {B});
+    auto anchors = mem.alloc(DType::I32, {B});
+    auto licensed = mem.alloc(DType::I32, {2, B});
+    auto counts = mem.alloc(DType::I32, {B});
+    auto accepted = mem.alloc(DType::I32, {B});
+    auto q_ids = mem.alloc(DType::I32, {3, 1, B});
+    auto q = mem.alloc(DType::FP32, {3, 1, B});
+    auto config = mem.alloc(DType::U8, {sizeof(op::SamplingConfig) * B});
+    WorkspaceArena scratch(op::speculative_accept_greedy_drafts_workspace_capacity_bytes(Domain, 1, 1, B, B));
+    std::vector<BF> panel(Rows * 2 * B, bf(-100));
+    std::vector<int> q_id, target;
+    std::vector<float> q_prob;
+    for (int row = 0; row < B; ++row) {
+        for (int i = 0; i < 3; ++i) {
+            panel[(row * 2) * Rows + hot[i]] = bf(z[i]);
+            panel[(row * 2 + 1) * Rows + hot[i]] = bf(z[2 - i]);
+        }
+        q_id.insert(q_id.end(), hot.begin(), hot.end());
+        q_prob.insert(q_prob.end(), proposal.begin(), proposal.end());
+        target.push_back(hot[0]); target.push_back(hot[2]);
+    }
+    put(logits, panel); put(targets, target); put(q_ids, q_id); put(q, q_prob);
+    put(extents, std::vector<int>(B, 1));
+    std::mt19937 rng(46871);
+    std::discrete_distribution<int> choose(proposal.begin(), proposal.end());
+    for (int p_less : {0, 1}) {
+        std::array<double, 3> p{};
+        for (int i = 0; i < 3; ++i) p[i] = std::exp(f(bf(z[i])));
+        auto normalize = [&] { const auto sum = std::accumulate(p.begin(), p.end(), 0.0);
+                              for (auto& v : p) v /= sum; };
+        normalize();
+        if (p_less) {
+            const auto cut = std::max(1.0 / 1024, std::inner_product(p.begin(), p.end(), p.begin(), 0.0) * std::exp(-.125));
+            for (auto& v : p) if (v < cut) v = 0;
+            normalize();
+        }
+        std::array<int, 3> first{}, correction{}, bonus{};
+        int accepted_total = 0;
+        for (int iter = 0; iter < Repeats; ++iter) {
+            std::vector<op::SamplingConfig> cfg(B);
+            std::vector<int> draft(B);
+            for (int row = 0; row < B; ++row) {
+                draft[row] = hot[choose(rng)];
+                cfg[row] = {.temperature = 1.0F, .top_k = 3, .p_less = p_less,
+                            .draft_temperature = .4F, .seed = static_cast<unsigned long long>(rng())};
+            }
+            HIP_CHECK(hipMemcpy(config.data, cfg.data(), config.bytes(), hipMemcpyHostToDevice));
+            put(drafts, draft); put(anchors, std::vector<int>(B, 12)); put(lengths, std::vector<int>(B, 257));
+            op::speculative_accept_greedy_drafts(targets, logits, drafts, extents, lengths, anchors,
+                licensed, counts, accepted, Domain, static_cast<const op::SamplingConfig*>(config.data),
+                scratch, dev.stream, &q_ids, &q);
+            const auto ids = get<int>(licensed, dev), kept = get<int>(accepted, dev);
+            const auto rank = [&](int id) {
+                const auto it = std::ranges::find(hot, id);
+                check(it != hot.end(), "speculative sample escaped its target support");
+                return it - hot.begin();
+            };
+            for (int row = 0; row < B; ++row) {
+                ++first[rank(ids[2 * row])];
+                if (kept[row]) {
+                    ++accepted_total;
+                    check(ids[2 * row] == draft[row], "accepted proposal was not emitted");
+                    ++bonus[rank(ids[2 * row + 1])];
+                } else ++correction[rank(ids[2 * row])];
+            }
+        }
+        const double n = B * Repeats;
+        double expected_accept = 0;
+        for (int i = 0; i < 3; ++i) {
+            near(first[i] / n, p[i], .022, 0, "target marginal");
+            near(correction[i] / n, std::max(0.0, p[i] - proposal[i]), .022, 0, "correction subprobability");
+            near(double(bonus[i]) / accepted_total, p[2 - i], .032, 0, "bonus law");
+            expected_accept += std::min(p[i], double(proposal[i]));
+        }
+        near(accepted_total / n, expected_accept, .022, 0, "proposal acceptance probability");
+        std::cout << (p_less ? "p-less" : "sampled") << " Qwen4 verification law: " << n
+                  << " trials, accept=" << accepted_total / n << " oracle=" << expected_accept << '\n';
+    }
+}
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
         auto& guard = r9700_qualification::device_guard();
         DeviceContext dev(guard.select());
+        if (argc == 2 && std::string_view(argv[1]) == "--verify-law") {
+            verification_law(dev);
+            return 0;
+        }
+        if (argc != 1) throw std::invalid_argument("expected no args or --verify-law");
         projections(dev);
         conv(dev);
         context(dev);

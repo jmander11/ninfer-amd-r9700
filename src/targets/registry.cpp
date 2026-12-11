@@ -230,9 +230,9 @@ void validate_target_startup(const EngineOptions& options, TargetKind kind) {
         qwen4_35b_a3b::Package::validate_options(options);
     } else {
         const auto& q = options.qwen4;
-        if (!q.ngram_table.empty() || q.ngram_ram_capacity_mib || q.qsa_select_budget ||
+        if (!q.ngram_table.empty() || !q.speculation_log.empty() || q.ngram_ram_capacity_mib || q.qsa_select_budget ||
             q.expert_prefill_activation) {
-            throw std::invalid_argument("n-gram, QSA and expert prefill options require Qwen4");
+            throw std::invalid_argument("n-gram, QSA, expert prefill and speculation log options require Qwen4");
         }
     }
 }
@@ -246,7 +246,11 @@ ConstructedTarget construct_target(const EngineOptions& options, DeviceContext& 
     }
     using qwen4_35b_a3b::Instance;
     auto progress = artifact_progress(options.load_progress);
-    auto loaded = std::make_unique<Instance::Loaded>(reader, device, &progress);
+    const bool dflash = options.speculative.backend == SpeculativeBackend::DFlash;
+    auto loaded = std::make_unique<Instance::Loaded>(reader, device, &progress, dflash);
+    if (dflash && !loaded->model.view().dflash) {
+        throw std::invalid_argument("Qwen4 --spec dflash requires a complete DFlash2 companion");
+    }
     const auto stats = loaded->model.materialization_stats();
     auto instance = std::make_unique<Instance>(std::move(loaded), device, options, &progress);
     device.synchronize();

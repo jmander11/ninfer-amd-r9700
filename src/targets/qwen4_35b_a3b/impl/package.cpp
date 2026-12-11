@@ -3,6 +3,7 @@
 #include "artifact/reader.h"
 #include "targets/qwen4/impl/engine/engine_program.h"
 
+#include <cmath>
 #include <limits>
 
 namespace ninfer::targets::qwen4_35b_a3b {
@@ -20,6 +21,11 @@ qwen4::ProgramOptions program_options(const EngineOptions& o) {
     p.prefill_activation = o.qwen4.expert_prefill_activation == ExpertPrefillActivation::A8
         ? ops::MoeActivationProfile::A8 : ops::MoeActivationProfile::A16;
     p.headroom_bytes = o.kv_capacity.automatic_headroom_bytes;
+    if (o.speculative.backend == SpeculativeBackend::DFlash) {
+        p.draft_tokens = static_cast<int>(o.speculative.draft_tokens);
+        p.draft_temperature = o.speculative.dflash_p_less_draft_temperature;
+        p.speculation_log = o.qwen4.speculation_log;
+    }
     if (o.kv_capacity.mode == KvCapacityMode::Explicit) {
         p.kv_capacity_tokens = static_cast<int>(o.kv_capacity.explicit_tokens);
     }
@@ -36,10 +42,17 @@ void Package::validate_identity(const artifact::ArtifactIdentity& id) {
 
 void Package::validate_options(const EngineOptions& o) {
     const auto& spec = o.speculative;
-    if (spec.backend != SpeculativeBackend::None || spec.draft_tokens != 0 ||
-        spec.proposal_head != ProposalHead::Full || spec.dflash_verify_width != 0 ||
-        spec.adaptive_draft || spec.dflash_p_less_draft_temperature) {
-        throw std::invalid_argument("speculative decoding is not enabled for Qwen4; use --spec none");
+    const bool dflash = spec.backend == SpeculativeBackend::DFlash;
+    if ((!dflash && (spec.backend != SpeculativeBackend::None || spec.draft_tokens ||
+                     spec.dflash_p_less_draft_temperature || !o.qwen4.speculation_log.empty())) ||
+        spec.draft_tokens > qwen4::kDflashMaxK || spec.proposal_head != ProposalHead::Full ||
+        spec.dflash_verify_width != 0 || spec.adaptive_draft) {
+        throw std::invalid_argument("Qwen4 supports --spec none or fixed --spec dflash with K in [0,7] and the full head");
+    }
+    if (spec.dflash_p_less_draft_temperature &&
+        (!std::isfinite(*spec.dflash_p_less_draft_temperature) ||
+         *spec.dflash_p_less_draft_temperature < 0 || *spec.dflash_p_less_draft_temperature > 2)) {
+        throw std::invalid_argument("Qwen4 --dflash-p-less-draft-temperature must be in [0,2]");
     }
     if (o.kv_cache_format != KvCacheFormat::Nvfp4 && o.kv_cache_format != KvCacheFormat::TqK4V3)
         throw std::invalid_argument("Qwen4 --kv-cache must be nvfp4 or tq-k4-v3");
@@ -91,8 +104,8 @@ void Package::validate_options(const EngineOptions& o) {
 }
 
 Instance::Loaded::Loaded(const artifact::Reader& reader, DeviceContext& device,
-                         artifact::LoadProgress* progress)
-    : model(reader, device, progress, /*enable_dflash=*/false),
+                         artifact::LoadProgress* progress, bool enable_dflash)
+    : model(reader, device, progress, enable_dflash),
       frontend(qwen3::make_frontend(model.frontend_resources(), false)) {}
 
 Instance::Instance(std::unique_ptr<Loaded> model, DeviceContext& device, const EngineOptions& o,

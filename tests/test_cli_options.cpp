@@ -16,11 +16,12 @@ int check(bool condition, const char* message) {
     return 1;
 }
 
-ninfer::cli::Options parse(std::vector<std::string> arguments) {
+ninfer::cli::Options parse(std::vector<std::string> arguments,
+                           ninfer::targets::TargetKind target = ninfer::targets::TargetKind::Qwen3_8_27B) {
     std::vector<char*> argv;
     argv.reserve(arguments.size());
     for (std::string& argument : arguments) { argv.push_back(argument.data()); }
-    return ninfer::cli::parse_options(static_cast<int>(argv.size()), argv.data());
+    return ninfer::cli::parse_options(static_cast<int>(argv.size()), argv.data(), target);
 }
 
 } // namespace
@@ -90,6 +91,25 @@ int main() {
                 {"ninfer", "model.ninfer", "--prompt", "hi", "--choice", "yes", flag, "value"});
         } catch (const std::invalid_argument&) { conflict = true; }
         failures += check(conflict, "CLI accepted conflicting choice constraint");
+    }
+
+    constexpr auto qwen4 = ninfer::targets::TargetKind::Qwen4_35B_A3B;
+    const auto q4_default = parse({"ninfer", "model.ninfer", "--prompt", "hi"}, qwen4);
+    const auto q4_dflash = parse({"ninfer", "model.ninfer", "--prompt", "hi", "--spec", "dflash"}, qwen4);
+    const auto q4_k0 = parse({"ninfer", "model.ninfer", "--prompt", "hi", "--spec", "dflash",
+                             "--draft-tokens", "0", "--speculation-log", "rounds.jsonl"}, qwen4);
+    failures += check(q4_default.speculative.backend == ninfer::SpeculativeBackend::None &&
+                          q4_dflash.speculative.backend == ninfer::SpeculativeBackend::DFlash &&
+                          q4_dflash.speculative.draft_tokens == 7 && !q4_dflash.speculative.adaptive_draft &&
+                          q4_dflash.speculative.proposal_head == ninfer::ProposalHead::Full &&
+                          q4_k0.speculative.backend == ninfer::SpeculativeBackend::DFlash &&
+                          q4_k0.speculative.draft_tokens == 0 && q4_k0.qwen4.speculation_log == "rounds.jsonl",
+                      "Qwen4 selective fixed DFlash startup options changed");
+    for (const char* flag : {"--adaptive-draft", "--lm-head-draft"}) {
+        bool rejected = false;
+        try { (void)parse({"ninfer", "model.ninfer", "--prompt", "hi", "--spec", "dflash", flag}, qwen4); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "Qwen4 accepted an unsupported DFlash route");
     }
 
     const auto default_spec = parse({"ninfer", "model.ninfer", "--prompt", "hi"});

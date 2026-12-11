@@ -16,7 +16,7 @@ struct RequestBasePlan {
 
 struct RequestPlan : RequestBasePlan {};
 
-// Cold ordinary inference: every request owns a complete reservation until it settles.
+// Cold inference: every request owns a complete reservation until it settles.
 // Model input is already licensed before Program sees it; next-token sampling is tentative.
 class EngineProgram {
 public:
@@ -48,6 +48,7 @@ public:
     void clear_suppressed_tokens_lane(std::uint32_t lane) { set_suppressed_tokens_lane(lane, {}); }
     void set_typical_cycle_reasoning_lane(std::uint32_t, bool);
     [[nodiscard]] GenerationTimings generation_timings_lane(std::uint32_t) const;
+    [[nodiscard]] SpeculativeStats speculative_stats_lane(std::uint32_t) const;
 
     static void validate_score_options(const ScoreOptions&);
     ScoreResult score(qwen3::PreparedPrompt&&, RequestPlan&&, runtime::TransientRegion,

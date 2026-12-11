@@ -180,6 +180,7 @@ public:
     [[nodiscard]] bool writes_possible() const noexcept { return started_ && !capturing_; }
     void enqueue_results();
     void wait_results() const;
+    [[nodiscard]] bool row_complete(std::size_t row) const;
     // Resolve after the result copy's fence, independently of any later stream work. accept is
     // the licensed prefix length of each row; zero is legal. A bad status or count poisons only that row.
     void finish(std::span<const std::uint32_t> accept);

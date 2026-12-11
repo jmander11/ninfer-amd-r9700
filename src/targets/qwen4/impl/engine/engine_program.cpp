@@ -1,11 +1,13 @@
 #include "targets/qwen4/impl/engine/engine_program.h"
 
 #include "core/device.h"
+#include "ninfer/ops/p_less_proposal_calibration.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/scalar.h"
 #include "ninfer/ops/token_logprobs.h"
 #include "runtime/contract/typical_cycle.h"
 #include "targets/qwen3/impl/runtime/score_index.h"
+#include "targets/qwen4/impl/runtime/speculation_log.h"
 
 #include <ninfer/targets/qwen3/prepared_prompt.h>
 
@@ -76,6 +78,11 @@ struct EngineProgram::Impl {
         TokenId next_input = -1; // only set when executor commits a generated token
         bool typical_cycle = false;
         GenerationTimings timings;
+        SpeculativeStats speculative;
+        std::uint64_t serial = 0;
+        float draft_temperature = 0.4F;
+        std::array<unsigned, ops::kPLessProposalCalibrationTemperatureCount> trials{};
+        std::array<double, ops::kPLessProposalCalibrationTemperatureCount> agreement{};
     };
 
     Impl(DeviceContext& context, const ModelView& model, const ExpertRecordSource& experts,
@@ -86,7 +93,9 @@ struct EngineProgram::Impl {
           host_input(sizeof(SampleInput)), host_output(sizeof(SampleOutput)),
           host_masks(sizeof(std::uint32_t) * kWords * opts.lanes),
           workspace(layout.workspace.bind(storage())),
-          program(context, model, experts, hash, table, sampler_already_allocated(opts), progress) {}
+          program(context, model, experts, hash, table, sampler_already_allocated(opts), progress) {
+        if (!opts.speculation_log.empty()) numeric.emplace(opts.speculation_log);
+    }
 
     [[nodiscard]] DeviceSpan storage() const { return {backing.data(), backing.size()}; }
     [[nodiscard]] Tensor counts(std::uint32_t lane) const {
@@ -111,7 +120,7 @@ struct EngineProgram::Impl {
         }
         entry.phase = terminal ? Phase::Settled : Phase::Ready;
     }
-    ops::SamplingConfig make_config(std::uint32_t lane, int compact, bool& cycle) {
+    ops::SamplingConfig make_config(std::uint32_t lane, int compact, bool& cycle, bool root_mask = true) {
         auto& entry = lanes.at(lane);
         const auto& exec = entry.execution;
         const auto& s = exec.sampling;
@@ -135,7 +144,7 @@ struct EngineProgram::Impl {
                 cycle = true;
             }
         }
-        if (entry.output && entry.output->has_token_masks()) {
+        if (root_mask && entry.output && entry.output->has_token_masks()) {
             auto* mask = static_cast<std::uint32_t*>(host_masks.data()) + compact * kWords;
             constexpr std::array<TokenId, 1> tokens{0};
             constexpr std::array<std::int32_t, 1> parents{-1};
@@ -263,6 +272,12 @@ struct EngineProgram::Impl {
         return round;
     }
 
+    void resolve_speculation(std::span<const std::uint32_t> members,
+                             std::span<const std::uint32_t> accepted,
+                             std::span<const std::uint8_t> terminal,
+                             std::span<const std::uint8_t> cancelled,
+                             std::span<const std::uint8_t> rejected);
+
     DeviceContext& device;
     ProgramOptions options;
     std::size_t dense_device_bytes, free_after_dense;
@@ -275,6 +290,10 @@ struct EngineProgram::Impl {
     std::array<std::int32_t, kMaxLanes> row_counts{};
     std::array<std::exception_ptr, kMaxLanes> errors{};
     SampleOutput records{};
+    std::optional<SpecResult> pending_spec;
+    std::array<SpecRow, kMaxLanes> spec_rows{};
+    std::optional<SpeculationLog> numeric;
+    std::uint64_t next_serial = 0, batch_serial = 0;
 };
 
 EngineProgram::EngineProgram(DeviceContext& device, const ModelView& model,
@@ -344,6 +363,13 @@ PrefillStepResult EngineProgram::start_prefill_lane(std::uint32_t lane, qwen3::P
     entry.execution = plan.execution;
     entry.output = output;
     entry.prompt = std::move(data.token_ids);
+    if (self.options.draft_tokens) {
+        const auto k = static_cast<std::uint32_t>(*self.options.draft_tokens);
+        entry.speculative = {.backend = SpeculativeBackend::DFlash, .enabled = true, .draft_window = k};
+        entry.speculative.accepted_per_position.resize(k);
+        entry.speculative.rounds_per_draft.resize(k + 1);
+        entry.serial = ++self.next_serial;
+    }
     if (plan.execution.sampling.temperature > 0 && !plan.execution.sampling.p_less &&
         (plan.execution.sampling.presence_penalty != 0 || plan.execution.sampling.frequency_penalty != 0)) {
         const auto counts = self.counts(lane);
@@ -389,6 +415,34 @@ BatchedGeneratedRound EngineProgram::decode_batch(std::span<const std::uint32_t>
                                                   std::span<const RoundBudget> budgets) {
     auto& self = *impl_;
     const auto started = Clock::now();
+    if (self.options.draft_tokens) {
+        if (self.pending_spec) throw std::logic_error("Qwen4 has an unresolved DFlash batch");
+        BatchedGeneratedRound round;
+        for (std::size_t row = 0; row < members.size(); ++row) {
+            const auto lane = members[row];
+            auto& entry = self.lanes.at(lane);
+            if (entry.phase != Impl::Phase::Ready || entry.next_input < 0 || !budgets[row].generated_tokens_remaining)
+                throw std::logic_error("Qwen4 DFlash requires a ready anchor and budget");
+            auto config = self.make_config(lane, static_cast<int>(row), round.cycle_exclusions[row], false);
+            if (config.p_less && config.temperature > 0)
+                config.draft_temperature = self.options.draft_temperature.value_or(entry.draft_temperature);
+            self.spec_rows[row] = {static_cast<int>(lane), entry.next_input,
+                budgets[row].generated_tokens_remaining, config, entry.output, entry.execution.token_logprobs};
+        }
+        self.pending_spec = self.program.speculate(std::span(self.spec_rows).first(members.size()));
+        const auto& packet = *self.pending_spec;
+        round.tokens = packet.tokens;
+        round.logprobs = packet.logprobs;
+        round.row_counts = packet.counts;
+        round.row_errors = packet.errors;
+        round.row_stride = static_cast<std::uint32_t>(packet.width);
+        const double seconds = std::chrono::duration<double>(Clock::now() - started).count();
+        for (auto lane : members) {
+            self.lanes[lane].phase = Impl::Phase::Sampled;
+            self.lanes[lane].timings.decode_seconds += seconds;
+        }
+        return round;
+    }
     std::array<DecodeRow, kMaxLanes> rows{};
     Impl::SampleBatch batch;
     int width = 0;
@@ -423,6 +477,10 @@ void EngineProgram::resolve_pending_batch(std::span<const std::uint32_t> members
     std::span<const std::uint32_t> accepted, std::span<const std::uint8_t> terminal,
     std::span<const std::uint8_t> cancelled, std::span<const std::uint8_t> rejected) {
     auto& self = *impl_;
+    if (self.pending_spec) {
+        self.resolve_speculation(members, accepted, terminal, cancelled, rejected);
+        return;
+    }
     for (std::size_t row = 0; row < members.size(); ++row) {
         const auto lane = members[row];
         auto& entry = self.lanes.at(lane);
@@ -449,6 +507,109 @@ void EngineProgram::resolve_pending_batch(std::span<const std::uint32_t> members
     }
 }
 
+void EngineProgram::Impl::resolve_speculation(std::span<const std::uint32_t> members,
+    std::span<const std::uint32_t> accepted, std::span<const std::uint8_t> terminal,
+    std::span<const std::uint8_t> cancelled, std::span<const std::uint8_t> rejected) {
+    const auto started = Clock::now();
+    const auto packet = *pending_spec;
+    const int k = packet.width - 1;
+    for (std::size_t row = 0; row < members.size(); ++row) {
+        const auto lane = members[row];
+        const auto& entry = lanes.at(lane);
+        const bool discard = cancelled[row] || rejected[row] || packet.errors[row];
+        if (spec_rows[row].lane != static_cast<int>(lane) || entry.phase != Phase::Sampled ||
+            (discard ? accepted[row] != 0 : accepted[row] == 0 || accepted[row] >
+                static_cast<std::uint32_t>(packet.counts[row]))) {
+            throw std::logic_error("Qwen4 DFlash resolution exceeds its licensed prefix");
+        }
+        // Acceptance tentatively counts its complete walk. Restore touched counters from
+        // the committed ledger plus the surviving output prefix before the publication fence.
+        const auto& config = spec_rows[row].sampling;
+        if (!terminal[row] && config.temperature > 0 && config.token_counts) {
+            const auto tokens = packet.tokens.subspan(row * packet.width, packet.raw_counts[row]);
+            const auto published = tokens.first(accepted[row]);
+            const auto dropped = tokens.subspan(accepted[row]);
+            for (auto it = dropped.begin(); it != dropped.end(); ++it) {
+                if (std::find(dropped.begin(), it, *it) != it) continue;
+                auto count = counts(lane).slice(0, *it, 1);
+                ops::set_i32_scalar(count, static_cast<std::int32_t>(std::ranges::count(entry.generated, *it) +
+                    std::ranges::count(published, *it)), device.stream);
+            }
+        }
+    }
+    program.resolve_speculation(accepted);
+    ++batch_serial;
+    std::array<SpeculationLogRow, kMaxLanes> log_rows;
+    for (std::size_t row = 0; row < members.size(); ++row) {
+        const auto lane = members[row];
+        auto& entry = lanes[lane];
+        const auto count = accepted[row];
+        if (count) {
+            const auto tokens = packet.tokens.subspan(row * packet.width, count);
+            for (std::size_t col = 0; col < count; ++col)
+                record_commit(lane, tokens[col], terminal[row] && col + 1 == count);
+        } else {
+            entry.phase = rejected[row] ? Phase::Ready : Phase::Settled;
+        }
+        const auto& cfg = spec_rows[row].sampling;
+        auto& stats = entry.speculative;
+        const int extent = packet.extents[row];
+        const auto kept = std::min(count, static_cast<std::uint32_t>(packet.accepted[row]));
+        if (count) {
+            stats.live_draft_tokens = k;
+            ++stats.rounds_per_draft[k];
+            if (extent == 0) ++stats.fallback_steps;
+            else {
+                ++stats.rounds;
+                stats.drafted_tokens += extent;
+                stats.accepted_tokens += kept;
+                for (std::uint32_t hop = 0; hop < kept; ++hop) ++stats.accepted_per_position[hop];
+            }
+            if (extent && cfg.temperature > 0 && cfg.p_less) {
+                stats.p_less_draft_temperature = cfg.draft_temperature;
+                constexpr auto grid = ops::kPLessProposalCalibrationTemperatures;
+                if (!packet.calibration.empty() && count == static_cast<std::uint32_t>(packet.raw_counts[row])) {
+                    for (int hop = 0; hop < extent; ++hop) {
+                        for (std::size_t g = 0; g < grid.size(); ++g) {
+                            const float v = packet.calibration[(row * k + hop) * grid.size() + g];
+                            if (!(v >= 0 && v <= 1.000001F)) continue;
+                            if (entry.trials[g] >= 256) {
+                                entry.trials[g] /= 2;
+                                entry.agreement[g] *= 0.5;
+                            }
+                            ++entry.trials[g];
+                            entry.agreement[g] += v;
+                        }
+                    }
+                    const auto score = [&](std::size_t g) {
+                        return (entry.agreement[g] + 16 * 0.65) / (entry.trials[g] + 16);
+                    };
+                    std::size_t best = 2; // 0.4 prior until a grid arm separates.
+                    for (std::size_t g = 0; g < grid.size(); ++g) if (score(g) > score(best)) best = g;
+                    entry.draft_temperature = grid[best];
+                }
+            }
+        }
+        if (numeric) {
+            auto& item = log_rows[row];
+            item = {.request = entry.serial, .batch = batch_serial,
+                .lanes = static_cast<int>(members.size()), .k = k, .extent = extent,
+                .sampler = cfg.temperature <= 0 ? 0 : cfg.p_less ? 2 : 1,
+                .accepted = kept, .published = count,
+                .draft_temperature = cfg.temperature <= 0 ? 0 : cfg.p_less ? cfg.draft_temperature : cfg.temperature};
+            constexpr int candidates = 16;
+            for (int hop = 0; hop < extent; ++hop) {
+                const auto q = packet.proposal_q.subspan((row * k + hop) * candidates, candidates);
+                item.top1[hop] = *std::ranges::max_element(q);
+            }
+        }
+    }
+    if (numeric) numeric->submit(std::span(log_rows).first(members.size()));
+    pending_spec.reset();
+    const double elapsed = std::chrono::duration<double>(Clock::now() - started).count();
+    for (auto lane : members) lanes[lane].timings.decode_seconds += elapsed;
+}
+
 void EngineProgram::abort_lane(std::uint32_t lane) noexcept {
     auto& self = *impl_;
     self.program.close(static_cast<int>(lane));
@@ -465,6 +626,9 @@ void EngineProgram::set_typical_cycle_reasoning_lane(std::uint32_t lane, bool en
 }
 GenerationTimings EngineProgram::generation_timings_lane(std::uint32_t lane) const {
     return impl_->lanes.at(lane).timings;
+}
+SpeculativeStats EngineProgram::speculative_stats_lane(std::uint32_t lane) const {
+    return impl_->lanes.at(lane).speculative;
 }
 
 void EngineProgram::validate_score_options(const ScoreOptions& options) {

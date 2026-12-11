@@ -173,6 +173,7 @@ enum class ExpertPrefillActivation : std::uint8_t { A16, A8 };
 
 struct Qwen4Options {
     std::filesystem::path ngram_table;
+    std::filesystem::path speculation_log; // optional numeric Qwen4 fixed-DFlash trace
     std::optional<std::uint64_t> ngram_ram_capacity_mib;
     std::optional<std::uint32_t> qsa_select_budget;
     std::optional<ExpertPrefillActivation> expert_prefill_activation;

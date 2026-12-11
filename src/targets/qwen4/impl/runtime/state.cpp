@@ -47,7 +47,7 @@ void State::open(int lane, int reserve_tokens) {
     try {
         member.qsa->bind_row(lane);
         gdn_.zero_slot(lane, stream_);
-        auto history = ple_history_.slice(2, lane, 1);
+        auto history = ple_history_.slice(2, lane * (ple_history_.ne[2] / lanes_), 1);
         check_hip(hipMemsetAsync(history.data, 0, history.bytes(), stream_), "reset PLE lane");
     } catch (...) {
         drain_or_abort(stream_);
@@ -55,6 +55,7 @@ void State::open(int lane, int reserve_tokens) {
         throw;
     }
     member.reserve_tokens = reserve_tokens;
+    member.draft_pending = 0;
     member.tail_ready = false;
     member.healthy = true;
 }

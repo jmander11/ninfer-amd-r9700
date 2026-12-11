@@ -1177,8 +1177,7 @@ private:
         if (request->lane) {
             result.timings = instance_.program->generation_timings_lane(*request->lane);
             result.timings.prepare_seconds = request->prepare_seconds;
-            if constexpr (!kColdOnly)
-                result.speculative = instance_.program->speculative_stats_lane(*request->lane);
+            result.speculative = instance_.program->speculative_stats_lane(*request->lane);
         } else {
             result.timings                 = request->suspended_timings;
             result.timings.prepare_seconds = request->prepare_seconds;
@@ -1595,8 +1594,7 @@ private:
         const auto previous = instance_.program->generation_timings_lane(lane);
         if (request->recovery.attempts == 0) { request->initial_timings = previous; }
         request->previous_decode_seconds += previous.decode_seconds;
-        if constexpr (!kColdOnly) add_speculative(request->previous_speculative,
-                                                  instance_.program->speculative_stats_lane(lane));
+        add_speculative(request->previous_speculative, instance_.program->speculative_stats_lane(lane));
         add_constraint_work(request->previous_constraint, request->output.constraint_stats());
         request->previous_reasoning_tokens += request->output.reasoning_tokens();
         if constexpr (kColdOnly) {

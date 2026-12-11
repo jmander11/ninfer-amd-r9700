@@ -1086,7 +1086,7 @@ All requests of the same Engine use the same backend. The Scheduler still submit
 
 Without adaptive drafting, the proposal window is startup-fixed and only that K is planned and captured. Startup-enabled adaptive drafting preplans the bounded supported K set (DFlash {3..N} for `--draft-tokens N>=5`, MTP {3,4,5}), with separate K-specific graph definitions and accounted memory. At each round boundary one K is selected for the whole compact batch.
 
-Each row's remaining output/context budget constrains its logical proposals and publication, not necessarily DFlash's physical captured K. DFlash can choose a larger padded K only when its cost has been measured at the current concurrency and its full physical width fits every row's remaining context. K3 remains eligible; no new graph or storage is created. Existing masked fallback remains at the context boundary.
+Each row's remaining output/context budget constrains its logical proposals and publication, not necessarily DFlash's physical captured K. Qwen3 adaptive DFlash can choose a larger padded K only when its cost has been measured at the current concurrency and its full physical width fits every row's remaining context. K3 remains eligible; no new graph or storage is created. Existing masked fallback remains at the context boundary.
 
 The policy uses observed conditional acceptance and measured round time at concurrency/context length to estimate tokens per second; it does not split acceptance cohorts or capture graphs during serving. A smaller live K does not shrink the backing storage or discard previous full-width pending DFlash features.
 
@@ -1104,7 +1104,25 @@ all pending request anchors
   -> per-request state commit
 ```
 
-MTP advances proposal positions autoregressively, and each position executes as a batch over all active requests. DFlash produces the proposal block through one batched block forward. The difference between the two exists only inside the selected decode graph and does not change slots, admission, scheduling, or active-batch formation.
+Qwen4 fixed DFlash uses the same Engine preview/resolve/publication boundary without mixed
+prefill/decode. For the startup K and exact compact B, graph A appends previously committed
+next-mixer features to the private causal BF16 ring, proposes one chain per lane, hands the
+packed verification IDs to the SSD PLE feeder and runs the target prefix before PLE. Graph B
+uses the gathered PLE rows. Unmasked rounds include selection in graph B; masked rounds launch
+verification first and walk output hypotheses on the CPU using the same ID handoff. A separate
+selection graph runs after the target head and the stream-ordered mask updates. Only distinct
+restricted masks cross H2D; identical columns can broadcast one mask and unmasked rows carry
+no mask payload. A failed hypothetical mask limits publication to the valid prefix; only a
+failed root fails the request. The verifier checks sampling status for all funded columns, not
+just the chosen walk and never the physical padding.
+
+Only funded columns can write provisional QSA, GDN records, or PLE snapshots. Resolution folds
+GDN, selects the PLE history, retains the accepted target taps and logits, and advances the
+shared QSA/PLE frontiers before Engine publication. Zero commits leave the previous continuation
+unchanged; Qwen4 K0 takes this same transaction without a proposal. A cold generation recovery
+preserves speculative work statistics across attempts, even though it rebuilds the lane.
+
+MTP advances proposal positions autoregressively, and each position executes as a batch over all active requests. DFlash produces the proposal block through one batched block forward. The difference between the two belongs to the target's decode schedule and does not change slots, admission, or active-batch formation.
 
 MTP's Text verify and backend alignment/AR cache writes both use round-scoped segmented typed transactions. Each compact row has its own fixed-address device status/cursor; the ingress base frontier initializes the cursor, and the pool-wide block-table base together with the device row selector selects the actual sequence mapping. Alignment and each AR segment advance the cursor only after their all-layer append completes; there is no D2H or host publication mutation inside the graph. After graph/eager execution completes, the Program resolves each row's status/cursor exactly once: Text keeps the complete verify suffix, and MTP publishes only the licensed alignment frontier; any invalid count/position/table mapping poisons that row's publication, and it must not be partially published.
 

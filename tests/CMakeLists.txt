@@ -93,7 +93,8 @@ ninfer_r9700_internal_includes(ninfer_qwen4_engine_real_test)
 set_target_properties(ninfer_qwen4_engine_real_test PROPERTIES LINKER_LANGUAGE HIP
   HIP_ARCHITECTURES gfx1201)
 target_link_libraries(ninfer_qwen4_engine_real_test PRIVATE ninfer_engine)
-target_link_options(ninfer_qwen4_engine_real_test PRIVATE "LINKER:--wrap=hipMemcpyAsync")
+target_link_options(ninfer_qwen4_engine_real_test PRIVATE
+    "LINKER:--wrap=hipMemcpyAsync" "LINKER:--wrap=hipGraphLaunch")
 
 # Model-independent framing and supported host/runtime policies.
 ninfer_add_r9700_test(ninfer_adaptive_draft_test

@@ -120,8 +120,18 @@ INT8 table. `--ngram-ram-capacity MiB` optionally puts a scale-ranked subset in 
 (default off; independent of KV RAM). `--qsa-select-budget 512|1024|2048` defaults to
 512 blocks; `--expert-prefill-activation a16|a8` defaults to `a16` (decode remains A16).
 `--prefill-chunk` accepts 1–16,384 tokens. The G16 build supports `--kv-cache nvfp4`
-(default) or `tq-k4-v3`, not `fp8-int4`. Use `--spec none` (the default for Qwen4):
-no speculative flags, Vision, graph-off decode, retained KV tiers or context checkpoints.
+(default) or `tq-k4-v3`, not `fp8-int4`. Qwen4 does not support Vision, graph-off decode,
+retained KV tiers, or context checkpoints.
+
+Speculation remains off by default, including on a bundle with a companion. On that bundle,
+`--spec dflash --draft-tokens N` explicitly selects fixed K in `0..7` (default `7` with
+`--spec dflash`). K0 proposes nothing but still resolves target output transactionally. Qwen4
+uses the full draft head; MTP, adaptive selection, and an explicit verify width are unsupported.
+`--speculation-log FILE` optionally writes numeric JSON Lines with the request/batch numbers,
+proposal extent, accepted draft and published output counts, sampling law, and per-hop maximum
+proposal probability. `draft_temperature` is the temperature actually used by the selector:
+zero for greedy, the request temperature for filtered sampling, and the calibrated or pinned
+draft temperature for p-less sampling.
 
 Automatic KV capacity keeps all routed experts in VRAM and reserves the configured headroom.
 Explicit capacity can place a fixed expert tail in mapped host memory and reserves no automatic
@@ -145,8 +155,8 @@ runtime reservation; free after startup is a separate measurement.
 | `--prefill-chunk N` | text-prefill chunk: Qwen3.8-27B accepts multiples of 128 in [128,8192]; Qwen4 accepts [1,16384] | `2048` |
 | `--max-new N` | requested output-token limit | `128` |
 | `--device N` | HIP device index | `0` |
-| `--spec none\|mtp\|dflash` | speculative backend; Qwen4 currently supports only `none` | `dflash` on Qwen3.8-27B; `none` on Qwen4 |
-| `--draft-tokens N` | MTP `1..5`, DFlash2 `1..7` | `7` with DFlash; required with MTP |
+| `--spec none\|mtp\|dflash` | speculative backend; Qwen4 supports `none` and fixed `dflash` | `dflash` on Qwen3.8-27B; `none` on Qwen4 |
+| `--draft-tokens N` | MTP `1..5`, Qwen3.8 DFlash2 `1..7`, Qwen4 DFlash2 `0..7` | `7` with DFlash; required with MTP |
 | `--adaptive-draft` | pick live draft K in `{3..N}` (DFlash `--draft-tokens N>=5`; MTP `{3,4,5}`) by locking `E[Y]/T(k,C,L)` (nested `r_i`; least-squares T; at most one probe of an unmeasured k; 1 ms switch cost). `--draft-tokens 4` stays `{4}` | on with DFlash; off with MTP |
 | `--no-adaptive-draft` | use the fixed `--draft-tokens` length instead of adapting | off |
 | `--dflash-verify-width N` | DFlash2 chain verify width `W=k+1`, `2..8` | auto |

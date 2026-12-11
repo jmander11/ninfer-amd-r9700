@@ -144,7 +144,9 @@ std::string usage_text(const char* argv0) {
            "--vision enables image/video input and loads the fixed Vision GPU allocations.\n"
            "Qwen4 requires --ngram-table FILE. Optional: --ngram-ram-capacity MiB,\n"
            "--qsa-select-budget 512|1024|2048, --expert-prefill-activation a16|a8,\n"
-           "--prefill-chunk 1..16384. Qwen4 uses --spec none and nvfp4 or tq-k4-v3.\n"
+           "--prefill-chunk 1..16384. Qwen4 uses nvfp4 or tq-k4-v3; speculation is off by default.\n"
+           "With the Qwen4 companion, --spec dflash enables fixed --draft-tokens 0..7 (default 7).\n"
+           "--speculation-log FILE records numeric Qwen4 DFlash round data.\n"
            "--kv-cache selects the growing Text/MTP KV codec: nvfp4 (default), fp8-int4\n"
            "(opt-in), or tq-k4-v3 (opt-in rotated 4-bit K / 3-bit V). NVFP4 and TQ require\n"
            "a G16 build; with a G32 evaluation build select --kv-cache fp8-int4 explicitly.\n"
@@ -236,6 +238,8 @@ Options parse_options(int argc, char** argv, targets::TargetKind target) {
             options.prefill_chunk = parse_u32(value(arg), "prefill-chunk");
         } else if (arg == "--ngram-table") {
             options.qwen4.ngram_table = value(arg);
+        } else if (arg == "--speculation-log") {
+            options.qwen4.speculation_log = value(arg);
         } else if (arg == "--ngram-ram-capacity") {
             options.qwen4.ngram_ram_capacity_mib = parse_u64(value(arg), "ngram-ram-capacity");
         } else if (arg == "--qsa-select-budget") {
@@ -252,7 +256,7 @@ Options parse_options(int argc, char** argv, targets::TargetKind target) {
             options.speculative.backend = product::parse_speculative_backend(value(arg));
         } else if (arg == "--draft-tokens") {
             draft_tokens_explicit            = true;
-            options.speculative.draft_tokens = parse_u32(value(arg), "draft-tokens");
+            options.speculative.draft_tokens = parse_u32(value(arg), "draft-tokens", qwen4);
         } else if (arg == "--adaptive-draft") {
             options.speculative.adaptive_draft = true;
             adaptive_draft_explicit            = true;
@@ -374,7 +378,7 @@ Options parse_options(int argc, char** argv, targets::TargetKind target) {
                              options.kv_disk_location);
     if (qwen4) {
         product::resolve_qwen4_speculative_options(options.speculative, spec_explicit,
-            draft_tokens_explicit || adaptive_draft_explicit || proposal_head_explicit);
+            draft_tokens_explicit, adaptive_draft_explicit, proposal_head_explicit);
     } else {
         product::resolve_speculative_cli_options(options.speculative, draft_tokens_explicit,
                                                  adaptive_draft_explicit, proposal_head_explicit);
