@@ -7,7 +7,9 @@ model-specific tensor roles belong to callers.
 from __future__ import annotations
 
 import importlib
+import math
 import operator
+import struct
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -22,8 +24,11 @@ else:
     torch = None  # type: ignore[assignment]
 
 from .numeric import (
+    E2M1G16_E4M3FN,
+    NVFP4,
     CodebookFormat,
     DirectFormat,
+    ExpertCodeFormat,
     NumericFormat,
     QuantFormat,
     RowScaledFormat,
@@ -74,6 +79,37 @@ class RowScaledGeometry:
     scale_row_bytes: int
     scale_offset: int
     scale_bytes: int
+    payload_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class BlockScaleGeometry:
+    n: int
+    k: int
+    groups_per_row: int
+    k_tiles: int
+    code_plane_bytes: int
+    scale_plane_offset: int
+    scale_plane_bytes: int
+    weight_divisor_offset: int
+    payload_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class ExpertTilesGeometry:
+    """Byte geometry of ``moe-expert-tiles-v1`` for ``[experts, hidden, intermediate]``."""
+
+    experts: int
+    hidden: int
+    intermediate: int
+    code_bits: int
+    group_size: int
+    gate_up_tiles: int
+    gate_up_k_chunks: int
+    down_tiles: int
+    down_k_chunks: int
+    chunk_bytes: int
+    record_bytes: int
     payload_bytes: int
 
 
@@ -133,6 +169,8 @@ R9700_Q4G64_N16_K16_V1 = Layout("r9700-q4g64-n16-k16-v1", 256, frozenset(("Q4G64
 R9700_W8G32_N16_K16_V1 = Layout("r9700-w8g32-n16-k16-v1", 256, frozenset(("W8G32_F16S",)))
 ROW_SCALED_K128_V1 = Layout("row-scaled-k128-v1", 256, frozenset(("F8E4M3_ROW_F32S",)))
 R9700_LQ4_N16K64_V1 = Layout("r9700-lq4-n16k64-v1", 256, frozenset(("LQ4",)))
+MOE_EXPERT_TILES_V1 = Layout("moe-expert-tiles-v1", 256, frozenset(("E2M1G16_E4M3FN",)))
+BLOCKSCALE_K16_M128X4_V1 = Layout("blockscale-k16-m128x4-v1", 256, frozenset(("NVFP4",)))
 LAYOUTS = MappingProxyType(
     {
         layout.name: layout
@@ -143,6 +181,8 @@ LAYOUTS = MappingProxyType(
             R9700_W8G32_N16_K16_V1,
             ROW_SCALED_K128_V1,
             R9700_LQ4_N16K64_V1,
+            MOE_EXPERT_TILES_V1,
+            BLOCKSCALE_K16_M128X4_V1,
         )
     }
 )
@@ -363,6 +403,54 @@ def row_scaled_geometry(format: str | RowScaledFormat, shape: Sequence[int]) -> 
     )
 
 
+def _validate_fp8_row_words(codes: torch.Tensor, scales: torch.Tensor) -> None:
+    if bool(((codes & 0x7F) == 0x7F).any()):
+        raise ValueError("row-scaled FP8 codes must be finite E4M3FN words")
+    if not bool((torch.isfinite(scales) & (scales >= 0)).all()):
+        raise ValueError("row-scaled FP8 multipliers must be finite and nonnegative")
+
+
+def encode_fp8_row_scaled(codes: torch.Tensor, scales: torch.Tensor, shape: Sequence[int]) -> bytes:
+    """Store exact FP8 code bytes and FP32 multipliers in row-scaled-k128-v1."""
+
+    _require_torch()
+    geometry = row_scaled_geometry("F8E4M3_ROW_F32S", shape)
+    codes = _exact_uint8_matrix(codes, (geometry.n, geometry.k), "FP8 codes")
+    if scales.dtype != torch.float32 or tuple(scales.shape) != (geometry.n,):
+        raise TypeError("FP8 multipliers must be an FP32 vector with one element per row")
+    _validate_fp8_row_words(codes, scales)
+    if geometry.k_pad != geometry.k:
+        codes = torch.nn.functional.pad(codes, (0, geometry.k_pad - geometry.k))
+    return b"".join(
+        (
+            codes.detach().contiguous().cpu().numpy().tobytes(),
+            bytes(geometry.scale_offset - geometry.code_bytes),
+            encode_direct(scales, "FP32"),
+        )
+    )
+
+
+def decode_fp8_row_scaled_words(
+    payload: Payload, shape: Sequence[int]
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Read E4M3FN code bytes and FP32 multipliers, checking the stored padding."""
+
+    _require_torch()
+    geometry = row_scaled_geometry("F8E4M3_ROW_F32S", shape)
+    if _payload_length(payload) != geometry.payload_bytes:
+        raise ValueError(f"expected {geometry.payload_bytes} bytes for row-scaled FP8")
+    raw = _payload_tensor(payload, torch.device("cpu"))
+    plane = raw[: geometry.code_bytes].reshape(geometry.n, geometry.k_pad)
+    if bool(plane[:, geometry.k :].any()) or bool(
+        raw[geometry.code_bytes : geometry.scale_offset].any()
+    ):
+        raise ValueError("row-scaled FP8 padding must be zero")
+    codes = plane[:, : geometry.k]
+    scales = decode_direct(raw[geometry.scale_offset :], "FP32", (geometry.n,))
+    _validate_fp8_row_words(codes, scales)
+    return codes, scales
+
+
 def lq4_geometry(shape: Sequence[int]) -> CodebookGeometry:
     """K128-padded planes of N16 x K64 tiles (N % 16 == 0), each plane 256-byte aligned.
 
@@ -490,6 +578,74 @@ def decode_lq4(source: Payload, shape: Sequence[int]) -> torch.Tensor:
     return torch.from_numpy(np.ascontiguousarray(value[:, : geometry.k]))
 
 
+# moe-expert-tiles-v1 chunk geometry. A chunk covers 32 matrix rows and 128 consecutive K; lane
+# L = 4 g + c of a chunk owns rows g + 8 k (k in [0,4)) and K offsets 32 c .. 32 c + 31. A gate|up
+# chunk holds 16 gate rows then the 16 up rows of the same intermediate indices.
+EXPERT_CHUNK_ROWS = 32
+EXPERT_CHUNK_K = 128
+EXPERT_GATE_UP_TILE_ROWS = 16
+
+
+def _expert_chunk_bytes(spec: ExpertCodeFormat) -> int:
+    """Bytes of one chunk: its E4M3FN scale words, then its codes."""
+
+    elements = EXPERT_CHUNK_ROWS * EXPERT_CHUNK_K
+    return elements // spec.group_size + elements * spec.code_bits // 8
+
+
+def expert_tiles_geometry(
+    format: str | ExpertCodeFormat, shape: Sequence[int]
+) -> ExpertTilesGeometry:
+    spec = _format(format)
+    if spec is not E2M1G16_E4M3FN:
+        raise ValueError("moe-expert-tiles-v1 requires E2M1G16_E4M3FN")
+    experts, hidden, intermediate = _shape(shape, rank=3)
+    if hidden % EXPERT_CHUNK_K or intermediate % EXPERT_CHUNK_K:
+        raise ValueError("moe-expert-tiles-v1 requires hidden and intermediate divisible by 128")
+    gate_up_tiles = intermediate // EXPERT_GATE_UP_TILE_ROWS
+    gate_up_k_chunks = hidden // EXPERT_CHUNK_K
+    down_tiles = hidden // EXPERT_CHUNK_ROWS
+    down_k_chunks = intermediate // EXPERT_CHUNK_K
+    chunk_bytes = _expert_chunk_bytes(spec)
+    chunks = gate_up_tiles * gate_up_k_chunks + down_tiles * down_k_chunks
+    record_bytes = align_up(chunks * chunk_bytes, PLANE_ALIGNMENT)
+    return ExpertTilesGeometry(
+        experts=experts,
+        hidden=hidden,
+        intermediate=intermediate,
+        code_bits=spec.code_bits,
+        group_size=spec.group_size,
+        gate_up_tiles=gate_up_tiles,
+        gate_up_k_chunks=gate_up_k_chunks,
+        down_tiles=down_tiles,
+        down_k_chunks=down_k_chunks,
+        chunk_bytes=chunk_bytes,
+        record_bytes=record_bytes,
+        payload_bytes=experts * record_bytes,
+    )
+
+
+def block_scale_geometry(shape: Sequence[int]) -> BlockScaleGeometry:
+    n, k = _shape(shape, rank=2)
+    if n % 128 or k % 64:
+        raise ValueError("blockscale-k16-m128x4-v1 requires N divisible by 128 and K divisible by 64")
+    code_plane_bytes = n * k // 2
+    scale_plane_offset = align_up(code_plane_bytes, PLANE_ALIGNMENT)
+    scale_plane_bytes = n * k // NVFP4.group_size
+    weight_divisor_offset = scale_plane_offset + scale_plane_bytes
+    return BlockScaleGeometry(
+        n=n,
+        k=k,
+        groups_per_row=k // NVFP4.group_size,
+        k_tiles=k // 64,
+        code_plane_bytes=code_plane_bytes,
+        scale_plane_offset=scale_plane_offset,
+        scale_plane_bytes=scale_plane_bytes,
+        weight_divisor_offset=weight_divisor_offset,
+        payload_bytes=weight_divisor_offset + 4,
+    )
+
+
 def encoded_size(
     layout: str | Layout,
     format: str | NumericFormat,
@@ -524,6 +680,10 @@ def encoded_size(
         return q4_n16k16_geometry(shape).payload_bytes
     if layout_spec is R9700_W8G32_N16_K16_V1:
         return w8_n16k16_geometry(shape).payload_bytes
+    if layout_spec is MOE_EXPERT_TILES_V1:
+        return expert_tiles_geometry(numeric_spec, shape).payload_bytes
+    if layout_spec is BLOCKSCALE_K16_M128X4_V1:
+        return block_scale_geometry(shape).payload_bytes
     raise ValueError(f"unsupported tensor layout: {layout_spec.name!r}")
 
 
@@ -602,6 +762,72 @@ def _exact_uint8_matrix(tensor: torch.Tensor, shape: tuple[int, int], label: str
     if tensor.dtype != torch.uint8 or tuple(tensor.shape) != shape:
         raise TypeError(f"{label} must be uint8 with shape {shape}")
     return tensor.detach().contiguous().cpu()
+
+
+def _validate_nvfp4_scales(scales: torch.Tensor) -> None:
+    if bool((scales > 0x7E).any()):
+        raise ValueError("NVFP4 scales must be nonnegative finite E4M3FN words")
+
+
+def _validate_nvfp4_divisor(raw: bytes) -> None:
+    (divisor,) = struct.unpack("<f", raw)
+    if not math.isfinite(divisor) or divisor <= 0.0:
+        raise ValueError("NVFP4 weight divisor must be finite and positive")
+
+
+def encode_nvfp4(
+    packed_codes: torch.Tensor,
+    natural_scales: torch.Tensor,
+    weight_divisor: torch.Tensor,
+    shape: Sequence[int],
+) -> bytes:
+    """Preserve exact code, scale and divisor words in the blockscale layout."""
+
+    _require_torch()
+    geometry = block_scale_geometry(shape)
+    codes = _exact_uint8_matrix(packed_codes, (geometry.n, geometry.k // 2), "NVFP4 packed codes")
+    scales = _exact_uint8_matrix(
+        natural_scales, (geometry.n, geometry.groups_per_row), "NVFP4 scales"
+    )
+    _validate_nvfp4_scales(scales)
+    if weight_divisor.numel() != 1:
+        raise TypeError("NVFP4 weight divisor must be one FP32 word")
+    divisor = encode_direct(weight_divisor.reshape(()), "FP32")
+    _validate_nvfp4_divisor(divisor)
+    swizzled = scales.reshape(geometry.n // 128, 4, 32, geometry.k_tiles, 4).permute(0, 3, 2, 1, 4)
+    return b"".join(
+        (
+            codes.numpy().tobytes(),
+            bytes(geometry.scale_plane_offset - geometry.code_plane_bytes),
+            swizzled.numpy().tobytes(),
+            divisor,
+        )
+    )
+
+
+def decode_nvfp4_words(
+    payload: Payload, shape: Sequence[int]
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Read packed E2M1 bytes, natural E4M3FN scale words and the FP32 divisor."""
+
+    _require_torch()
+    geometry = block_scale_geometry(shape)
+    if _payload_length(payload) != geometry.payload_bytes:
+        raise ValueError(f"expected {geometry.payload_bytes} bytes for NVFP4")
+    raw = _payload_tensor(payload, torch.device("cpu"))
+    if bool(raw[geometry.code_plane_bytes : geometry.scale_plane_offset].any()):
+        raise ValueError("NVFP4 padding must be zero")
+    stored_scales = raw[geometry.scale_plane_offset : geometry.weight_divisor_offset]
+    _validate_nvfp4_scales(stored_scales)
+    scales = (
+        stored_scales.reshape(geometry.n // 128, geometry.k_tiles, 32, 4, 4)
+        .permute(0, 3, 2, 1, 4)
+        .reshape(geometry.n, geometry.groups_per_row)
+    )
+    divisor = raw[geometry.weight_divisor_offset :].numpy().tobytes()
+    _validate_nvfp4_divisor(divisor)
+    codes = raw[: geometry.code_plane_bytes].reshape(geometry.n, geometry.k // 2)
+    return codes, scales, decode_direct(divisor, "FP32", ())
 
 
 def _pack_low_nibbles(codes: torch.Tensor) -> torch.Tensor:
@@ -1195,10 +1421,195 @@ def dequantize_row_split(
     return physical[:, : geometry.k].to(dtype)
 
 
+@dataclass(frozen=True, slots=True)
+class ExpertMatrixWords:
+    """Natural-order stored words of one routed-expert matrix ``[rows, K]``.
+
+    ``codes`` is uint8 ``[rows, K]``: an E2M1 nibble. ``scales`` is uint8 ``[rows, K / group]`` E4M3FN words.
+    """
+
+    codes: torch.Tensor
+    scales: torch.Tensor
+
+
+@dataclass(frozen=True, slots=True)
+class ExpertRecordWords:
+    gate: ExpertMatrixWords
+    up: ExpertMatrixWords
+    down: ExpertMatrixWords
+
+
+def _expert_spec(format: str | ExpertCodeFormat) -> ExpertCodeFormat:
+    spec = _format(format)
+    if spec is not E2M1G16_E4M3FN:
+        raise ValueError("expert record codecs require E2M1G16_E4M3FN")
+    return spec
+
+
+def _check_expert_words(
+    words: ExpertMatrixWords, spec: ExpertCodeFormat, rows: int, columns: int, label: str
+) -> None:
+    if words.codes.dtype != torch.uint8 or tuple(words.codes.shape) != (rows, columns):
+        raise TypeError(f"{label} codes must be uint8 with shape {(rows, columns)}")
+    scale_shape = (rows, columns // spec.group_size)
+    if words.scales.dtype != torch.uint8 or tuple(words.scales.shape) != scale_shape:
+        raise TypeError(f"{label} scales must be uint8 with shape {scale_shape}")
+    if bool((words.codes >> spec.code_bits).any()):
+        raise ValueError(f"{label} codes exceed {spec.code_bits} bits")
+    if bool((((words.scales & 0x80) != 0) | (words.scales == 0x7F)).any()):
+        raise ValueError(f"{label} scales must be nonnegative finite E4M3FN words")
+
+
+def _encode_expert_chunks(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    """Encode ``[chunks, 32, 128]`` codes and their scales as chunk byte strings.
+
+    Local row ``rho = g + 8 k`` and K offset ``32 c + i`` belong to lane ``L = 4 g + c``. The
+    scale of (rho, c, h) is byte ``8 L + 2 k + h``, and
+    the code byte at ``256 + 16 (32 j + L) + 4 k + b`` holds K offsets ``32 c + 8 j + 2 b`` (low
+    nibble) and the next one (high nibble).
+    """
+
+    chunks = codes.shape[0]
+    lanes_k = (chunks, 4, 8, 4)  # (chunk, k, g, c)
+    scale_bytes = scales.reshape(*lanes_k, 2).permute(0, 2, 3, 1, 4)
+    packed = codes[..., 0::2] | (codes[..., 1::2] << 4)
+    code_bytes = packed.reshape(*lanes_k, 4, 4).permute(0, 4, 2, 3, 1, 5)
+    return torch.cat((scale_bytes.reshape(chunks, -1), code_bytes.reshape(chunks, -1)), dim=-1)
+
+
+def encode_expert_tiles_record(
+    words: ExpertRecordWords,
+    format: str | ExpertCodeFormat,
+    hidden: int,
+    intermediate: int,
+) -> torch.Tensor:
+    """Encode one routed expert's exact stored words as a ``moe-expert-tiles-v1`` record.
+
+    Gate and up are ``[intermediate, hidden]``, down is ``[hidden, intermediate]``. Gate|up chunk
+    ``(r, q)`` is chunk ``r * hidden / 128 + q``; down chunk ``(r, q)`` follows all gate|up chunks
+    at ``r * intermediate / 128 + q``. Returns a contiguous uint8 tensor of ``record_bytes``;
+    record padding is zero.
+    """
+
+    _require_torch()
+    spec = _expert_spec(format)
+    geometry = expert_tiles_geometry(spec, (1, hidden, intermediate))
+    for label, matrix, rows, columns in (
+        ("gate", words.gate, intermediate, hidden),
+        ("up", words.up, intermediate, hidden),
+        ("down", words.down, hidden, intermediate),
+    ):
+        _check_expert_words(matrix, spec, rows, columns, label)
+
+    def chunked(matrix: torch.Tensor, tiles: int, k_chunks: int) -> torch.Tensor:
+        columns = matrix.shape[-1] // k_chunks
+        return (
+            matrix.reshape(tiles, EXPERT_CHUNK_ROWS, k_chunks, columns)
+            .permute(0, 2, 1, 3)
+            .reshape(tiles * k_chunks, EXPERT_CHUNK_ROWS, columns)
+        )
+
+    def gate_up(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        tiles = geometry.gate_up_tiles
+        stacked = torch.stack(
+            (
+                gate.reshape(tiles, EXPERT_GATE_UP_TILE_ROWS, -1),
+                up.reshape(tiles, EXPERT_GATE_UP_TILE_ROWS, -1),
+            ),
+            dim=1,
+        )
+        return chunked(
+            stacked.reshape(tiles * EXPERT_CHUNK_ROWS, -1), tiles, geometry.gate_up_k_chunks
+        )
+
+    codes = torch.cat(
+        (
+            gate_up(words.gate.codes, words.up.codes),
+            chunked(words.down.codes, geometry.down_tiles, geometry.down_k_chunks),
+        )
+    )
+    scales = torch.cat(
+        (
+            gate_up(words.gate.scales, words.up.scales),
+            chunked(words.down.scales, geometry.down_tiles, geometry.down_k_chunks),
+        )
+    )
+    body = _encode_expert_chunks(codes, scales).reshape(-1)
+    if body.numel() == geometry.record_bytes:
+        return body
+    record = body.new_zeros(geometry.record_bytes)
+    record[: body.numel()] = body
+    return record
+
+
+@lru_cache(maxsize=1)
+def _expert_chunk_indices():
+    # Address formulas, independent of the encoder's permutes. Gather whole packed bytes.
+    import numpy as np
+
+    rho = np.arange(32)[:, None]
+    i = np.arange(0, 128, 2)[None, :] % 32
+    lane = 4 * (rho % 8) + np.arange(0, 128, 2)[None, :] // 32
+    k = rho // 8
+    return 256 + 16 * (32 * (i // 8) + lane) + 4 * k + i % 8 // 2, (8 * lane + 2 * k + i // 16)[
+        :, ::8
+    ]
+
+
+def decode_expert_tiles_record(
+    record: Payload, format: str | ExpertCodeFormat, hidden: int, intermediate: int
+) -> ExpertRecordWords:
+    """Read natural-order words using the per-chunk byte address formulas."""
+
+    import numpy as np
+
+    _require_torch()
+    geometry = expert_tiles_geometry(format, (1, hidden, intermediate))
+    if _payload_length(record) != geometry.record_bytes:
+        raise ValueError(f"expert record must have {geometry.record_bytes} bytes")
+    raw = record.detach().cpu().numpy() if _is_tensor(record) else np.frombuffer(record, np.uint8)
+    gu_chunks = geometry.gate_up_tiles * geometry.gate_up_k_chunks
+    chunks = gu_chunks + geometry.down_tiles * geometry.down_k_chunks
+    used = chunks * geometry.chunk_bytes
+    if raw[used:].any():
+        raise ValueError("expert record padding must be zero")
+    body = raw[:used].reshape(chunks, geometry.chunk_bytes)
+    code_index, scale_index = _expert_chunk_indices()
+    packed = body[:, code_index]
+    scales = body[:, scale_index]
+    if (scales >= 0x7F).any():
+        raise ValueError("expert scales must be nonnegative finite E4M3FN words")
+    codes = np.empty((chunks, 32, 128), np.uint8)
+    codes[..., ::2] = packed & 0xF
+    codes[..., 1::2] = packed >> 4
+
+    def rows(plane, tiles, k_chunks):
+        return plane.reshape(tiles, k_chunks, 32, -1).transpose(0, 2, 1, 3)
+
+    gu_codes = rows(codes[:gu_chunks], geometry.gate_up_tiles, geometry.gate_up_k_chunks)
+    gu_scales = rows(scales[:gu_chunks], geometry.gate_up_tiles, geometry.gate_up_k_chunks)
+    down_codes = rows(codes[gu_chunks:], geometry.down_tiles, geometry.down_k_chunks)
+    down_scales = rows(scales[gu_chunks:], geometry.down_tiles, geometry.down_k_chunks)
+
+    def matrix(codes, scales, k):
+        return ExpertMatrixWords(
+            torch.from_numpy(codes.reshape(-1, k)), torch.from_numpy(scales.reshape(-1, k // 16))
+        )
+
+    return ExpertRecordWords(
+        matrix(gu_codes[:, :16], gu_scales[:, :16], hidden),
+        matrix(gu_codes[:, 16:], gu_scales[:, 16:], hidden),
+        matrix(down_codes, down_scales, intermediate),
+    )
+
+
 __all__ = [
+    "BLOCKSCALE_K16_M128X4_V1",
+    "BlockScaleGeometry",
     "CONTIGUOUS_LE_V1",
     "K_ALIGNMENT",
     "LAYOUTS",
+    "MOE_EXPERT_TILES_V1",
     "PLANE_ALIGNMENT",
     "R9700_LQ4_N16K64_V1",
     "R9700_Q4G64_N16_K16_V1",
@@ -1206,6 +1617,9 @@ __all__ = [
     "ROW_SCALED_K128_V1",
     "ROW_SPLIT_K128_V1",
     "CodebookGeometry",
+    "ExpertMatrixWords",
+    "ExpertRecordWords",
+    "ExpertTilesGeometry",
     "Layout",
     "RowPlanes",
     "RowScaledGeometry",
@@ -1213,17 +1627,25 @@ __all__ = [
     "align_up",
     "assemble_row_planes",
     "decode_direct",
+    "decode_expert_tiles_record",
+    "decode_fp8_row_scaled_words",
+    "block_scale_geometry",
     "decode_lq4",
+    "decode_nvfp4_words",
     "decode_q4_n16k16_codes",
     "decode_row_split_codes",
     "dequantize_q4_n16k16",
     "dequantize_q4_n16k16_rows",
     "dequantize_row_split",
     "encode_direct",
+    "encode_expert_tiles_record",
+    "encode_fp8_row_scaled",
     "encode_lq4_planes",
+    "encode_nvfp4",
     "encode_q4_n16k16",
     "encode_row_split",
     "encoded_size",
+    "expert_tiles_geometry",
     "gather_row_planes",
     "get_layout",
     "lq4_geometry",

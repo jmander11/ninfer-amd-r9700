@@ -43,7 +43,26 @@ class CodebookFormat:
     group_size: int
 
 
-NumericFormat: TypeAlias = DirectFormat | QuantFormat | RowScaledFormat | CodebookFormat
+@dataclass(frozen=True, slots=True)
+class ExpertCodeFormat:
+    """Routed expert codes with one E4M3FN multiplier per group."""
+
+    name: str
+    code_bits: int
+    group_size: int
+
+
+@dataclass(frozen=True, slots=True)
+class Nvfp4Format:
+    """E2M1 codes, E4M3FN group scales, and one FP32 matrix divisor."""
+
+    name: str
+    group_size: int
+
+
+NumericFormat: TypeAlias = (
+    DirectFormat | QuantFormat | RowScaledFormat | CodebookFormat | ExpertCodeFormat | Nvfp4Format
+)
 
 
 BF16 = DirectFormat("BF16", 2)
@@ -56,6 +75,8 @@ Q6G64_F16S = QuantFormat("Q6G64_F16S", 6, 64, -32, 31)
 W8G32_F16S = QuantFormat("W8G32_F16S", 8, 32, -127, 127)
 F8E4M3_ROW_F32S = RowScaledFormat("F8E4M3_ROW_F32S")
 LQ4 = CodebookFormat("LQ4", 32)
+E2M1G16_E4M3FN = ExpertCodeFormat("E2M1G16_E4M3FN", 4, 16)
+NVFP4 = Nvfp4Format("NVFP4", 16)
 
 
 DIRECT_FORMATS = MappingProxyType({item.name: item for item in (BF16, FP32, I32)})
@@ -64,9 +85,29 @@ QUANT_FORMATS = MappingProxyType(
 )
 ROW_SCALED_FORMATS = MappingProxyType({item.name: item for item in (F8E4M3_ROW_F32S,)})
 CODEBOOK_FORMATS = MappingProxyType({item.name: item for item in (LQ4,)})
+EXPERT_CODE_FORMATS = MappingProxyType({E2M1G16_E4M3FN.name: E2M1G16_E4M3FN})
 NUMERIC_FORMATS = MappingProxyType(
-    {**DIRECT_FORMATS, **QUANT_FORMATS, **ROW_SCALED_FORMATS, **CODEBOOK_FORMATS}
+    {
+        **DIRECT_FORMATS,
+        **QUANT_FORMATS,
+        **ROW_SCALED_FORMATS,
+        **CODEBOOK_FORMATS,
+        **EXPERT_CODE_FORMATS,
+        NVFP4.name: NVFP4,
+    }
 )
+
+
+E2M1_MAGNITUDES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+
+
+def decode_e2m1_word(word: int) -> float:
+    """Decode a four-bit E2M1 word, including both signs of zero."""
+
+    if type(word) is not int or not 0 <= word <= 0xF:
+        raise ValueError("E2M1 word must be an integer in [0, 15]")
+    magnitude = E2M1_MAGNITUDES[word & 7]
+    return -magnitude if word & 8 else magnitude
 
 
 def decode_e4m3fn_word(word: int) -> float:
@@ -148,12 +189,16 @@ __all__ = [
     "BF16",
     "CODEBOOK_FORMATS",
     "DIRECT_FORMATS",
+    "E2M1G16_E4M3FN",
+    "E2M1_MAGNITUDES",
+    "EXPERT_CODE_FORMATS",
     "F8E4M3_ROW_F32S",
     "FP32",
     "I32",
     "LQ4",
     "LQ4_BASE_SIXTEENTHS",
     "NUMERIC_FORMATS",
+    "NVFP4",
     "Q4G64_F16S",
     "Q5G64_F16S",
     "Q6G64_F16S",
@@ -162,9 +207,12 @@ __all__ = [
     "W8G32_F16S",
     "CodebookFormat",
     "DirectFormat",
+    "ExpertCodeFormat",
     "NumericFormat",
+    "Nvfp4Format",
     "QuantFormat",
     "RowScaledFormat",
+    "decode_e2m1_word",
     "decode_e4m3fn_word",
     "get_format",
     "lq4_group_magnitudes",

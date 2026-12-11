@@ -1,6 +1,8 @@
 # Persistent tensor numeric formats
 
-The artifact registry contains three direct formats, four signed grouped-integer formats, one row-scaled E4M3 format and one grouped codebook format. A format defines represented values; a storage layout defines byte order and padding.
+The artifact registry contains direct, grouped-integer, row-scaled E4M3, grouped codebook,
+routed expert, and block-scaled NVFP4 formats. A format defines represented values; a storage layout defines byte
+order and padding.
 
 ## Direct formats
 
@@ -26,6 +28,25 @@ The current provisional R9700 recipe uses W8G32 for matrices and preserves direc
 ## Row-scaled E4M3
 
 `F8E4M3_ROW_F32S`: one OCP E4M3FN code per element and one finite, nonnegative FP32 multiplier per row; the logical value is `decode_e4m3fn(code) * row_scale`.
+
+## Routed experts: `E2M1G16_E4M3FN`
+
+One E2M1 sign-magnitude nibble per element. The three low bits index magnitudes
+`[0, 0.5, 1, 1.5, 2, 3, 4, 6]`; bit 3 is the sign, including for zero. One E4M3FN scale
+word covers each group of 16 consecutive columns in a matrix row. Valid scales are words
+`0x00..0x7e` (positive zero or positive finite, including subnormals). The group-scaled
+value is `decode_e2m1(code) * decode_e4m3fn(scale)`. Qwen4 stores an additional FP32
+multiplier per matrix in a separate object; multiply the group-scaled value by that
+multiplier. This format has no per-group integer zero point, codebook, or in-record matrix
+multiplier. Its storage layout is [`moe-expert-tiles-v1`](storage-layouts.md#moe-expert-tiles-v1).
+
+## Block-scaled `NVFP4`
+
+The Qwen4 DFlash2 companion uses the same E2M1 code words and valid G16 E4M3FN scale words as
+above, but stores one finite, strictly positive FP32 **divisor** `d` in each matrix payload.
+The represented value is `decode_e2m1(code) * decode_e4m3fn(scale) / d`. Zero group scale is
+legal; the matrix divisor cannot be zero. The storage layout is
+[`blockscale-k16-m128x4-v1`](storage-layouts.md#blockscale-k16-m128x4-v1).
 
 ## Grouped codebook: `LQ4`
 

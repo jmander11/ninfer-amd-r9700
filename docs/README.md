@@ -33,7 +33,8 @@ Artifacts and model implementation:
 - `maintainer/storage-layouts.md`: registered physical layouts.
 - `maintainer/qwen3.8-27b-model.md`: shared Qwen3 family mathematics used by Qwen3.8-27B.
 - `maintainer/r9700-integer-artifact-candidate.md`: provisional/evaluation integer artifacts and final recipe-selection contract.
-- `maintainer/qwen3.8-27b-artifact.md`: sole target inventory, conversion, and binding contract.
+- `maintainer/qwen3.8-27b-artifact.md`: production target inventory, conversion, and binding contract.
+- `maintainer/qwen4-35b-a3b-artifact.md`: AMD Qwen4 base and DFlash2 artifacts, offline CPU conversion, and standalone C++ binding (not yet supported by the Engine).
 
 ## Maintainer workflow and evidence
 

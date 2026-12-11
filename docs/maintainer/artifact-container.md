@@ -2,7 +2,7 @@
 
 `.ninfer` v2 is the sole C++ product artifact. The container owns framing, an exact JSON object directory, aligned payload ranges, and the `(model_id, weights_id)` identity. Target code owns the meaning and complete inventory of those objects.
 
-Cache consumers use `Reader::tensor_content_identity` for SHA-256 over explicitly selected tensor descriptors and encoded payload ranges. Target binding owns those selections; the generic reader owns validation, range normalization and hashing for each registered storage layout. Native tiled row ranges align to N16. Resource bytes and file metadata are excluded; the digest does not identify the entire container. The reader links OpenSSL Crypto, supplied by the host or container toolchain.
+Cache consumers use `Reader::tensor_content_identity` for SHA-256 over explicitly selected tensor descriptors and encoded payload ranges. Target binding owns those selections; the generic reader owns validation, range normalization and hashing for each registered storage layout. Native R9700 tiled row ranges align to N16; block-scaled NVFP4 ranges align to N128 and include the stored divisor. Routed expert banks support whole-tensor selections only. Resource bytes and file metadata are excluded; the digest does not identify the entire container. The reader links OpenSSL Crypto, supplied by the host or container toolchain.
 
 ## Framing
 
@@ -20,6 +20,7 @@ A tensor entry has exactly `name`, `kind`, `shape`, `format`, `layout`, `offset`
 
 - Numeric formats: `BF16`, `FP32`, `I32`, `Q4G64_F16S`, `Q5G64_F16S`, `Q6G64_F16S`, `W8G32_F16S`, `F8E4M3_ROW_F32S`, and `LQ4`.
 - Tensor layouts: `contiguous-le-v1`, `row-split-k128-v1`, `r9700-q4g64-n16-k16-v1`, `r9700-w8g32-n16-k16-v1`, `row-scaled-k128-v1`, and `r9700-lq4-n16k64-v1`.
+- `E2M1G16_E4M3FN` / `moe-expert-tiles-v1` serves the [AMD Qwen4 base artifact](qwen4-35b-a3b-artifact.md); `NVFP4` / `blockscale-k16-m128x4-v1` serves its [DFlash2 companion](qwen4-35b-a3b-artifact.md#10-optional-causal-dflash2-companion). Both pairs are available to standalone C++ binding and Python conversion; Qwen4 is not yet registered with the Engine.
 - Resource encoding: `raw-bytes-v1`.
 - Production identity: `qwen3.8-27b/r9700-lq4`.
 - Provisional evaluation identities: `qwen3.8-27b/r9700-int-candidate`, `qwen3.8-27b/r9700-w8g32-mse-eval`, `qwen3.8-27b/r9700-q4g64-n16k16-eval`, `qwen3.8-27b/r9700-q4-w8-n16k16-eval`, `qwen3.8-27b/r9700-q4-w8-mse-n16k16-eval`, `qwen3.8-27b/r9700-w8-bf16-embed-eval`, `qwen3.8-27b/r9700-w8-bf16-attn-qk-eval`, `qwen3.8-27b/r9700-w8-bf16-attn-vo-eval`, and `qwen3.8-27b/r9700-w8-bf16-gdn-qk-eval`.

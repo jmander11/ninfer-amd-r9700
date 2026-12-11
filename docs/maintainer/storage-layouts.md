@@ -1,6 +1,6 @@
 # Persistent storage layouts
 
-NInfer v2 registers seven tensor layouts and one resource encoding. Payload offsets are relative to the container payload and tensor starts are 256-byte aligned.
+NInfer v2 registers eight tensor layouts and one resource encoding. Payload offsets are relative to the container payload and tensor starts are 256-byte aligned.
 
 ## `contiguous-le-v1`
 
@@ -39,7 +39,7 @@ The selective-protected canonical-Q4 DFlash companion requires this layout for `
 
 ## `row-scaled-k128-v1`
 
-This layout accepts rank-two `F8E4M3_ROW_F32S` matrices `[N,K]`. It pads K upward to 128 and stores the row-major E4M3FN code plane `[N][Kpad]` at offset zero (padding codes zero), then the little-endian FP32 row multipliers `[N]` at the next 256-byte boundary.
+This layout accepts rank-two `F8E4M3_ROW_F32S` matrices `[N,K]`. It pads K upward to 128 and stores the row-major E4M3FN code plane `[N][Kpad]` at offset zero (padding codes zero), then the little-endian FP32 row multipliers `[N]` at the next 256-byte boundary. The inter-plane padding is zero, and the payload ends after the last multiplier.
 
 ## `r9700-lq4-n16k64-v1`
 
@@ -50,6 +50,50 @@ This layout accepts rank-two `LQ4` matrices `[N,K]` with `N` divisible by 16 and
 3. FP32 row multipliers `[N]` at the next 256-byte boundary.
 
 A wave of the small-T kernel reads one contiguous 512-byte code tile per 64-column step; the prefill kernel stages 4 KiB of contiguous tiles per 128-row slab. Plane sizes equal a row-major layout; the tiling is a storage permutation only.
+
+## `moe-expert-tiles-v1`
+
+This layout accepts `E2M1G16_E4M3FN` with shape `[E,H,I]`, where `E` is the
+record count and `H` and `I` are positive multiples of 128. A record stores gate and up matrices
+`[I,H]` and down `[H,I]`. Object starts and record strides are aligned to 256 bytes.
+
+- Gate|up chunks come first, ordered by `row_tile * (H/128) + k_chunk`. Each holds 16 gate
+  rows followed by the same 16 up rows, across the same 128 consecutive K columns. Local rows
+  `0..15` are gate and `16..31` are up.
+- Down chunks follow in `row_tile * (I/128) + k_chunk` order, each covering 32 rows and 128 K.
+- A chunk is 2,304 bytes: 256 scale bytes followed by 2,048 code bytes. For local row `rho` and
+  local column `kappa`, let `g = rho % 8`, `k = rho // 8`, `c = kappa // 32`, `i = kappa % 32`,
+  and `L = 4*g + c`. Offsets are relative to the start of the chunk:
+
+  ```text
+  scale_byte = 8*L + 2*k + i//16
+  code_byte  = 256 + 16*(32*(i//8) + L) + 4*k + (i%8)//2
+  code_shift = 4*(i%2)                  # low nibble for the even column
+  ```
+
+- The record stride is `align_up(2304 * ((I/16)*(H/128) + (H/32)*(I/128)), 256)`.
+  Record padding, if any, is zero; there is no header or matrix multiplier inside a record.
+  The payload is exactly `E * record_stride` bytes.
+
+For the closed Qwen4 inventory, the multipliers and layer/expert order are specified in the
+[Qwen4 artifact contract](qwen4-35b-a3b-artifact.md#6-routed-experts).
+
+## `blockscale-k16-m128x4-v1`
+
+This layout accepts only `NVFP4` rank-two `[N,K]` matrices, with `N` a positive
+multiple of 128 and `K` a positive multiple of 64. The row-major E2M1 code plane is `N*K/2` bytes;
+the even column is the low nibble. The E4M3FN scale plane starts at the next 256-byte boundary
+(which is already the end of the code plane for these shapes) and occupies `N*K/16` bytes.
+The final four bytes are the little-endian FP32 weight divisor.
+
+For logical row `r` and group `g = k//16`, the scale byte offset relative to its plane is:
+
+```text
+((r//128)*(K//64) + g//4)*512 + (r%32)*16 + ((r%128)//32)*4 + g%4
+```
+
+The layout preserves the code and scale words and the divisor exactly. See the
+[Qwen4 companion contract](qwen4-35b-a3b-artifact.md#10-optional-causal-dflash2-companion).
 
 ## `raw-bytes-v1`
 
