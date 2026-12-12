@@ -2,6 +2,7 @@
 
 #include "targets/qwen4/impl/runtime/stream_safety.h"
 
+#include <algorithm>
 #include <stdexcept>
 
 namespace ninfer::targets::qwen4 {
@@ -38,12 +39,12 @@ std::size_t State::lane_index(int lane) const {
     return static_cast<std::size_t>(lane);
 }
 
-void State::open(int lane, int reserve_tokens, bool reset_state) {
+void State::open(int lane, int reserve_tokens, bool reset_state, std::uint32_t minimum_pages) {
     auto& member = members_[lane_index(lane)];
     if (member.qsa || !qsa_) throw std::logic_error("Qwen4: lane not available");
     if (reserve_tokens < 1 || reserve_tokens > context_)
         throw std::out_of_range("Qwen4: lane reservation outside context");
-    member.qsa.emplace(*qsa_, pages_for_tokens(reserve_tokens));
+    member.qsa.emplace(*qsa_, std::max(pages_for_tokens(reserve_tokens), minimum_pages));
     try {
         member.qsa->bind_row(lane);
         if (reset_state) {

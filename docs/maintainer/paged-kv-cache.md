@@ -1,6 +1,6 @@
 # Paged context store: default NVFP4 and opt-in FP8-K/INT4-V and TQ-K4-V3
 
-This document defines growing key/value storage and publication for Qwen3.8-27B and Qwen4-35B-A3B on R9700, including attention access and retained prefixes. Live suspension and SSD storage are Qwen3.8-27B-only; Qwen4's QSA and continuation contracts are below. The attention and Op references define kernel arithmetic; `concurrent-inference-architecture.md` defines scheduling.
+This document defines growing key/value storage and publication for Qwen3.8-27B and Qwen4-35B-A3B on R9700, including attention access, retained prefixes and live RAM suspension. SSD storage is Qwen3.8-27B-only; Qwen4's QSA and continuation contracts are below. The attention and Op references define kernel arithmetic; `concurrent-inference-architecture.md` defines scheduling.
 
 ## 1. Product contract
 
@@ -198,8 +198,8 @@ continuation includes all five cyclic BF16 K/V banks and valid pending feature c
 history into the destination's committed PLE slot. Flush pending DFlash features before suffix
 prefill. Neither a provisionally sealed index block nor the final sampled token lengthens `F`.
 
-RAM images transfer `ceil(F/64)` complete 70-plane pages (622,080 bytes per NVFP4 page, 545,280
-per TQ page), plus the ledger and current continuation. Only tokens `< F` and `floor(F/4)` sealed
+Retained RAM images transfer `ceil(F/64)` complete 70-plane pages (622,080 bytes per NVFP4 page,
+545,280 per TQ page), plus the ledger and current continuation. Only tokens `< F` and `floor(F/4)` sealed
 blocks are visible. Optional rewrite/rollback images add fixed state, not duplicate pages. Each
 fixed image carries 65,033,216 payload bytes without a drafter, or 75,682,816 with the active ring
 and a width-eight tap field; RAM adds a 256-byte versioned metadata area per image. Restore uses
@@ -208,6 +208,12 @@ payload size, frontier and pending count before destination writes; it is not a 
 fingerprint. A system anchor saves only the marked frontier and its tail, and retains its RAM LRU
 entry after restore. Capture fences the next mutation, even if it would only change the last
 partial page. The legacy Qwen3.8-27B RAM/disk schemas below do not encode Qwen4 images.
+
+Live suspension adds the mapped-page floor (including any speculative tail), any existing rewrite
+and rollback images, and the exact penalties count panel when used. The per-request anchor,
+sampling law, adaptive evidence and p-less calibration move with the logical request. The window
+can shrink only future entitlement; restored pages beyond `F` still publish no input or index
+block. A live image borrows a secured credit and has no prefix index entry or disk path.
 
 Each sealed index key pools four consecutive raw projections in slot order, with a BF16 cast
 before FP32 norm and RoPE at the first slot. Only a write to the fourth slot seals or re-seals a
@@ -374,7 +380,7 @@ Every resident outside the completion cohort has allocatable image credit throug
 
 Unused future entitlement is reclaimed before suspension when it can satisfy a concrete admission or growth. Target planning retains mapped current/speculative pages and an immediately useful next output window; shrinking never drops current state or reduces lifetime output/context bounds. The scheduler searches target-produced window vectors, commits only the required slack release, and shrinks backed residents' arena credits accordingly. Physical page rounding and backend verification headroom remain target-owned. Suspended-window planning retains the captured mapped-page floor, including settled speculative tails, so a shrunken logical window cannot underfund exact restoration.
 
-Only settled committed state is captured, including exact three-plane bytes/publications, GDN, backend cyclic state, hidden/anchor and required recovery checkpoints. Source GPU pages and lane remain owned until capture fences complete; resume binds free pages and potentially a different physical lane, restores the current frontier, then enters decode without prefill, resampling or output replay. Transfer failure preserves the source or secured image. A growth-blocked lane beside other residents suspends the newest residents admitted after it, one capture at a time, until its growth fits; with none it waits. The detailed bounded fairness and completion-cohort lifecycle are owned by §5.8 of `concurrent-inference-architecture.md`. This path remains under qualification. The initial one-protected-request C8 experiment showed no throughput benefit because RAM credits limited residency to the same five requests as full reservation; the completion-cohort correction requires its own matched measurement.
+Only a settled continuation is captured, including the selected codec's mapped planes, GDN, backend cyclic state, tail and anchor, and required recovery checkpoints. Source GPU pages and lane remain owned until capture fences complete; resume binds free pages and potentially a different physical lane, restores the current frontier, then enters decode without prefill, resampling or output replay. Transfer failure preserves the source or secured image. Victim eligibility, newest-first ordering, and the completion-cohort lifecycle are defined in [RAM-on window pressure and live suspension](concurrent-inference-architecture.md#58-ram-on-window-pressure-and-live-suspension).
 
 Optional-cache occupancy reports indexed live cache images; retired in-flight buffers and unmaterialized live-image credits still consume allocator capacity and cannot be treated as free space merely because they are outside that occupancy figure.
 

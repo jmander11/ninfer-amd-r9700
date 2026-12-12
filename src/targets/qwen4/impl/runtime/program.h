@@ -76,7 +76,8 @@ public:
 
     [[nodiscard]] bool continuation_ready(int lane) const;
     [[nodiscard]] std::uint32_t entitlement(int lane) const;
-    void resize(int lane, int reserve_tokens);
+    [[nodiscard]] std::uint32_t mapped_pages(int lane) const;
+    void resize(int lane, int reserve_tokens, std::uint32_t minimum_pages = 0);
     [[nodiscard]] const ContinuationLayout& continuation_layout() const { return continuation_; }
     [[nodiscard]] ContinuationHeader continuation_header(int lane) const;
     [[nodiscard]] bool matches_continuation(const ContinuationHeader&, std::size_t payload_bytes,
@@ -84,16 +85,19 @@ public:
     void validate_continuation(const ContinuationHeader&, std::size_t payload_bytes,
                                std::size_t ledger_tokens) const;
     void pack_continuation(int lane, std::span<std::byte>, hipMemcpyKind, hipStream_t) const;
-    [[nodiscard]] std::size_t page_image_bytes(std::uint32_t frontier) const;
-    void pack_pages(int lane, std::uint32_t frontier, std::span<std::byte>, hipStream_t) const;
+    [[nodiscard]] std::size_t page_image_bytes(std::uint32_t pages) const;
+    void pack_pages(int lane, std::uint32_t pages, std::span<std::byte>, hipStream_t) const;
     void restore_resident(int lane, int reserve_tokens, std::span<const TokenId> ledger,
                           const ContinuationHeader&, std::span<const std::byte> image);
     void fork_resident(int to, int from, int reserve_tokens, std::span<const TokenId> ledger,
                        const ContinuationHeader&, std::span<const std::byte> checkpoint);
     void stage_ram_restore(int lane, int reserve_tokens, std::size_t ledger_tokens,
                            const ContinuationHeader&, std::span<const std::byte> image,
-                           std::span<const std::byte> pages, const DeviceContext&);
-    void publish_continuation(int lane, const ContinuationHeader&, std::span<const TokenId> ledger);
+                           std::span<const std::byte> pages, const DeviceContext&,
+                           std::uint32_t mapped_pages = 0);
+    void publish_continuation(int lane, const ContinuationHeader&, std::span<const TokenId> ledger,
+                              const runtime::AdaptiveDraftState& evidence = {});
+    [[nodiscard]] const auto& draft_evidence(int lane) const { return draft_evidence_.at(lane); }
     [[nodiscard]] std::span<std::byte> checkpoint_storage(int lane, int index);
     [[nodiscard]] int prefill_chunk_limit() const { return chunk_; }
 
@@ -121,7 +125,7 @@ private:
 
     void unpack_continuation(int lane, const ContinuationHeader&, std::span<const std::byte>,
                              hipMemcpyKind, hipStream_t);
-    void open_image(int lane, int reserve_tokens, std::uint32_t frontier);
+    void open_image(int lane, int reserve_tokens, std::uint32_t frontier, std::uint32_t mapped_pages);
 
     int chunk_;
     ProgramMemory memory_;

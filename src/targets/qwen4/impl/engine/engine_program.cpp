@@ -1,5 +1,6 @@
 #include "targets/qwen4/impl/engine/engine_program.h"
 
+#include "core/capacity_exhausted.h"
 #include "core/device.h"
 #include "ninfer/ops/p_less_proposal_calibration.h"
 #include "ninfer/ops/sampling.h"
@@ -18,6 +19,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <unordered_map>
+#include <utility>
 
 namespace ninfer::targets::qwen4 {
 namespace {
@@ -65,9 +68,18 @@ ProgramOptions sampler_already_allocated(ProgramOptions options) {
     return options;
 }
 
-int reserve_tokens(const RequestPlanSummary& plan) {
-    return static_cast<int>(plan.prompt_tokens + std::max(plan.effective_output_tokens, 1U) - 1);
+std::uint32_t window_end(std::uint32_t prompt, std::uint32_t output) {
+    return prompt + std::max(output, 1U) - 1;
 }
+
+int reserve_tokens(const RequestPlanSummary& plan) {
+    return static_cast<int>(window_end(plan.prompt_tokens, plan.window_output_tokens));
+}
+
+bool tracks_counts(const ResolvedSamplingParameters& s) {
+    return s.temperature > 0 && !s.p_less && (s.presence_penalty != 0 || s.frequency_penalty != 0);
+}
+constexpr std::size_t kCountBytes = kTokenDomain * sizeof(std::int32_t);
 
 PrefixReusePath rewrite_path(qwen3::RewriteCheckpointKind kind) {
     return kind == qwen3::RewriteCheckpointKind::TurnClosure ? PrefixReusePath::RestoreTurnCheckpoint
@@ -93,6 +105,7 @@ struct EngineProgram::Impl {
         std::optional<std::uint32_t> capture_system;
         ContinuationHeader rewrite, rollback, staged;
         BeginSummary begin;
+        std::uint32_t output_limit = 0, window_output = 0;
         bool retain_resident = false, turn_closed = false;
         std::uint64_t recency = 0;
         TokenId next_input = -1; // only set when executor commits a generated token
@@ -103,6 +116,21 @@ struct EngineProgram::Impl {
         float draft_temperature = 0.4F;
         std::array<unsigned, ops::kPLessProposalCalibrationTemperatureCount> trials{};
         std::array<double, ops::kPLessProposalCalibrationTemperatureCount> agreement{};
+
+        [[nodiscard]] std::uint32_t reservation_end(std::uint32_t output_tokens) const {
+            return std::max(static_cast<std::uint32_t>(ledger.size()),
+                            window_end(begin.prompt_tokens, output_tokens));
+        }
+    };
+
+    struct Suspended {
+        enum class Phase { Saving, Parked, Loading };
+        Phase phase = Phase::Saving;
+        std::uint32_t lane = 0, mapped_pages = 0, resumed_output = 0;
+        std::uint64_t image = 0;
+        Lane entry;
+        ContinuationHeader loaded;
+        AdaptiveDraftState evidence;
     };
 
     Impl(DeviceContext& context, const ModelView& model, const ExpertRecordSource& experts,
@@ -147,9 +175,38 @@ struct EngineProgram::Impl {
             return Image{entry.rollback, program.checkpoint_storage(lane, 1)};
         return Image{entry.rewrite, program.checkpoint_storage(lane, 0)};
     }
+    [[nodiscard]] std::size_t image_bytes() const {
+        return program.continuation_layout().bytes + ContinuationHeader::kStorageBytes;
+    }
+    [[nodiscard]] ExecutionWindow execution_window(std::uint32_t prompt, std::uint32_t output,
+        std::uint32_t committed, std::uint32_t mapped, std::size_t checkpoints, bool counts) const {
+        const auto end = std::max(committed, window_end(prompt, output));
+        const auto pages = std::max(mapped, pages_for_tokens(end));
+        return {{1, pages, 0}, output, ram ? tier::ExactRamRecord::packed_bytes(
+            end, program.page_image_bytes(pages), (1 + checkpoints) * image_bytes(),
+            counts ? kCountBytes : 0) : 0};
+    }
+    [[nodiscard]] ExecutionWindow execution_window(const Lane& entry, std::uint32_t output,
+                                                     std::uint32_t mapped) const {
+        if (output > entry.output_limit) throw std::logic_error("Qwen4 window exceeds request lifetime");
+        return execution_window(entry.begin.prompt_tokens, output, entry.ledger.size(), mapped,
+            (entry.rewrite.frontier != 0) + (entry.rollback.frontier != 0),
+            tracks_counts(entry.execution.sampling));
+    }
+    void fund_admission(RequestPlan& plan, std::uint32_t source_rewrite) const {
+        auto& s = plan.resources;
+        // A rewrite before the hit needs an existing compatible head. At the hit
+        // it can be copied from the restored state; beyond it, prefill captures it.
+        const bool rewrite = plan.rewrite && (plan.rewrite->frontier >= s.reusable_prompt_tokens ||
+                                             plan.rewrite->frontier == source_rewrite);
+        s.suspension_bytes = execution_window(s.prompt_tokens, s.window_output_tokens, 0, 0,
+            rewrite + plan.captures_rollback(), tracks_counts(plan.execution.sampling)).suspension_bytes;
+    }
     [[nodiscard]] std::uint64_t capture(std::uint32_t lane, bool system, bool full,
-                                        std::span<const std::uint64_t> keep);
-    [[nodiscard]] std::optional<tier::RamMatch> ram_match(std::span<const TokenId> ids,
+                                        std::span<const std::uint64_t> keep, std::uint64_t owner = 0);
+    [[nodiscard]] std::pair<ContinuationHeader, std::span<const std::byte>> read_image(
+        const tier::ExactRamView&, std::size_t index) const;
+    [[nodiscard]] std::optional<tier::ExactRamMatch> ram_match(std::span<const TokenId> ids,
         std::span<const std::uint64_t> hashes, std::optional<std::uint32_t> system = {}) const {
         return ram->plan_exact(ids, hashes, [&](std::span<const std::byte> image, std::uint32_t frontier) {
             if (image.size() < ContinuationHeader::kStorageBytes) return false;
@@ -171,10 +228,7 @@ struct EngineProgram::Impl {
         auto& entry = lanes.at(lane);
         if (!terminal) {
             const auto& sampling = entry.execution.sampling;
-            if (sampling.temperature > 0 && !sampling.p_less &&
-                (sampling.presence_penalty != 0 || sampling.frequency_penalty != 0)) {
-                entry.generated.push_back(token);
-            } else if (sampling.p_less && sampling.temperature > 0) {
+            if (tracks_counts(sampling) || (sampling.p_less && sampling.temperature > 0)) {
                 entry.generated.push_back(token);
             }
             entry.next_input = token;
@@ -190,8 +244,7 @@ struct EngineProgram::Impl {
             .frequency_penalty = s.frequency_penalty, .p_less = s.p_less ? 1 : 0, .seed = s.seed};
         // sample() tentatively increments this token's counter. Rejection restores it from
         // the committed host ledger; cancelled/failed lanes are discarded.
-        if (s.temperature > 0 && !s.p_less &&
-            (s.presence_penalty != 0 || s.frequency_penalty != 0)) {
+        if (tracks_counts(s)) {
             cfg.token_counts = static_cast<std::int32_t*>(counts(lane).data);
         }
         cfg.suppressed_token_count = static_cast<std::int32_t>(exec.suppressed_token_count);
@@ -357,6 +410,7 @@ struct EngineProgram::Impl {
     std::optional<SpeculationLog> numeric;
     std::uint64_t next_serial = 0, batch_serial = 0, retain_clock = 0;
     std::optional<tier::KVRamCache> ram;
+    std::unordered_map<std::uint64_t, Suspended> suspended;
 };
 
 EngineProgram::EngineProgram(DeviceContext& device, const ModelView& model,
@@ -408,8 +462,19 @@ RequestBasePlan EngineProgram::plan_request_base(const qwen3::PreparedPrompt& pr
     s.effective_limit_reason = s.effective_output_tokens == s.requested_output_tokens
         ? FinishReason::OutputLimit : FinishReason::ContextCapacity;
     const auto writes = std::max(s.effective_output_tokens, 1u) - 1;
-    s.admission = s.lifetime_admission = {1, pages_for_tokens(n + writes), 0};
-    s.window_output_tokens = s.effective_output_tokens;
+    s.lifetime_admission = {1, pages_for_tokens(n + writes), 0};
+    const bool windows = chunked_execution_enabled();
+    if (windows && s.effective_output_tokens && !execution.reservation_window_tokens)
+        throw std::invalid_argument("Qwen4 chunked admission needs a positive output window");
+    const auto output = windows ? std::min({8192U, execution.reservation_window_tokens,
+                                            s.effective_output_tokens}) : s.effective_output_tokens;
+    // The cold route can capture its rewrite boundary, but has no source to roll back to.
+    const bool checkpoints = plan.hashes && execution.cache_write && data.identity.rewrite_checkpoint;
+    const auto window = impl_->execution_window(n, output, 0, 0, checkpoints,
+                                                 tracks_counts(execution.sampling));
+    s.admission = window.admission;
+    s.window_output_tokens = output;
+    s.suspension_bytes = window.suspension_bytes;
     const auto chunk = static_cast<std::uint32_t>(impl_->program.prefill_chunk_limit());
     s.service_work_quanta = (n + chunk - 1) / chunk + writes;
     if (data.generation_recovery) {
@@ -453,6 +518,7 @@ RequestPlan EngineProgram::plan_request_for_lane(std::uint32_t lane, const qwen3
         consider(entry.rewrite.frontier, rewrite_path(entry.rewrite_spec->kind));
     if (ready(entry.rollback))
         consider(entry.rollback.frontier, PrefixReusePath::RestoreTurnRollback);
+    if (plan.source_lane) impl_->fund_admission(plan, entry.rewrite.frontier);
     return plan;
 }
 AdmissionResources EngineProgram::admission_capacity() const {
@@ -520,6 +586,8 @@ PrefillStepResult EngineProgram::start_prefill_lane(std::uint32_t lane, qwen3::P
     }
     entry.retain_resident = plan.execution.allow_prefix_reuse && data.identity.reusable;
     entry.execution = plan.execution;
+    entry.output_limit = plan.summary().effective_output_tokens;
+    entry.window_output = plan.summary().window_output_tokens;
     entry.turn_closed = false;
     entry.phase = Impl::Phase::Prefill;
     entry.staged = {};
@@ -558,7 +626,7 @@ PrefillStepResult EngineProgram::start_prefill_lane(std::uint32_t lane, qwen3::P
     }
     const bool cache_writable = entry.retain_resident && entry.execution.cache_write;
     entry.rollback = {};
-    if (reuse && reuse < data.token_ids.size() && cache_writable) self.snapshot(lane, 1, entry.rollback);
+    if (plan.captures_rollback()) self.snapshot(lane, 1, entry.rollback);
     entry.capture_system.reset();
     if (cache_writable && self.ram && self.options.system_prompt_limit && data.system_prompt_frontier &&
         *data.system_prompt_frontier > reuse && (!plan.hashes || !self.ram_match(
@@ -574,8 +642,7 @@ PrefillStepResult EngineProgram::start_prefill_lane(std::uint32_t lane, qwen3::P
         entry.speculative.rounds_per_draft.resize(k + 1);
         entry.serial = ++self.next_serial;
     }
-    if (plan.execution.sampling.temperature > 0 && !plan.execution.sampling.p_less &&
-        (plan.execution.sampling.presence_penalty != 0 || plan.execution.sampling.frequency_penalty != 0)) {
+    if (tracks_counts(plan.execution.sampling)) {
         const auto counts = self.counts(lane);
         HIP_CHECK(hipMemsetAsync(counts.data, 0, counts.bytes(), self.device.stream));
     }
@@ -724,8 +791,7 @@ void EngineProgram::resolve_pending_batch(std::span<const std::uint32_t> members
             // with the new eligibility next round, without appending the preceding token twice.
             if (rejected[row]) {
                 const auto& s = entry.execution.sampling;
-                if (s.temperature > 0 && !s.p_less &&
-                    (s.presence_penalty != 0 || s.frequency_penalty != 0)) {
+                if (tracks_counts(s)) {
                     const auto token = self.records.tokens[row];
                     auto count = self.counts(lane).slice(0, token, 1);
                     ops::set_i32_scalar(count, static_cast<std::int32_t>(
@@ -948,9 +1014,9 @@ void EngineProgram::fork_retained_lane(std::uint32_t to, std::uint32_t from, con
 }
 
 std::uint64_t EngineProgram::Impl::capture(std::uint32_t lane, bool system, bool full,
-                                           std::span<const std::uint64_t> keep) {
+                                           std::span<const std::uint64_t> keep, std::uint64_t owner) {
     const auto& entry = lanes[lane];
-    if (!ram || !entry.retain_resident || !entry.execution.cache_write ||
+    if (!ram || (!owner && (!entry.retain_resident || !entry.execution.cache_write)) ||
         !program.continuation_ready(lane)) return 0;
     check_ledger(lane);
     const bool cut = !full && !system && entry.turn_closed && entry.rewrite_spec &&
@@ -967,12 +1033,14 @@ std::uint64_t EngineProgram::Impl::capture(std::uint32_t lane, bool system, bool
         exact.images[2] = {PrefixReusePath::RestoreTurnRollback, entry.rollback.frontier,
                            entry.hashes[entry.rollback.frontier]};
     }
-    exact.page_bytes = program.page_image_bytes(current.frontier);
-    exact.image_bytes = program.continuation_layout().bytes + ContinuationHeader::kStorageBytes;
+    const auto mapped = owner ? program.mapped_pages(lane) : pages_for_tokens(current.frontier);
+    exact.page_bytes = program.page_image_bytes(mapped);
+    exact.image_bytes = image_bytes();
+    exact.live_tail_bytes = owner && tracks_counts(entry.execution.sampling) ? kCountBytes : 0;
     device.order_copy_after_compute();
     return ram->capture_exact(system, std::span(entry.ledger).first(current.frontier), exact,
-        device.copy_stream, keep, [&](auto pages, auto images) {
-            program.pack_pages(lane, current.frontier, pages, device.copy_stream);
+        device.copy_stream, keep, [&](auto pages, auto images, auto live_tail) {
+            program.pack_pages(lane, mapped, pages, device.copy_stream);
             const std::array headers{current, entry.rewrite, entry.rollback};
             for (std::size_t i = 0; i < headers.size(); ++i) {
                 if (!exact.images[i].frontier) continue;
@@ -985,8 +1053,26 @@ std::uint64_t EngineProgram::Impl::capture(std::uint32_t lane, bool system, bool
                 else HIP_CHECK(hipMemcpyAsync(payload.data(), program.checkpoint_storage(lane,
                        i == 2 ? 1 : 0).data(), payload.size(), hipMemcpyDeviceToHost, device.copy_stream));
             }
-        }).entry_id;
+            if (!live_tail.empty()) {
+                HIP_CHECK(hipMemcpyAsync(live_tail.data(), counts(lane).data, live_tail.size(),
+                                         hipMemcpyDeviceToHost, device.copy_stream));
+            }
+        }, owner).entry_id;
 }
+
+std::pair<ContinuationHeader, std::span<const std::byte>> EngineProgram::Impl::read_image(
+    const tier::ExactRamView& view, std::size_t slot) const {
+    ContinuationHeader header;
+    const auto image = view.image(slot);
+    if (image.size() < ContinuationHeader::kStorageBytes)
+        throw CacheRestoreFailure("Qwen4 RAM continuation header is missing");
+    std::memcpy(&header, image.data(), sizeof(header));
+    const auto payload = image.subspan(ContinuationHeader::kStorageBytes);
+    program.validate_continuation(header, payload.size(), view.record.images[slot].frontier);
+    return {header, payload};
+}
+
+#include "targets/qwen4/impl/engine/execution_windows_impl.h"
 
 RequestPlan EngineProgram::plan_ram_reuse(const qwen3::PreparedPrompt& prompt, const RequestBasePlan& base) const {
     const auto& data = qwen3::PreparedPromptAccess::view(prompt);
@@ -997,6 +1083,7 @@ RequestPlan EngineProgram::plan_ram_reuse(const qwen3::PreparedPrompt& prompt, c
             plan.resources.disk_reuse_path = hit->reuse;
             plan.resources.reuse_source = PrefixReuseSource::HostRam;
             plan.resources.ram_entry_id = hit->entry_id;
+            impl_->fund_admission(plan, hit->rewrite_frontier);
         }
     }
     return plan;
@@ -1044,21 +1131,11 @@ void EngineProgram::restore_ram_entry(std::uint32_t lane, std::uint64_t id, cons
         if (head == heads.end()) throw CacheRestoreFailure("Qwen4 RAM plan lost its frontier",
                                                             CacheRestoreFailureKind::StalePlan);
         const auto index = static_cast<std::size_t>(head - heads.begin());
-        const auto read = [&](std::size_t slot) {
-            ContinuationHeader header;
-            const auto image = view.image(slot);
-            if (image.size() < ContinuationHeader::kStorageBytes)
-                throw CacheRestoreFailure("Qwen4 RAM continuation header is missing");
-            std::memcpy(&header, image.data(), sizeof(header));
-            const auto payload = image.subspan(ContinuationHeader::kStorageBytes);
-            self.program.validate_continuation(header, payload.size(), heads[slot].frontier);
-            return std::pair{header, payload};
-        };
-        const auto [header, payload] = read(index);
+        const auto [header, payload] = self.read_image(view, index);
         const bool keep_rewrite = plan.rewrite && heads[1].frontier && heads[1].frontier <= reuse &&
             heads[1].frontier == plan.rewrite->frontier;
         // Validate every selected image before opening maps or writing destination state.
-        if (keep_rewrite) entry.rewrite = read(1).first;
+        if (keep_rewrite) entry.rewrite = self.read_image(view, 1).first;
         entry.ledger.assign(view.ledger.begin(), view.ledger.begin() + reuse);
         entry.hashes.assign(plan.hashes->begin(), plan.hashes->begin() + reuse + 1);
         self.program.stage_ram_restore(lane, reserve_tokens(plan.summary()), entry.ledger.size(),
@@ -1097,7 +1174,14 @@ void EngineProgram::wait_kv_ram_copies_on_compute() {
     if (impl_->ram) impl_->ram->wait_pending_copies_on_stream(impl_->device.stream);
 }
 void EngineProgram::synchronize_all() { impl_->device.synchronize_all(); }
-void EngineProgram::shutdown_kv_tiers(const LoadProgress&) { wait_kv_ram_copies(); }
+void EngineProgram::shutdown_kv_tiers(const LoadProgress&) {
+    while (!impl_->suspended.empty()) {
+        const auto owner = impl_->suspended.begin()->first;
+        discard_suspended(owner);
+        release_suspension_credit(owner);
+    }
+    wait_kv_ram_copies();
+}
 
 void EngineProgram::abort_lane(std::uint32_t lane) noexcept {
     auto& self = *impl_;
@@ -1115,6 +1199,9 @@ void EngineProgram::set_typical_cycle_reasoning_lane(std::uint32_t lane, bool en
 }
 GenerationTimings EngineProgram::generation_timings_lane(std::uint32_t lane) const {
     return impl_->lanes.at(lane).timings;
+}
+AdaptiveDraftState EngineProgram::adaptive_draft_evidence_lane(std::uint32_t lane) const {
+    return impl_->program.draft_evidence(lane);
 }
 SpeculativeStats EngineProgram::speculative_stats_lane(std::uint32_t lane) const {
     return impl_->lanes.at(lane).speculative;

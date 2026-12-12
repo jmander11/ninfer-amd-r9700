@@ -505,7 +505,7 @@ Under sustained ingress, once the finite queue is full, subsequent requests are 
 
 ### 5.8 RAM-on window pressure and live suspension
 
-Admission selects prefix reuse before funding its live-image credit. Credit allocation can evict unclaimed optional prefixes even when funding fails. If the RAM index changes, reselect the source and fund its actual image at the same output window before claiming it or shrinking the window. A shorter prefix can carry more checkpoint heads and require more backing.
+Admission selects prefix reuse before funding its live-image credit. Credit allocation can evict unclaimed optional prefixes even when funding fails. If the RAM index changes, reselect the source and fund its actual image at the same output window before claiming it or shrinking the window. A shorter prefix can carry more checkpoint heads and require more backing. Qwen4 funds only rewrite heads that the selected source can supply or that the new prefill can capture, and an occupied-turn rollback only for a writable strict suffix hit.
 
 Nonzero `--kv-ram-capacity` automatically enables output windows of at most 8192 tokens; there is no separate selector. Initial admission funds the complete prepared prompt and a bounded output window. Target-owned `ExecutionWindow` values specify exact rounded Main/backend entitlements, cumulative funded output and suspension bytes. Effective output/context limits remain lifetime bounds. Every next legal unit must fit its funded physical writes, including DFlash verification width and MTP provisional lead even when fewer output tokens may commit. A smaller useful window may be granted under pressure.
 
@@ -519,9 +519,9 @@ A completion envelope includes native recovery suffix growth only when the actua
 
 Before admitting queued work into a free lane or suspending a resident for pressured growth, the worker can reclaim unused future window entitlement. The target plans and commits each shrink while retaining all mapped current/speculative pages and at least one useful next output token. The common scheduler uses those exact resource vectors to choose bounded donors and preserve the largest window end that satisfies the concrete transaction, then resizes backed donors' credits. Lifetime output/context limits and completion claims do not shrink. A released window is spent only by the selected admission/growth transaction; the worker does not preempt an unblocked request merely to fill ingress.
 
-Capture occurs after committed decode resolution and deferred GDN folds, never from provisional output or in-flight prefill. It preserves exact current three-plane KV/publication state, recurrent state, hidden/anchor, backend state, rope/ledger identity and required checkpoints. Original Request/OutputSession, RNG, grammar/stop/tool buffering, budget, recovery and published output remain owned by the same request. Copies fence source lifetime; a failure retains the resident source or suspended image. Live images are not prefix lookup entries, optional evictions or disk-spill candidates. No cold re-prefill fallback is permitted for active continuation. Cancellation/shutdown releases every image, credit and lane exactly once.
+Capture occurs after committed decode resolution and deferred GDN folds, never from provisional output or in-flight prefill. It preserves the target's mapped KV and publication frontier, recurrent state, tail and pending anchor, backend state, sampler counts if used, and required checkpoints. Original Request/OutputSession, RNG, grammar/stop/tool buffering, budget, recovery and published output remain owned by the same request. Copies fence source lifetime; a failure retains the resident source or suspended image. Live images are not prefix lookup entries, optional evictions or disk-spill candidates. No cold re-prefill fallback is permitted for active continuation. Cancellation/shutdown releases every image, credit and lane exactly once.
 
-This is the implemented contract under qualification. GPU correctness, live-transfer failure cases and aggregate throughput measurement remain deferred until the user authorizes tests; no measured throughput improvement is claimed.
+This is the implemented contract. Transfer and performance results must distinguish pressured execution from the same workload with enough GPU pages; windowing is a capacity policy, not a speed guarantee.
 
 ## 6. Shared context and state memory
 
@@ -649,14 +649,19 @@ mapping. Scoring's captures count toward lifetime copy totals, not a following g
 
 ### 6.5 Host RAM second tier
 
-On Qwen4, `--kv-ram-capacity` funds only optional completed and opt-in system-prefix images.
-`--kv-ram-system-prompts` enables deduplicated exact system anchors in the same arena. They are
-captured at the renderer's boundary, with an event before suffix prefill can mutate state, and
-released rather than consumed after a hit. RAM uses Qwen4's own continuation representation with
-the shared allocator, claims, FIFO/LRU and copy fences; see [paged KV](paged-kv-cache.md#qwen4-continuation-images).
-Qwen4 keeps full-lifetime reservations, whole-chunk scheduling and no disk/idle-expiry tier.
+On both targets, `--kv-ram-capacity` enables a startup-fixed pinned-host budget shared by optional
+completed-prefix caching and the secured live continuation images/credits of §5.8. The default is
+`off`. It changes active admission to bounded output windows but does not enlarge GPU pools or move
+Device Graph addresses. The remaining completed-prefix policy concerns optional cache entries, not
+live images.
 
-On Qwen3.8-27B, `--kv-ram-capacity` enables a startup-fixed pinned-host budget shared by optional completed-prefix caching and the secured live continuation images/credits of §5.8. The default is `off`. It changes active admission to bounded output windows but does not enlarge GPU pools or move Device Graph addresses. The remaining completed-prefix policy below concerns optional cache entries, not live images.
+Qwen4 uses its own [continuation representation](paged-kv-cache.md#qwen4-continuation-images) with
+the shared allocator, claims, FIFO/LRU and copy fences. `--kv-ram-system-prompts` enables deduplicated
+exact system anchors. They are captured at the renderer's boundary, with a fence before suffix
+prefill can mutate state, and released rather than consumed after a hit. Active Qwen4 continuations
+keep their mapped QSA page floor and carry their request-local picker evidence across lane changes.
+Verify is clipped to the funded write extent, with no extra growing draft KV entitlement. Whole-chunk
+scheduling is unchanged; Qwen4 still has no disk or idle-expiry tier.
 
 When the ladder is enabled (`--context-checkpoints on|a,b,c`; off by default), MTP or DFlash prefill may freeze current GDN into an Engine-wide staging slot during an in-flight prefill (after the Program prefill step compute-syncs that chunk). That freeze borrows slot `C` from the turn-rollback occupant: `occupied=false` before the clobber D2D, pack the ladder head, then H2D rollback GDN and hidden back. DFlash also D2Ds that lane's cyclic local into a 1-lane Engine-wide staging window before the same `d2d_done` fence; host-pack D2H reads that frozen window, not live local. The freeze is not a RAM capture; D2H of staging GDN and cyclic onto the live-lane host log may overlap the next chunk on the same lane. KV pages of the in-flight unit stay off `copy_stream`. `--no-prefix-reuse` disables ladder capture, turn-rollback pin, and restore.
 

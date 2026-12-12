@@ -4,6 +4,7 @@
 #include "targets/qwen4/impl/runtime/speculation.h"
 #include "targets/qwen4/impl/runtime/stream_safety.h"
 
+#include <algorithm>
 #include <atomic>
 
 namespace ninfer::targets::qwen4 {
@@ -34,11 +35,15 @@ bool Program::continuation_ready(int lane) const {
 
 std::uint32_t Program::entitlement(int lane) const { return state_.active(lane).entitlement(); }
 
-void Program::resize(int lane, int reserve_tokens) {
+std::uint32_t Program::mapped_pages(int lane) const {
+    return state_.active(lane).allocation_.mapped_page_count();
+}
+
+void Program::resize(int lane, int reserve_tokens, std::uint32_t minimum_pages) {
     auto& member = state_.members_.at(state_.lane_index(lane));
     if (reserve_tokens < state_.position(lane) || reserve_tokens > state_.context_)
         throw std::logic_error("Qwen4 continuation reservation excludes its frontier");
-    state_.active(lane).resize_entitlement(pages_for_tokens(reserve_tokens));
+    state_.active(lane).resize_entitlement(std::max(pages_for_tokens(reserve_tokens), minimum_pages));
     member.reserve_tokens = reserve_tokens;
 }
 
@@ -115,29 +120,29 @@ void Program::unpack_continuation(int lane, const ContinuationHeader& header,
     }
 }
 
-std::size_t Program::page_image_bytes(std::uint32_t frontier) const {
-    return paged_kv_host_image_bytes(state_.qsa_->pool_, pages_for_tokens(frontier));
+std::size_t Program::page_image_bytes(std::uint32_t pages) const {
+    return paged_kv_host_image_bytes(state_.qsa_->pool_, pages);
 }
 
-void Program::pack_pages(int lane, std::uint32_t frontier, std::span<std::byte> dst,
+void Program::pack_pages(int lane, std::uint32_t pages, std::span<std::byte> dst,
                          hipStream_t stream) const {
     const auto& qsa = state_.active(lane);
     qsa.require_settled();
-    if (frontier > qsa.frontier() || dst.size() != page_image_bytes(frontier))
-        throw std::logic_error("Qwen4 page capture exceeds its settled frontier");
-    pack_paged_kv_allocation_to_host(qsa.allocation_, state_.qsa_->pool_, dst.data(),
-                                     pages_for_tokens(frontier), stream);
+    if (dst.size() != page_image_bytes(pages))
+        throw std::logic_error("Qwen4 page capture has an inconsistent image size");
+    pack_paged_kv_allocation_to_host(qsa.allocation_, state_.qsa_->pool_, dst.data(), pages, stream);
 }
 
 void Program::publish_continuation(int lane, const ContinuationHeader& header,
-                                    std::span<const TokenId> ledger) {
+                                    std::span<const TokenId> ledger,
+                                    const runtime::AdaptiveDraftState& evidence) {
     validate_continuation(header, continuation_.bytes, ledger.size());
     feeder_.restore_history(lane, ledger);
     auto& member = state_.members_[lane];
     member.qsa->install_frontier(header.frontier);
     member.draft_pending = header.draft_pending;
     member.tail_ready = true;
-    draft_evidence_[lane] = {};
+    draft_evidence_[lane] = evidence;
 }
 
 void Program::restore_resident(int lane, int reserve_tokens, std::span<const TokenId> ledger,
@@ -158,12 +163,12 @@ void Program::restore_resident(int lane, int reserve_tokens, std::span<const Tok
     resize(lane, reserve_tokens);
 }
 
-void Program::open_image(int lane, int reserve_tokens, std::uint32_t frontier) {
+void Program::open_image(int lane, int reserve_tokens, std::uint32_t frontier, std::uint32_t mapped_pages) {
     if (reserve_tokens < static_cast<int>(frontier))
         throw runtime::CacheRestoreFailure("Qwen4 continuation exceeds its reservation",
                                           runtime::CacheRestoreFailureKind::DestinationUnavailable);
-    state_.open(lane, reserve_tokens, false);
-    state_.active(lane).materialize_pages(pages_for_tokens(frontier));
+    state_.open(lane, reserve_tokens, false, mapped_pages);
+    state_.active(lane).materialize_pages(mapped_pages);
 }
 
 void Program::fork_resident(int to, int from, int reserve_tokens, std::span<const TokenId> ledger,
@@ -172,7 +177,7 @@ void Program::fork_resident(int to, int from, int reserve_tokens, std::span<cons
     const auto& source = state_.active(from);
     if (header.frontier > source.frontier() || (image.empty() && header.frontier != source.frontier()))
         throw std::logic_error("Qwen4 fork exceeds its source frontier");
-    open_image(to, reserve_tokens, header.frontier);
+    open_image(to, reserve_tokens, header.frontier, pages_for_tokens(header.frontier));
     const auto stream = state_.stream_;
     copy_paged_kv_allocation(source.allocation_, state_.active(to).allocation_, state_.qsa_->pool_,
                               pages_for_tokens(header.frontier), stream);
@@ -202,17 +207,21 @@ void Program::fork_resident(int to, int from, int reserve_tokens, std::span<cons
 
 void Program::stage_ram_restore(int lane, int reserve_tokens, std::size_t ledger_tokens,
                                  const ContinuationHeader& header, std::span<const std::byte> image,
-                                 std::span<const std::byte> pages, const DeviceContext& device) {
+                                 std::span<const std::byte> pages, const DeviceContext& device,
+                                 std::uint32_t mapped_pages) {
     validate_continuation(header, image.size(), ledger_tokens);
+    const auto committed = pages_for_tokens(header.frontier);
+    const auto required = mapped_pages ? mapped_pages : committed;
     const auto one_page = page_image_bytes(1);
-    if (pages.size() % one_page || pages.size() < page_image_bytes(header.frontier) ||
+    if (required < committed || pages.size() % one_page || pages.size() / one_page < required ||
+        (mapped_pages && pages.size() / one_page != mapped_pages) ||
         pages.size() / one_page > state_.qsa_->pool_.logical_page_capacity())
         throw runtime::CacheRestoreFailure("Qwen4 RAM continuation has an invalid page extent");
-    open_image(lane, reserve_tokens, header.frontier);
+    open_image(lane, reserve_tokens, header.frontier, required);
     device.order_copy_after_compute();
     unpack_paged_kv_allocation_from_host(state_.active(lane).allocation_, state_.qsa_->pool_,
-        pages.data(), static_cast<std::uint32_t>(pages.size() / one_page),
-        pages_for_tokens(header.frontier), device.copy_stream);
+        pages.data(), static_cast<std::uint32_t>(pages.size() / one_page), required,
+        device.copy_stream);
     unpack_continuation(lane, header, image, hipMemcpyHostToDevice, device.copy_stream);
 }
 

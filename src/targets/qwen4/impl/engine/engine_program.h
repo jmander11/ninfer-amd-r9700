@@ -21,10 +21,14 @@ struct RequestBasePlan {
 struct RequestPlan : RequestBasePlan {
     std::optional<std::uint32_t> source_lane;
     std::optional<qwen3::RewriteCheckpointSpec> rewrite;
+
+    [[nodiscard]] bool captures_rollback() const noexcept {
+        return hashes && execution.cache_write && resources.reusable_prompt_tokens != 0 &&
+            resources.reusable_prompt_tokens < resources.prompt_tokens;
+    }
 };
 
-// Exact resident and RAM continuation ownership. Every active request still owns
-// its full reservation; live suspension and disk are not part of this surface.
+// Exact resident, retained RAM and live RAM continuation ownership. Disk is disabled.
 class EngineProgram {
 public:
     static constexpr bool exact_continuation_admission = true;
@@ -77,7 +81,21 @@ public:
     void shutdown_kv_tiers(const LoadProgress&);
     [[nodiscard]] bool copy_hold_cancel_settled() const { return kv_ram_copies_ready(); }
     [[nodiscard]] static constexpr std::uint32_t mixed_forward() noexcept { return 0; }
-    [[nodiscard]] static constexpr bool chunked_execution_enabled() noexcept { return false; }
+    [[nodiscard]] bool chunked_execution_enabled() const noexcept;
+    [[nodiscard]] runtime::AdmissionResources completion_resources(const RequestBasePlan&, std::uint32_t prompt_bound) const;
+    [[nodiscard]] runtime::ExecutionWindow plan_window(std::uint32_t lane, std::uint32_t output_tokens) const;
+    [[nodiscard]] runtime::ExecutionWindow plan_suspended_window(std::uint64_t owner, std::uint32_t output_tokens) const;
+    bool shrink_window(std::uint32_t lane, const runtime::ExecutionWindow&);
+    bool grant_window(std::uint32_t lane, const runtime::ExecutionWindow&);
+    bool reserve_suspension_credit(std::uint64_t owner, std::size_t bytes);
+    void release_suspension_credit(std::uint64_t owner);
+    bool start_suspend(std::uint32_t lane, std::uint64_t owner);
+    [[nodiscard]] bool suspension_ready(std::uint64_t owner) const;
+    void finish_suspend(std::uint32_t lane, std::uint64_t owner);
+    bool start_resume(std::uint32_t lane, std::uint64_t owner, const runtime::ExecutionWindow&);
+    [[nodiscard]] bool resume_ready(std::uint64_t owner) const;
+    void finish_resume(std::uint32_t lane, std::uint64_t owner);
+    void discard_suspended(std::uint64_t owner);
 
     runtime::PrefillStepResult start_prefill_lane(std::uint32_t, qwen3::PreparedPrompt&&,
         RequestPlan&&, runtime::TransientRegion, qwen3::OutputSession*, bool);
@@ -93,6 +111,7 @@ public:
     void set_typical_cycle_reasoning_lane(std::uint32_t, bool);
     [[nodiscard]] GenerationTimings generation_timings_lane(std::uint32_t) const;
     [[nodiscard]] SpeculativeStats speculative_stats_lane(std::uint32_t) const;
+    [[nodiscard]] runtime::AdaptiveDraftState adaptive_draft_evidence_lane(std::uint32_t) const;
 
     static void validate_score_options(const ScoreOptions&);
     ScoreResult score(qwen3::PreparedPrompt&&, RequestPlan&&, runtime::TransientRegion,

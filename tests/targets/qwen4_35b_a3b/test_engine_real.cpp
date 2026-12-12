@@ -1,4 +1,8 @@
+#include "artifact/reader.h"
+#include "core/device.h"
 #include "ninfer/engine.h"
+#include "targets/registry.h"
+#include "targets/qwen4/impl/engine/engine_program.h"
 #include "ninfer/ops/qsa.h"
 #include "targets/qwen4/impl/runtime/speculation.h"
 
@@ -60,6 +64,8 @@ struct RamCopyGate {
 };
 RamCopyGate save_gate, load_gate;
 std::atomic<std::uint64_t> restore_copies{0};
+constexpr auto kSavedCounts = ninfer::targets::qwen4::kTokenDomain;
+std::atomic<const std::int32_t*> last_saved_counts{nullptr};
 
 void poison_padding_status(void* arg) {
     static_cast<SpecEgress*>(arg)->status[2 * ninfer::targets::qwen4::kDflashWidth + 7] = 1;
@@ -103,6 +109,9 @@ extern "C" hipError_t __real_hipMemcpyAsync(void*, const void*, std::size_t, hip
 extern "C" hipError_t __wrap_hipMemcpyAsync(void* dst, const void* src, std::size_t size,
                                            hipMemcpyKind kind, hipStream_t stream) {
     using Result = ninfer::ops::QsaAppendResult;
+    if (kind == hipMemcpyDeviceToHost && size == kSavedCounts * sizeof(std::int32_t)) {
+        last_saved_counts = static_cast<const std::int32_t*>(dst);
+    }
     // A Qwen4 GDN recurrent layer's contiguous D2H/H2D image is 2 MiB. D2H is
     // gated before its image copy; H2D is gated only after a restore copy has been submitted.
     if (size == 2U * 1024U * 1024U) {
@@ -1063,8 +1072,21 @@ void ram_parity(Engine& engine, const std::filesystem::path& root) {
           "evicting the disposable fork captured it to RAM");
 
     const auto before_score = engine.runtime_stats().kv_ram_save_seconds;
-    check(engine.score(engine.prepare_tokens(preserved)).tokens_scored != 0 &&
-              engine.runtime_stats().kv_ram_save_seconds > before_score, "score did not settle its own save");
+    ScoreResult score;
+    const auto idle_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    for (;;) {
+        try {
+            score = engine.score(engine.prepare_tokens(preserved));
+            break;
+        } catch (const RequestError& e) {
+            // Retirement notifies the consumer before the worker leaves its boundary lock.
+            if (e.kind() != RequestErrorKind::Overloaded || std::chrono::steady_clock::now() >= idle_deadline)
+                throw;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    check(score.tokens_scored != 0 && engine.runtime_stats().kv_ram_save_seconds > before_score,
+          "score did not settle its own save");
     const auto unrelated = engine.generate(engine.prepare_tokens({2121}), reuse_request());
     check(unrelated.kv_ram_save_seconds == 0, "scoring save was billed to the next generation");
     std::cout << "RAM straddles, system LRU, preservation timing and both DMA cancellation boundaries passed\n";
@@ -1080,6 +1102,328 @@ void reuse_ttft(Engine& engine) {
     std::cout << "C1 system=16384 cold_ttft_s=" << cold.timings.first_token_seconds
               << " hit_ttft_s=" << hit.timings.first_token_seconds << '\n';
 }
+void require_live_counts(std::span<const TokenId> generated) {
+    const auto* saved = last_saved_counts.exchange(nullptr);
+    check(saved != nullptr, "live copy did not store sampling counts");
+    std::vector<std::int32_t> expected(kSavedCounts);
+    for (auto id : generated) ++expected.at(id);
+    check(std::ranges::equal(expected, std::span(saved, kSavedCounts)),
+          "live sampler state differs from the published token history");
+}
+
+// Physical lane changes without changing the numerical route: both requests use
+// the same compact row order, inputs, seed, arm, budgets and softmax/logprob kernels.
+void live_state(const EngineOptions& o, const std::filesystem::path& root) {
+    using namespace ninfer::runtime;
+    namespace q4 = ninfer::targets::qwen4_35b_a3b;
+    artifact::Reader reader(o.artifact_path);
+    DeviceContext device(o.device);
+    auto loaded = targets::construct_target(o, device, reader, targets::TargetKind::Qwen4_35B_A3B);
+    auto& target = *std::get<std::unique_ptr<q4::Instance>>(loaded.active);
+    auto& program = *target.program;
+    const auto ids = read_panel<TokenId>(root / "input/prose.i32");
+    const auto initial = program.kv_gpu_snapshot().main;
+    const auto retained = program.kv_ram_snapshot();
+    check(program.chunked_execution_enabled() &&
+          !program.reserve_suspension_credit(99, retained.capacity_bytes + 1) &&
+          program.kv_ram_snapshot().used_bytes == retained.used_bytes &&
+          program.kv_gpu_snapshot().main.entitled_pages == initial.entitled_pages,
+          "failed live RAM credit changed ownership");
+
+    const bool adaptive = o.speculative.backend == SpeculativeBackend::DFlash;
+    const auto prepare = [&](std::size_t n) {
+        return target.loaded->frontend.prepare_tokens({ids.begin(), ids.begin() + n}, true);
+    };
+    const auto start = [&](std::uint32_t lane, const ResolvedExecutionOptions& execution,
+                           std::uint32_t n = 63, std::uint32_t reuse = 0,
+                           PrefixReusePath path = PrefixReusePath::FullReset) {
+        auto prompt = prepare(n);
+        const auto base = program.plan_request_base(prompt, execution);
+        auto plan = program.plan_request_for_lane(lane, prompt, base);
+        check(plan.summary().reusable_prompt_tokens == reuse && plan.summary().disk_reuse_path == path,
+              "live fixture did not select its expected prefix head");
+        const auto prefill = program.start_prefill_lane(lane, std::move(prompt),
+            std::move(plan), {}, nullptr, false);
+        check(prefill.complete && prefill.processed_prompt_tokens == n - reuse &&
+              prefill.round.tokens.size() == 1, "live fixture prefill did not publish exactly one root");
+        const auto sample = std::pair{prefill.round.tokens.front(), prefill.round.logprobs.token_logprobs.front()};
+        program.resolve_prefill_lane(lane, false);
+        return sample;
+    };
+
+    {
+        ResolvedExecutionOptions execution{.requested_output_tokens = 2, .reservation_window_tokens = 1,
+                                            .token_logprobs = true};
+        execution.sampling.temperature = 0;
+        (void)start(0, execution, 62);
+        check(program.retain_reusable_lane(0), "could not seed credit fixture");
+        const auto exact = prepare(62), longer = prepare(63);
+        const auto base = program.plan_request_base(longer, execution);
+        const auto exact_base = program.plan_request_base(exact, execution);
+        const auto cold = program.plan_request_for_lane(3, longer, base).summary().suspension_bytes;
+        const auto suffix = program.plan_request_for_lane(0, longer, base).summary().suspension_bytes;
+        check(suffix > cold && program.plan_request_for_lane(0, exact, exact_base).summary().suspension_bytes ==
+              exact_base.summary().suspension_bytes, "resident credit charged the wrong checkpoint heads");
+        std::uint64_t prefix = 0;
+        bool deferred = false;
+        check(program.capture_retained_lane(0, &prefix, false, &deferred, {}) && prefix,
+              "could not seed RAM credit fixture");
+        program.wait_kv_ram_copies();
+        const auto ram_exact = program.plan_ram_reuse(exact, exact_base).summary();
+        const auto ram_suffix = program.plan_ram_reuse(longer, base).summary();
+        check(ram_exact.ram_entry_id == prefix && ram_suffix.ram_entry_id == prefix &&
+              ram_exact.suspension_bytes == exact_base.summary().suspension_bytes &&
+              ram_suffix.suspension_bytes == suffix, "RAM credit charged the wrong checkpoint heads");
+        program.discard_ram_capture(prefix);
+        check(program.reserve_suspension_credit(98, retained.capacity_bytes - cold - 4096) &&
+              !program.reserve_suspension_credit(99, suffix) && program.reserve_suspension_credit(99, cold),
+              "one-output cold admission required unreachable rollback credit");
+        (void)start(3, execution);
+        program.abort_lane(3);
+        program.abort_lane(0);
+        program.release_suspension_credit(99);
+        program.release_suspension_credit(98);
+    }
+    for (const bool sampled : {false, true}) {
+        ResolvedExecutionOptions execution{.requested_output_tokens = 130, .allow_prefix_reuse = sampled,
+                                            .token_logprobs = true};
+        execution.sampling = {.temperature = sampled ? 0.7F : 0.0F, .top_k = 20, .top_p = 0.95F,
+                              .presence_penalty = 1.6F, .frequency_penalty = 0.6F, .seed = 1729};
+        std::pair<TokenId, float> checkpoint_root{}, cold_root{};
+        if (sampled) {
+            cold_root = start(3, execution);
+            program.abort_lane(3);
+            checkpoint_root = start(0, execution, 62);
+            check(start(1, execution, 62) == checkpoint_root && program.retain_reusable_lane(0) &&
+                  program.retain_reusable_lane(1), "could not seed writable suffix fixture");
+        }
+        const auto path = sampled ? PrefixReusePath::AppendAtFrontier : PrefixReusePath::FullReset;
+        const auto reuse = sampled ? 62U : 0U;
+        const auto root_sample = start(0, execution, 63, reuse, path);
+        check(start(1, execution, 63, reuse, path) == root_sample, "matched lanes disagreed before suspension");
+        std::vector<TokenId> generated{root_sample.first};
+        std::array<std::uint32_t, 2> members{0, 1};
+        const auto step = [&](std::uint32_t budget = 8, bool reject = false) {
+            const std::array<RoundBudget, 2> budgets{{{budget}, {budget}}};
+            const auto batch = program.decode_batch(members, budgets);
+            const auto count = batch.row_counts[0];
+            check(count > 0 && count == batch.row_counts[1],
+                  "matched live/control lanes disagreed on verified width");
+            for (int i = 0; i < count; ++i) {
+                const auto a = static_cast<std::size_t>(i), b = a + batch.row_stride;
+                check(batch.tokens[a] == batch.tokens[b] && batch.logprobs.token_logprobs[a] == batch.logprobs.token_logprobs[b],
+                      "live/control token or selected logprob differs on the matched route");
+                if (!reject) generated.push_back(batch.tokens[a]);
+            }
+            const auto kept = reject ? 0U : std::uint32_t(count);
+            const std::array accepted{kept, kept};
+            constexpr std::array<std::uint8_t, 2> flags{}, rejected{1, 1};
+            program.resolve_pending_batch(members, accepted, flags, flags, reject ? rejected : flags);
+        };
+        AdaptiveDraftState trained;
+        if (adaptive && sampled) {
+            const auto has_exposure = [](const auto& state) {
+                return std::ranges::any_of(state.hazard_exposure, [](float exposure) { return exposure > 0; });
+            };
+            // Resolve complete walks, not just their roots. Compare the request-local
+            // posterior itself; a common batch arm cannot establish preservation.
+            for (int i = 0; i < 48 && !has_exposure(trained); ++i) {
+                step();
+                trained = program.adaptive_draft_evidence_lane(0);
+            }
+            check(trained.law == AdaptiveDraftLaw::Sampled && has_exposure(trained),
+                  "adaptive suspension fixture did not train a request posterior");
+        } else if (adaptive) {
+            step(8, true); // verify across the boundary without committing past position 63
+        }
+        const auto consumed = static_cast<std::uint32_t>(generated.size());
+        check(!program.shrink_window(0, program.plan_window(0, consumed)),
+              "shrink accepted a window with no room for the unappended anchor");
+        const auto small = program.plan_window(0, consumed + 1);
+        if (adaptive && !sampled)
+            check(small.admission.main_kv_pages == 2, "speculative verify did not map the second page at frontier 63");
+        check(program.shrink_window(0, small) &&
+              program.kv_gpu_snapshot().main.entitled_pages == 3 + small.admission.main_kv_pages,
+              "window shrink did not preserve exactly the mapped-page floor");
+        const auto mapped_before = program.kv_gpu_snapshot().main.mapped_pages;
+        const std::uint64_t owner = sampled ? 2 : 1;
+        check(program.reserve_suspension_credit(owner, small.suspension_bytes) &&
+              program.start_suspend(0, owner), "could not start funded live capture");
+        program.wait_kv_ram_copies();
+        if (sampled) require_live_counts(generated);
+        program.finish_suspend(0, owner);
+        check(program.kv_ram_snapshot().entry_count == retained.entry_count &&
+              program.kv_gpu_snapshot().main.entitled_pages == 3,
+              "park did not release GPU entitlement or indexed a live image");
+        const auto peer_mapped = program.kv_gpu_snapshot().main.mapped_pages;
+        auto restored = program.plan_suspended_window(owner, consumed + 1);
+        check(restored.admission.main_kv_pages == small.admission.main_kv_pages &&
+              program.start_resume(2, owner, restored), "cross-lane resume lost the mapped-page floor");
+        program.wait_kv_ram_copies();
+        program.finish_resume(2, owner);
+        const auto mapped_after = program.kv_gpu_snapshot().main.mapped_pages;
+        check(mapped_after == mapped_before && (!adaptive || sampled || mapped_after - peer_mapped == 2),
+              "restore did not materialize the saved mapped-page floor");
+        if (adaptive && sampled) {
+            const auto evidence = program.adaptive_draft_evidence_lane(2);
+            check(evidence.law == trained.law && evidence.hazard_exposure == trained.hazard_exposure &&
+                  evidence.hazard_failures == trained.hazard_failures, "live restore reset trained draft evidence");
+        }
+        program.release_suspension_credit(owner);
+        members[0] = 2;
+        step(1); // Consume the useful output in the shrunken window before growing it.
+        const auto grown = program.plan_window(2, 130);
+        const auto mapped = program.kv_gpu_snapshot().main.mapped_pages;
+        check(program.grant_window(2, grown) && program.kv_gpu_snapshot().main.mapped_pages == mapped,
+              "window growth materialized unfunded work");
+        for (int i = 0; i < 12; ++i) step();
+
+        if (sampled) {
+            // Migrate the control too, then prove its restored rollback is usable.
+            const std::uint64_t checkpoint_owner = 3;
+            const auto window = program.plan_window(1, 130);
+            check(program.reserve_suspension_credit(checkpoint_owner, window.suspension_bytes) &&
+                  program.start_suspend(1, checkpoint_owner), "could not save writable suffix checkpoint");
+            program.wait_kv_ram_copies();
+            program.finish_suspend(1, checkpoint_owner);
+            const auto resume = program.plan_suspended_window(checkpoint_owner, 130);
+            check(program.start_resume(3, checkpoint_owner, resume), "could not load writable suffix checkpoint");
+            program.wait_kv_ram_copies();
+            program.finish_resume(3, checkpoint_owner);
+            program.release_suspension_credit(checkpoint_owner);
+            check(program.retain_reusable_lane(3) &&
+                  start(3, execution, 62, 62, PrefixReusePath::RestoreTurnRollback) == checkpoint_root,
+                  "live checkpoint reuse differed from its original token and logprob");
+            program.abort_lane(3);
+        }
+
+        // Exercise both partial-DMA cancellation paths on the already migrated lane.
+        auto& gate = sampled ? load_gate : save_gate;
+        const auto again = program.plan_window(2, 130);
+        check(program.reserve_suspension_credit(owner, again.suspension_bytes), "lost reacquired credit");
+        gate.arm();
+        struct ReleaseGate { RamCopyGate& gate; ~ReleaseGate() { gate.release(); } } release{gate};
+        check(program.start_suspend(2, owner), "second live capture failed");
+        if (sampled) {
+            program.wait_kv_ram_copies();
+            require_live_counts(generated); // exact counters, now after decoding on the different lane
+            program.finish_suspend(2, owner);
+            restored = program.plan_suspended_window(owner, 130);
+            check(program.start_resume(0, owner, restored), "cancel-load fixture did not start restore");
+        }
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!gate.entered && std::chrono::steady_clock::now() < until)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        check(gate.entered && !(sampled ? program.resume_ready(owner) : program.suspension_ready(owner)),
+              "live transfer fence settled while its DMA was held");
+        std::jthread unblock([&gate] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            gate.release();
+        });
+        program.discard_suspended(owner);
+        program.release_suspension_credit(owner);
+        program.abort_lane(1);
+        check(program.kv_ram_snapshot().used_bytes == retained.used_bytes &&
+              program.kv_gpu_snapshot().main.entitled_pages == initial.entitled_pages &&
+              program.kv_gpu_snapshot().main.mapped_pages == initial.mapped_pages,
+              "cancelled live DMA leaked RAM credit or GPU pages");
+        check(start(0, execution) == (sampled ? cold_root : root_sample), "cancelled live DMA left a stale lane");
+        program.abort_lane(0);
+        std::cout << "live-state " << (sampled ? "sampled" : "greedy") << " exact=" << generated.size()
+                  << " lane=0->2 cancel=" << (sampled ? "load" : "save") << '\n';
+    }
+    program.shutdown_kv_tiers({});
+}
+
+void live_contention(Engine& engine, const std::filesystem::path& root, std::uint32_t lanes,
+                     bool pressured, RamCopyGate* cancel_at = nullptr) {
+    constexpr std::uint32_t prompt = 60, output = 140;
+    const auto ids = read_panel<TokenId>(root / "input/prose.i32");
+    auto opts = request(output);
+    opts.execution.cache_write = false;
+    opts.stop.include_model_defaults = false;
+    opts.output.raw = true;
+    (void)engine.generate(engine.prepare_tokens({ids.begin(), ids.begin() + prompt}), request(1));
+    std::vector<PreparedPrompt> prompts;
+    for (std::uint32_t row = 0; row < lanes; ++row) {
+        const auto begin = ids.begin() + 16 * row;
+        prompts.push_back(engine.prepare_tokens({begin, begin + prompt}));
+    }
+    const auto before = engine.runtime_stats();
+    const auto start = std::chrono::steady_clock::now();
+    std::vector<GenerationHandle> handles;
+    std::atomic<bool> cancel{false};
+    std::atomic<std::uint32_t> cancellation_observed{0};
+    std::vector<GenerationResult> results(lanes);
+    std::vector<std::exception_ptr> errors(lanes);
+    std::vector<std::jthread> waiters;
+    struct ReleaseGate { RamCopyGate* gate; ~ReleaseGate() { if (gate) gate->release(); } } release{cancel_at};
+    if (cancel_at) cancel_at->arm();
+    for (auto& prepared : prompts)
+        handles.push_back(engine.submit(std::move(prepared), opts, OutputDelivery::TerminalOnly));
+    if (cancel_at) {
+        for (std::size_t i = 0; i < handles.size(); ++i) {
+            waiters.emplace_back([&, i] {
+                unsigned polls = 0;
+                try {
+                    results[i] = handles[i].wait(nullptr, CancellationView([&] {
+                        if (!cancel) return false;
+                        if (++polls == 2) ++cancellation_observed;
+                        return true;
+                    }));
+                } catch (...) { errors[i] = std::current_exception(); }
+                if (polls < 2) ++cancellation_observed;
+            });
+        }
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        const auto wait_for = [&](auto ready) {
+            while (!ready() && std::chrono::steady_clock::now() < until)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            return ready();
+        };
+        const bool entered = wait_for([&] { return cancel_at->entered.load(); });
+        cancel = true;
+        const bool observed = wait_for([&] { return cancellation_observed == lanes; });
+        cancel_at->release();
+        waiters.clear();
+        for (auto error : errors) if (error) std::rethrow_exception(error);
+        check(entered && observed && std::ranges::any_of(results, [&](const auto& result) {
+            return result.finish_reason == FinishReason::Cancelled &&
+                   (cancel_at == &save_gate ? result.kv_ram_save_seconds : result.kv_ram_load_seconds) > 0;
+        }), "no request cancelled with a held live DMA");
+        const auto after = engine.runtime_stats();
+        check(after.running_requests == 0 && after.kv_suspended_requests == 0 &&
+              after.kv_ram_used_bytes == 0 && after.gpu_kv_main_entitled_pages == 0,
+              "Engine cancellation leaked live RAM, page ownership or an admitted request");
+        check(engine.generate(engine.prepare_tokens({ids.begin(), ids.begin() + prompt}), opts)
+                  .generated_token_ids.size() == output, "post-cancellation generation could not reuse capacity");
+        std::cout << "live contention cancellation passed during "
+                  << (cancel_at == &save_gate ? "save" : "load") << '\n';
+        return;
+    }
+    for (auto& handle : handles) {
+        const auto result = handle.wait();
+        check(result.finish_reason == FinishReason::OutputLimit && result.generated_token_ids.size() == output &&
+              result.reused_prompt_tokens == 0, "contention request did not finish its lifetime");
+    }
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    const auto after = engine.runtime_stats();
+    const auto saves = after.kv_live_suspensions - before.kv_live_suspensions;
+    const auto loads = after.kv_live_resumes - before.kv_live_resumes;
+    const auto extensions = after.kv_window_extensions - before.kv_window_extensions;
+    check(after.computed_prefill_tokens - before.computed_prefill_tokens == lanes * prompt &&
+          after.committed_decode_tokens - before.committed_decode_tokens == lanes * (output - 1) &&
+          after.kv_ram_used_bytes == 0 && after.kv_ram_entry_count == 0,
+          "contention resumed by replay or leaked live RAM");
+    check(saves == loads && (pressured ? saves && extensions : !saves),
+          "contention did not exercise paired live transfers and window growth");
+    std::cout << "live-throughput C=" << lanes << " pressured=" << pressured
+              << " aggregate_tok/s=" << lanes * output / seconds << " extensions=" << extensions
+              << " suspend=" << saves << " resume=" << loads
+              << " mean_save_ms=" << (saves ? 1000 * (after.kv_ram_save_seconds - before.kv_ram_save_seconds) / saves : 0)
+              << " mean_load_ms=" << (loads ? 1000 * (after.kv_ram_load_seconds - before.kv_ram_load_seconds) / loads : 0)
+              << '\n';
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1089,6 +1433,7 @@ int main(int argc, char** argv) {
                      " --fixed-greedy C K|--fixed-perf C K|--mask-overlap-perf C K|--dflash-transaction|\n"
                      " --reuse-parity|--dflash-retained|--ram-tiers|--dflash-ram-tiers|--ttft-reuse|--ttft-reuse-dflash|\n"
                      " --rewrite-at-frontier|--cancel-resident CODEC\n"
+                     " --live-state CODEC ordinary|adaptive; --live-contention CODEC ordinary|adaptive C pressure|room|cancel\n"
                      " --adaptive-greedy C|--lanes-bench C ARM [SEED [TRACE.jsonl]]] (ARM=-1, 0..7 or adaptive)\n";
         return 2;
     }
@@ -1101,6 +1446,39 @@ int main(int argc, char** argv) {
         o.max_concurrency = 4;
         o.kv_capacity = KvCapacityPolicy::automatic();
         const std::string_view mode = argc >= 5 ? argv[4] : "";
+        if (mode == "--live-state" || mode == "--live-contention") {
+            const bool state = mode == "--live-state";
+            check(argc == (state ? 7 : 9), "expected live mode controls");
+            const std::string_view codec = argv[5], backend = argv[6];
+            check(codec == "nvfp4" || codec == "tq", "invalid live codec");
+            check(backend == "ordinary" || backend == "adaptive", "invalid live backend");
+            if (codec == "tq") o.kv_cache_format = KvCacheFormat::TqK4V3;
+            if (backend == "adaptive") o.speculative = {.backend = SpeculativeBackend::DFlash,
+                                                        .draft_tokens = 7, .adaptive_draft = true};
+            o.max_context = 256;
+            o.prefill_chunk = 64;
+            o.generation_recovery = false;
+            if (state) {
+                o.kv_capacity = KvCapacityPolicy::explicit_capacity(1024);
+                o.kv_ram_capacity_bytes = 320U << 20;
+                live_state(o, argv[3]);
+            } else {
+                o.max_concurrency = std::stoul(argv[7]);
+                check(o.max_concurrency >= 4 && o.max_concurrency <= 12, "invalid live concurrency");
+                const std::string_view capacity = argv[8];
+                check(capacity == "pressure" || capacity == "room" || capacity == "cancel",
+                      "invalid live capacity");
+                const bool pressured = capacity != "room";
+                o.kv_capacity = KvCapacityPolicy::explicit_capacity(o.max_concurrency * (pressured ? 128 : 256));
+                o.kv_ram_capacity_bytes = 960ULL << 20;
+                Engine engine(o);
+                if (capacity == "cancel") {
+                    live_contention(engine, argv[3], o.max_concurrency, true, &save_gate);
+                    live_contention(engine, argv[3], o.max_concurrency, true, &load_gate);
+                } else live_contention(engine, argv[3], o.max_concurrency, pressured);
+            }
+            return 0;
+        }
         const bool ttft = mode == "--ttft-reuse" || mode == "--ttft-reuse-dflash";
         const bool rewrite = mode == "--rewrite-at-frontier";
         const bool cancel = mode == "--cancel-resident";

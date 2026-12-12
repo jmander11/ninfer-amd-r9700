@@ -22,7 +22,7 @@ private:
     friend class ProgramParityAccess;
     void attach_pool(KvCacheFormat codec, std::uint32_t pages);
     void detach_pool();
-    void open(int lane, int reserve_tokens, bool reset_state = true);
+    void open(int lane, int reserve_tokens, bool reset_state = true, std::uint32_t minimum_pages = 0);
     void close(int lane);
     void check_append(int lane, int count) const;
     void materialize_append(int lane, int count);

@@ -1,3 +1,4 @@
+#include "artifact/reader.h"
 #include "core/device.h"
 #include "qual_kv_format.h"
 #include "runtime/contract/types.h"
@@ -440,21 +441,25 @@ int main(int argc, char** argv) {
             options.speculative.adaptive_draft = false;
             options.speculative.proposal_head  = ProposalHead::Optimized;
         }
+        artifact::Reader reader(options.artifact_path);
+        const auto kind = targets::resolve_target(reader.identity());
+        require(kind == targets::TargetKind::Qwen3_8_27B, "qualifier requires a Qwen3.8-27B artifact");
+        targets::validate_target_startup(options, kind);
         DeviceContext device(options.device);
-        auto target         = targets::construct_target(options, device);
+        auto constructed = targets::construct_target(options, device, reader, kind);
+        auto& target = *std::get<std::unique_ptr<targets::Qwen3_8_27BInstance>>(constructed.active);
         std::uint64_t owner = 1;
         if (cancel_transfers) {
-            const auto baseline =
-                run(*target.active, device, Boundary::PendingClose, false, owner++, true);
+            const auto baseline = run(target, device, Boundary::PendingClose, false, owner++, true);
             for (const auto phase : {CancelTransfer::CaptureStarted, CancelTransfer::Parked,
                                      CancelTransfer::RestoreStarted}) {
                 const auto cancelled =
-                    run(*target.active, device, Boundary::PendingClose, true, owner++, true, phase);
+                    run(target, device, Boundary::PendingClose, true, owner++, true, phase);
                 require(cancelled.cancelled && cancelled.policy.used_tokens == kCap &&
                             cancelled.policy.forced_closes == 0,
                         "transfer cancellation did not occur at the pending close");
                 const auto fresh =
-                    run(*target.active, device, Boundary::PendingClose, false, owner++, true);
+                    run(target, device, Boundary::PendingClose, false, owner++, true);
                 compare(baseline, fresh, 0);
                 std::cout << "live_transfer_cancel: PASS backend=" << backend
                           << " phase=" << static_cast<int>(phase)
@@ -466,10 +471,10 @@ int main(int argc, char** argv) {
             for (const bool sampled : {false, true}) {
                 for (const auto boundary :
                      {Boundary::BeforeCap, Boundary::PendingClose, Boundary::AfterClose}) {
-                    const auto baseline = run(*target.active, device, boundary, false, owner++,
+                    const auto baseline = run(target, device, boundary, false, owner++,
                                               sampled, CancelTransfer::None, false);
                     const auto resumed =
-                        run(*target.active, device, boundary, true, owner++, sampled,
+                        run(target, device, boundary, true, owner++, sampled,
                             CancelTransfer::None, shrink_transfers, allocation_faults);
                     compare(baseline, resumed);
                     std::cout << "live_continuation: PASS backend=" << backend << " sampling="
@@ -487,7 +492,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        target.active->program->shutdown_kv_tiers();
+        target.program->shutdown_kv_tiers();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "live_continuation: FAIL " << error.what() << '\n';

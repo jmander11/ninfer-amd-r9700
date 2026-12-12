@@ -330,11 +330,23 @@ int qualify_system_prompts(const std::filesystem::path& artifact, std::string_vi
 int qualify_chunked_pressure(const std::filesystem::path& artifact, std::string_view backend,
                              bool reasoning = false) {
     require(backend == "none" || backend == "dflash", "expected none or dflash backend");
+    constexpr std::uint32_t raw_pool = 14336, raw_output = 9216;
+    constexpr std::uint32_t first_raw_prompt = 1024, second_raw_prompt = 4608;
+    constexpr auto pages = [](std::uint32_t tokens) { return (tokens + 63) / 64; };
+    // Admit both prompts while the older lane is still within its initial window.
+    // It cannot finish beside the peer's committed prompt, even if all unused
+    // peer entitlement is reclaimed. Either lifetime fits after evacuation.
+    static_assert(pages(first_raw_prompt + 8192 - 1) + pages(second_raw_prompt) < pages(raw_pool));
+    static_assert(pages(first_raw_prompt + raw_output - 1) + pages(second_raw_prompt) > pages(raw_pool));
+    static_assert(pages(second_raw_prompt + raw_output - 1) <= pages(raw_pool));
+    const auto context = reasoning ? 16384U : raw_pool;
+    const auto pool = reasoning ? 18432U : raw_pool;
+    const auto output = reasoning ? 12000U : raw_output;
     ninfer::EngineOptions options;
     options.kv_cache_format       = ninfer::qual::kv_cache_format_from_environment();
     options.artifact_path         = artifact;
-    options.max_context           = 16384;
-    options.kv_capacity           = ninfer::KvCapacityPolicy::explicit_capacity(18432);
+    options.max_context           = context;
+    options.kv_capacity           = ninfer::KvCapacityPolicy::explicit_capacity(pool);
     options.max_concurrency       = 2;
     options.kv_ram_capacity_bytes = 8ULL << 30;
     options.speculative.backend =
@@ -346,13 +358,15 @@ int qualify_chunked_pressure(const std::filesystem::path& artifact, std::string_
     }
     options.generation_recovery = false;
     ninfer::Engine engine(options);
-    std::atomic<bool> stalled{false};
+    std::atomic<bool> stalled{false}, simultaneous{false};
     std::jthread observer([&](const std::stop_token& stop) {
         auto previous = engine.runtime_stats();
         auto changed  = std::chrono::steady_clock::now();
         while (!stop.stop_requested()) {
             std::this_thread::sleep_for(std::chrono::seconds(2));
             const auto now = engine.runtime_stats();
+            if (now.decode_ready_requests + now.kv_growth_blocked_requests == 2 &&
+                now.kv_live_suspensions == 0) simultaneous.store(true);
             if (now.computed_prefill_tokens != previous.computed_prefill_tokens ||
                 now.committed_decode_tokens != previous.committed_decode_tokens) {
                 changed = std::chrono::steady_clock::now();
@@ -374,15 +388,15 @@ int qualify_chunked_pressure(const std::filesystem::path& artifact, std::string_
     const ninfer::CancellationView cancellation([&] { return stalled.load(); });
     auto long_options                              = request_options(false);
     long_options.execution.cache_write             = false;
-    long_options.execution.requested_output_tokens = 12000;
+    long_options.execution.requested_output_tokens = output;
     // Positive-temperature penalties exercise live sampler-count preservation and
     // rebinding in addition to counter-based position RNG and target state.
     long_options.execution.sampling.p_less            = false;
     long_options.execution.sampling.temperature       = 0.7F;
     long_options.execution.sampling.presence_penalty  = 0.2F;
     long_options.execution.sampling.frequency_penalty = 0.1F;
-    std::vector<ninfer::TokenId> first_prompt(256, 198);
-    std::vector<ninfer::TokenId> second_prompt(256, 198);
+    std::vector<ninfer::TokenId> first_prompt(reasoning ? 1 : first_raw_prompt, 198);
+    std::vector<ninfer::TokenId> second_prompt(reasoning ? 1 : second_raw_prompt, 198);
     first_prompt.front()    = 1000;
     second_prompt.front()   = 2000;
     const auto prepare_long = [&](const std::vector<ninfer::TokenId>& raw) {
@@ -411,7 +425,10 @@ int qualify_chunked_pressure(const std::filesystem::path& artifact, std::string_
     const auto first_result       = first.wait(nullptr, cancellation);
     const auto second_result      = second.wait(nullptr, cancellation);
     const auto replacement_result = replacement.wait(nullptr, cancellation);
+    observer.request_stop();
+    observer.join();
     require(!stalled.load(), "pressure made no prefill/decode progress for 45 seconds");
+    if (!reasoning) require(simultaneous.load(), "both raw pressure requests were never resident together");
     if (reasoning) {
         for (const auto* result : {&first_result, &second_result}) {
             require(result->reasoning_limit.used_tokens == 32 &&
@@ -421,8 +438,8 @@ int qualify_chunked_pressure(const std::filesystem::path& artifact, std::string_
                     "real pressure lost the cumulative cap or forced close across suspension");
         }
     }
-    require(first_result.generated_token_ids.size() == 12000 &&
-                second_result.generated_token_ids.size() == 12000,
+    require(first_result.generated_token_ids.size() == output &&
+                second_result.generated_token_ids.size() == output,
             "chunk boundary shortened a request or failed to resume it");
     require(first_result.finish_reason == ninfer::FinishReason::OutputLimit &&
                 second_result.finish_reason == ninfer::FinishReason::OutputLimit,
@@ -432,8 +449,8 @@ int qualify_chunked_pressure(const std::filesystem::path& artifact, std::string_
     auto stats = engine.runtime_stats();
     require(stats.kv_execution_window_tokens == 8192 && stats.kv_window_extensions > 0,
             "RAM-enabled requests did not use chunked output reservations");
-    require(stats.kv_live_suspensions > 0 && stats.kv_live_resumes > 0,
-            "bounded pool did not exercise active RAM suspension and resume");
+    require(stats.kv_live_suspensions > 0 && stats.kv_live_suspensions == stats.kv_live_resumes,
+            "bounded pool did not exercise balanced active RAM suspension and resume");
     require(stats.running_requests == 0 && stats.kv_suspended_requests == 0 &&
                 stats.kv_growth_blocked_requests == 0,
             "pressure run leaked admitted or blocked live requests");
@@ -442,7 +459,8 @@ int qualify_chunked_pressure(const std::filesystem::path& artifact, std::string_
     require(after.generated_token_ids.size() == 16,
             "post-pressure request could not use released live resources");
     std::cout << "chunked_pressure: PASS backend=" << backend << " reasoning=" << reasoning
-              << " C2 pool18432 context16384 output12000x2 plus queued replacement; extensions="
+              << " C2 pool=" << pool << " context=" << context << " output=" << output
+              << "x2 plus queued replacement; simultaneous=" << simultaneous.load() << " extensions="
               << stats.kv_window_extensions << " suspensions=" << stats.kv_live_suspensions
               << " resumes=" << stats.kv_live_resumes
               << "; lifecycle/budget check, not cross-batch numerical parity\n";
