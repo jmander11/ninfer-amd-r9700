@@ -77,9 +77,13 @@ helper clocks or platform memory cutoffs are inferred.
 Use the BF16 checkpoint evidence under `profiles/qwen4/reference/target/` from
 [`tools/reference/qwen4_35b_a3b`](../../reference/qwen4_35b_a3b/). The private driver runs the AMD
 RTN artifact and the external INT8 n-gram table through the same full Forward lane as ordinary
-prefill. `dump` runs one-shot and split scoring. `score` uses 4096-token chunks and reads back the
-head without storing residuals (for the 32K panel). `bench` times normal prefill including PLE
-I/O, QSA publication and the final head, not teacher forcing or diagnostic readback.
+prefill. `dump` runs one-shot and split scoring. `panel` scores the exact input IDs with the
+product's default 2048-token chunks and writes the same residual and head files directly to each
+output directory. `needle` uses those same chunks and writes `tokens.i32` and the unconstrained
+`greedy_answer.i32` from the final head, without a teacher-forced answer. `score` uses 4096-token
+chunks and reads back the head without storing residuals. `bench` times normal prefill including
+PLE I/O, QSA publication and the final head, not teacher forcing or diagnostic readback. Pass a
+trailing `CHUNK` to `bench` for a warmup and a measured pass at just that chunk width.
 
 From the repository root on the qualification host:
 
@@ -139,8 +143,9 @@ NVFP4 (prose, code, chat and deep for A16; prose for A8). TQ metrics are diagnos
 - The report includes top-1 agreement, paired NLL/PPL, and mean/p99/max KL. Exact KL uses the
   domain-wide logits at positions saved in `full_logits.npz`; other positions use each
   reference top-64 ID as a singleton plus one bucket for the complement. The paired R9700
-  schedule comparison uses exact KL at every position. No BF16-source quality gates are set
-  on KL, PPL, or top-1 agreement. Chunking is not bitwise invariant.
+  schedule comparison uses exact KL at every position. This diagnostic comparator reports
+  BF16-source KL, PPL and top-1; admission applies separately predeclared margins. Chunking
+  is not bitwise invariant.
 
 ## Ordinary decode, graph replay, and sizing
 
@@ -232,7 +237,8 @@ executing KV tier I/O.
 Use the explicit companion artifact and its external n-gram table for every run (including
 ordinary controls), with the R9700 lock held. `ninfer_qwen4_engine_real_test ARTIFACT TABLE S8A_DIR
 --fixed-greedy C K` emits raw greedy tokens and ordinary top-2 margins for short prose/code/chat
-panels, plus a masked JSON case. Use C1 and C4, K=-1 (ordinary) and K=0..7, saving stdout to
+panels, plus a masked JSON case. Append `tq` to `--fixed-greedy C K` or `--adaptive-greedy C`
+to select TQ; otherwise they use NVFP4. Use C1 and C4, K=-1 (ordinary) and K=0..7, saving stdout to
 `exact-c${C}-k${K}.log`. `--fixed-perf C K` uses 128-token prefixes from the same three input
 panels, p-less 1.5/seed 1729, and a 128-output cohort; it reports aggregate settled decode rate
 and committed tokens per row-round (including the target token) at the achieved compact width.

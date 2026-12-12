@@ -26,6 +26,7 @@ constexpr int kTaps = static_cast<int>(kLayers.size()) + 1;
 constexpr auto kShortSplits = std::to_array({1, 64});
 constexpr auto kDeepSplits = std::to_array({1, 64, 4096, 4097});
 constexpr auto kBenchWidths = std::to_array({16384, 4096, 512});
+constexpr int kProductChunk = 2048;
 
 std::vector<std::int32_t> read_ids(const fs::path& file) {
     const auto bytes = fs::file_size(file);
@@ -133,7 +134,12 @@ void dump(q::Program& program, const fs::path& out,
     fs::create_directories(out);
     program.open(0, static_cast<int>(tokens.size()));
     write(out / "tokens.i32", tokens);
-    TraceFiles files(out, static_cast<int>(tokens.size()));
+    int max_width = 0, previous = 0;
+    for (const int end : splits) {
+        max_width = std::max(max_width, end - previous);
+        previous = end;
+    }
+    TraceFiles files(out, std::max(max_width, static_cast<int>(tokens.size()) - previous));
     const auto trace = files.observer();
     std::vector<std::int32_t> ends;
     std::vector<float> nll;
@@ -159,6 +165,27 @@ void dump(q::Program& program, const fs::path& out,
     program.close(0);
 }
 
+void needle(q::Program& program, const fs::path& out, std::span<const std::int32_t> tokens) {
+    program.open(0, static_cast<int>(tokens.size()));
+    Tensor logits;
+    while (!tokens.empty()) {
+        const auto width = std::min(tokens.size(), std::size_t{kProductChunk});
+        logits = program.prefill_chunk(0, tokens.first(width), width == tokens.size());
+        tokens = tokens.subspan(width);
+    }
+    if (logits.numel() != q::kTokenDomain) throw std::logic_error("wrong needle head shape");
+    std::vector<std::uint16_t> words(q::kTokenDomain);
+    HIP_CHECK(hipMemcpy(words.data(), logits.data, logits.bytes(), hipMemcpyDeviceToHost));
+    std::vector<float> values(words.size());
+    std::ranges::transform(words, values.begin(), [](std::uint16_t word) {
+        if ((word & 0x7f80U) == 0x7f80U) throw std::runtime_error("nonfinite needle logits");
+        return std::bit_cast<float>(std::uint32_t(word) << 16);
+    });
+    const auto id = static_cast<std::int32_t>(std::ranges::max_element(values) - values.begin());
+    write(out / "greedy_answer.i32", std::span<const std::int32_t>(&id, 1));
+    program.close(0);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -171,13 +198,19 @@ int main(int argc, char** argv) {
         const bool tq = argc > first && std::string_view(argv[first]) == "--tq";
         if (tq) ++first;
         const bool dump_mode = mode == "dump";
+        const bool panel_mode = mode == "panel";
+        const bool needle_mode = mode == "needle";
         const bool bench = mode == "bench";
-        if ((!dump_mode && !bench && mode != "score") || argc < first + (bench ? 3 : 4) ||
-            (dump_mode ? (argc - first) % 2 != 0 : argc != first + (bench ? 3 : 4))) {
+        const bool multi = dump_mode || panel_mode || needle_mode;
+        const bool bench_at_width = bench && argc == first + 4;
+        if ((!multi && !bench && mode != "score") || argc < first + (bench ? 3 : 4) ||
+            (multi ? (argc - first) % 2 != 0 : argc != first + (bench_at_width || !bench ? 4 : 3))) {
             std::cerr << "Usage: ninfer_qwen4_prefill_dump MODE [--a8] [--tq] ARTIFACT NGRAM_TABLE\n"
-                         "  dump:  TOKENS.i32 OUT_DIR [TOKENS.i32 OUT_DIR ...]\n"
+                         "  dump:   TOKENS.i32 OUT_DIR [TOKENS.i32 OUT_DIR ...] (one-shot and split)\n"
+                         "  panel:  TOKENS.i32 OUT_DIR [TOKENS.i32 OUT_DIR ...] (2048-token chunks)\n"
+                         "  needle: TOKENS.i32 OUT_DIR [TOKENS.i32 OUT_DIR ...] (greedy tail only)\n"
                          "  score: TOKENS.i32 OUT_DIR     (4096-token chunks, head and NLL)\n"
-                         "  bench: TOKENS.i32             (16384 input tokens)\n";
+                         "  bench: TOKENS.i32 [CHUNK]     (one warmup and one timed pass if CHUNK is set)\n";
             return 2;
         }
         std::vector<std::vector<std::int32_t>> panels;
@@ -190,8 +223,19 @@ int main(int argc, char** argv) {
                 throw std::invalid_argument("dump requires 65..4095 or 4098..16384 tokens");
             }
         }
-        if (bench && max_tokens != kBenchWidths.front()) {
-            throw std::invalid_argument("bench expects exactly 16384 tokens");
+        std::array<int, 2> paired_widths{};
+        std::span<const int> bench_widths = kBenchWidths;
+        if (bench_at_width) {
+            const std::string width_text = argv[first + 3];
+            std::size_t end = 0;
+            const int width = std::stoi(width_text, &end);
+            if (end != width_text.size() || width < 1 || width > std::min(max_tokens, q::kMaxPrefillChunk)) {
+                throw std::invalid_argument("bench chunk must be within 1..min(input tokens, maximum chunk)");
+            }
+            paired_widths.fill(width);
+            bench_widths = paired_widths;
+        } else if (bench && max_tokens != kBenchWidths.front()) {
+            throw std::invalid_argument("bench without CHUNK expects exactly 16384 tokens");
         }
         ninfer::DeviceContext device;
         const ninfer::artifact::Reader reader(argv[first]);
@@ -205,8 +249,8 @@ int main(int argc, char** argv) {
                                .prefill_activation = activation});
         };
         if (bench) {
-            auto program = program_for(kBenchWidths.front());
-            for (const int width : kBenchWidths) {
+            auto program = program_for(bench_widths.front());
+            for (const int width : bench_widths) {
                 program.open(0, max_tokens);
                 HIP_CHECK(hipStreamSynchronize(device.stream));
                 const auto start = std::chrono::steady_clock::now();
@@ -233,7 +277,8 @@ int main(int argc, char** argv) {
             }
             return 0;
         }
-        auto program = program_for(dump_mode ? max_tokens : std::min(max_tokens, 4096));
+        const int width = dump_mode ? max_tokens : multi ? kProductChunk : std::min(max_tokens, 4096);
+        auto program = program_for(width);
         for (std::size_t i = 0; i < panels.size(); ++i) {
             const fs::path out = argv[static_cast<std::size_t>(first + 3) + 2 * i];
             const std::span<const std::int32_t> tokens(panels[i]);
@@ -241,7 +286,15 @@ int main(int argc, char** argv) {
             auto profile = writer(out / "profile.txt");
             profile << (a8 ? "a8" : "a16") << ' ' << (tq ? "tq-k4-v3" : "nvfp4") << '\n';
             profile.close();
-            if (dump_mode) {
+            const auto start = std::chrono::steady_clock::now();
+            if (panel_mode) {
+                std::vector<int> splits;
+                for (int end = width; end < static_cast<int>(tokens.size()); end += width) splits.push_back(end);
+                dump(program, out, tokens, splits);
+            } else if (needle_mode) {
+                write(out / "tokens.i32", tokens);
+                needle(program, out, tokens);
+            } else if (dump_mode) {
                 dump(program, out / "one", tokens, {});
                 const auto splits = tokens.size() > 4097 ? std::span<const int>(kDeepSplits)
                                                          : std::span<const int>(kShortSplits);
@@ -264,7 +317,8 @@ int main(int argc, char** argv) {
                 write(out / "tokens.i32", tokens);
                 write(out / "nll.f32", std::span<const float>(nll));
             }
-            std::cout << out << ": " << tokens.size() << " input tokens\n" << std::flush;
+            const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            std::cout << out << ": " << tokens.size() << " input tokens, wall_s=" << seconds << '\n' << std::flush;
         }
         return 0;
     } catch (const std::exception& e) {

@@ -1821,14 +1821,14 @@ int main(int argc, char** argv) {
     if (argc < 4 || argc > 9) {
         std::cerr << "usage: ninfer_qwen4_engine_real_test MODEL TABLE S8A_DIR "
                      "[--tq|--retry-twice|--retry-dflash TRACE.jsonl|--dflash-acceptance|--foreign MODEL27B|--bench-c1|--bench-c4|--bench-c12|\n"
-                     " --fixed-greedy C K|--fixed-perf C K|--mask-overlap-perf C K|--dflash-transaction|\n"
+                     " --fixed-greedy C K [tq]|--fixed-perf C K|--mask-overlap-perf C K|--dflash-transaction|\n"
                      " --reuse-parity|--dflash-retained|--ram-tiers|--dflash-ram-tiers|--ttft-reuse|--ttft-reuse-dflash|\n"
                      " --rewrite-at-frontier|--cancel-resident CODEC\n"
                      " --disk-tiers|--disk-ttft|--disk-overlap|--disk-identity CODEC ordinary|adaptive raw|zstd|oversize DIR\n"
                      " --idle-tiers CODEC; --disk-live CODEC ordinary|adaptive DIR\n"
                      " --disk-safety CODEC ordinary|adaptive raw|oversize|credit DIR\n"
                      " --live-state CODEC ordinary|adaptive; --live-contention CODEC ordinary|adaptive C pressure|room|cancel\n"
-                     " --adaptive-greedy C|--lanes-bench C ARM [SEED [TRACE.jsonl]]] (ARM=-1, 0..7 or adaptive)\n";
+                     " --adaptive-greedy C [tq]|--lanes-bench C ARM [SEED [TRACE.jsonl]]] (ARM=-1, 0..7 or adaptive)\n";
         return 2;
     }
     try {
@@ -1998,7 +1998,9 @@ int main(int argc, char** argv) {
         }
         if (mode == "--lanes-bench" || mode == "--adaptive-greedy") {
             const bool speed = mode == "--lanes-bench";
-            check(speed ? argc >= 7 : argc == 6, "expected C and optional benchmark controls");
+            const bool tq = !speed && argc == 7 && std::string_view(argv[6]) == "tq";
+            check(speed ? argc >= 7 : argc == 6 || tq, "expected C and optional codec/benchmark controls");
+            if (tq) o.kv_cache_format = KvCacheFormat::TqK4V3;
             const std::string_view arm = speed ? argv[6] : "adaptive";
             const auto k = arm == "adaptive" ? 7 : std::stoi(std::string(arm));
             check(k >= -1 && k <= 7, "invalid qualification arm");
@@ -2016,7 +2018,9 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (mode == "--fixed-greedy" || mode == "--fixed-perf" || mode == "--mask-overlap-perf") {
-            check(argc == 7, "fixed DFlash qualification requires C and K");
+            const bool tq = mode == "--fixed-greedy" && argc == 8 && std::string_view(argv[7]) == "tq";
+            check(argc == 7 || tq, "fixed DFlash qualification requires C and K, optionally tq for greedy");
+            if (tq) o.kv_cache_format = KvCacheFormat::TqK4V3;
             o.max_concurrency = std::stoul(argv[5]);
             const int k = std::stoi(argv[6]);
             check(k >= -1 && k <= 7, "invalid qualification K");
