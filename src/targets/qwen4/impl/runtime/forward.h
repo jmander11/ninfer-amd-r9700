@@ -9,11 +9,18 @@
 
 #include <memory>
 
-namespace ninfer { class DeviceEventTimer; }
-namespace ninfer::targets::qwen3 { class OutputSession; }
+namespace ninfer {
+class DeviceEventTimer;
+}
+
+namespace ninfer::targets::qwen3 {
+class OutputSession;
+}
+
 namespace ninfer::targets::qwen4 {
 
 class ResidentExperts;
+class ExpertRouteProfile;
 
 struct SpecRow {
     int lane;
@@ -21,7 +28,7 @@ struct SpecRow {
     std::uint32_t output_room;
     ops::SamplingConfig sampling;
     const qwen3::OutputSession* output = nullptr;
-    bool logprobs = false;
+    bool logprobs                      = false;
 };
 
 using DraftCandidates = std::array<runtime::AdaptiveDraftCandidate, kDflashWidth>;
@@ -46,7 +53,11 @@ struct PrefillTrace {
     std::function<void(const Tensor&, int first_position, hipStream_t)> logits;
 };
 
-struct DecodeRow { int lane; std::int32_t token; };
+struct DecodeRow {
+    int lane;
+    std::int32_t token;
+};
+
 struct DecodeResult {
     // BF16 [physical vocabulary, B]. Use only [0,kTokenDomain) in healthy rows.
     // Borrowed until the next forward. Retained per-lane copies are available in State.
@@ -74,7 +85,7 @@ public:
             std::optional<int> draft_tokens = {}, bool capture_proposal_q = false,
             bool calibrate = true, bool adaptive_draft = false);
     ~Forward() noexcept;
-    Forward(const Forward&) = delete;
+    Forward(const Forward&)            = delete;
     Forward& operator=(const Forward&) = delete;
 
     void capture_decode_graphs();
@@ -103,22 +114,27 @@ private:
     struct Speculation;
     void capture_spec_graphs();
     void enqueue_proposal(int width, int rows);
-    void enqueue_verify(int width, int rows, QsaAppendBatch& append, const ops::QsaAppendPanel& panel);
+    void enqueue_verify(int width, int rows, QsaAppendBatch& append,
+                        const ops::QsaAppendPanel& panel);
     void enqueue_selection(int width, int rows);
     void upload_spec_masks(int width, std::span<const SpecRow>, std::span<const TokenId>,
                            std::span<int> safe);
     struct Chunk;
     void capture_tap(int layer, const Chunk& c);
     void append_prefill_taps(int first, int count);
+
     struct Chunk {
         int width, rows;
         int prefill_lane; // -1 selects compact decode
         Tensor residual, input, output, write_scale;
         Tensor valid, ple_slots, taps;
         bool* writes_possible = nullptr;
+
         [[nodiscard]] int tokens() const { return width * rows; }
+
         [[nodiscard]] bool decode() const { return prefill_lane < 0; }
     };
+
     [[nodiscard]] Chunk chunk(int width, int rows, int prefill_lane) const;
     [[nodiscard]] QsaAppendWorkspace append_workspace(int width, int rows) const;
     void enqueue_decode(int rows, QsaAppendBatch& append, const ops::QsaAppendPanel& panel,
@@ -127,8 +143,8 @@ private:
                    bool retain_tail, std::span<const std::int32_t> targets = {},
                    std::span<float> logprobs = {}, std::span<std::int32_t> argmax = {});
     void enqueue_layers(Chunk& chunk, int begin_layer, int end_layer, const Tensor& ple_rows,
-                        QsaAppendBatch* qsa, const ops::QsaAppendPanel& panel, int max_visible_tokens,
-                        int trace_first, const PrefillTrace* trace);
+                        QsaAppendBatch* qsa, const ops::QsaAppendPanel& panel,
+                        int max_visible_tokens, int trace_first, const PrefillTrace* trace);
     void ple(Chunk& chunk, const Tensor& rows);
     void gdn_mixer(int layer, Chunk& chunk);
     void qsa_mixer(int layer, Chunk& chunk, QsaAppendBatch& append,
@@ -138,9 +154,14 @@ private:
     void score_chunk(const Tensor& residual, std::span<const std::int32_t> targets,
                      std::span<float> logprobs, int position, const PrefillTrace* trace,
                      std::span<std::int32_t> argmax);
+
     [[nodiscard]] DeviceSpan storage() const noexcept { return {backing_.data(), backing_.size()}; }
+
     [[nodiscard]] Tensor state_slots(int rows) const;
-    void mark(const char* component) const { if (trace_ && trace_->mark) trace_->mark(component, stream_); }
+
+    void mark(const char* component) const {
+        if (trace_ && trace_->mark) trace_->mark(component, stream_);
+    }
 
     ModelView model_;
     const ResidentExperts& experts_;
@@ -156,6 +177,7 @@ private:
     PinnedHostBuffer embedding_stage_, append_lanes_, append_results_, positions_stage_;
     PinnedHostBuffer decode_ingress_, decode_ple_rows_;
     PleRowUploads uploads_;
+    std::unique_ptr<ExpertRouteProfile> route_profile_;
     std::vector<std::unique_ptr<QsaAppendGraph>> decode_graphs_;
     std::unique_ptr<Speculation> spec_;
     DecodeTrace* trace_ = nullptr;

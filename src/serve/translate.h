@@ -21,6 +21,9 @@ struct ResolvedRequestSemantics {
     std::optional<ninfer::ReasoningEffort> reasoning_effort;
     bool preserve_thinking = false;
     std::optional<std::uint32_t> thinking_token_budget;
+
+    [[nodiscard]] std::optional<RenderedReasoningEffort>
+    rendered_effort(const ReasoningEffortCapabilities& capabilities) const;
 };
 
 ResolvedRequestSemantics resolve_request_semantics(const GenerationRequest& request,

@@ -1,6 +1,6 @@
 # HTTP serving
 
-`build-r9700/apps/ninfer-serve` loads one Qwen3.8-27B R9700 artifact and serves OpenAI- and Anthropic-compatible HTTP endpoints. Qwen4's `--ngram-table`, `--ngram-ram-capacity`, `--qsa-select-budget`, and `--expert-prefill-activation` flags are currently CLI-only; Qwen4 HTTP startup is not enabled.
+`build-r9700/apps/ninfer-serve` loads one R9700 artifact and serves OpenAI- and Anthropic-compatible HTTP endpoints. It accepts Qwen3.8-27B and the text-only Qwen4-35B-A3B preview.
 
 ## Start the server
 
@@ -13,11 +13,29 @@
   --max-concurrency 2
 ```
 
+For the Qwen4 preview, launch with the matching external INT8 row table:
+
+```bash
+./build-r9700/apps/ninfer-serve /path/to/qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer \
+  --ngram-table /path/to/ngram_table.int8.bin \
+  --host 127.0.0.1 --port 8081 --max-context 8192 --max-concurrency 1
+```
+
+Qwen4 supports 1–12 resident requests, prefill chunks up to 16,384, and G16 `nvfp4`
+(default) or `tq-k4-v3` KV. `--spec auto` is the Qwen4 default: adaptive full-head DFlash2
+through K7 on a companion bundle, or ordinary generation on a base artifact. Use `--spec none`
+to disable speculation or `--spec dflash --draft-tokens N` for fixed K in 0–7. Qwen4 uses
+whole prefill chunks, not mixed forwards. It supports exact prefix reuse and the optional KV RAM
+and disk tiers, including idle expiry; it does not support Vision, MTP, or public context
+checkpoint ladders or capture. A public capture request returns `context_checkpoint_unavailable`.
+See [Qwen4 startup options](cli.md#qwen4-startup-options) for the table RAM subset, QSA budget,
+expert prefill, and idle settings.
+
 When `--model-id` is omitted, the server advertises and accepts the loaded container's exact `identity.model_id`. An explicit `--model-id` remains a public HTTP alias override and does not select or alter the artifact.
 
-Vision is disabled by default, so its weights and buffers are not allocated. Media generation and media token-count requests return HTTP 400 `vision_disabled`. Add `--vision` when the server must accept image or video input. Speculative weights and buffers are also selected at startup with `--spec none|mtp|dflash` and `--draft-tokens`. The default is DFlash with the optimized proposal head, adaptive drafting, and a maximum of seven draft tokens. `--spec none` omits speculative weights and state; `--no-lm-head-draft` selects the full proposal head. Qwen3.8-27B DFlash2 is available when `dflash/` is present and can be combined with `--vision`; the text-only companion consumes Vision-composed target hidden features. DFlash uses chain verification `W=k+1` for `k` in `1..7`. Choose draft lengths using end-to-end R9700 measurements.
+Vision is disabled by default, so its weights and buffers are not allocated. Media generation and media token-count requests return HTTP 400 `vision_disabled`. Add `--vision` when the server must accept image or video input. On Qwen3.8-27B, speculative weights and buffers are selected at startup with `--spec none|mtp|dflash` and `--draft-tokens`. Its default is DFlash with the optimized proposal head, adaptive drafting, and a maximum of seven draft tokens. `--spec none` omits speculative weights and state; `--no-lm-head-draft` selects the full proposal head. Qwen3.8-27B DFlash2 is available when `dflash/` is present and can be combined with `--vision`; the text-only companion consumes Vision-composed target hidden features. DFlash uses chain verification `W=k+1` for `k` in `1..7`. Choose draft lengths using end-to-end R9700 measurements.
 
-`--adaptive-draft` picks live k in `{3..N}` (DFlash `--draft-tokens N>=5`; MTP `{3,4,5}`) after each round by locking `argmax E[Y(k)] / T(k,C,L)` from nested hop-survival `r_i` and online least-squares round time (shared slope, per-k intercept). An unmeasured k is probed at most once and dropped when dominated; switching k costs 1 ms. The policy keeps adapting during generation; see [adaptive drafting](maintainer/qwen3.8-27b-model.md). Frozen `--draft-tokens 4` stays `{4}`. `--spec dflash` defaults to seven drafts and adaptive length; `--no-adaptive-draft` selects a fixed length. Restart the server to enable a capability omitted at startup.
+On Qwen3.8-27B, `--adaptive-draft` picks live k in `{3..N}` (DFlash `--draft-tokens N>=5`; MTP `{3,4,5}`) after each round by locking `argmax E[Y(k)] / T(k,C,L)` from nested hop-survival `r_i` and online least-squares round time (shared slope, per-k intercept). An unmeasured k is probed at most once and dropped when dominated; switching k costs 1 ms. The policy keeps adapting during generation; see [adaptive drafting](maintainer/qwen3.8-27b-model.md). Frozen `--draft-tokens 4` stays `{4}`. `--spec dflash` defaults to seven drafts and adaptive length; `--no-adaptive-draft` selects a fixed length. Restart the server to enable a capability omitted at startup.
 
 Server startup has a 180-second inactivity watchdog covering device initialization, model loading and warmup. Advancing load progress renews the deadline; repeated or regressing counters do not. A stalled startup exits with status 124 without HIP cleanup, allowing the process supervisor to retry instead of remaining indefinitely unhealthy after a GPU reset. The watchdog is disarmed after warmup and imposes no request, queue or idle timeout. It bounds recovery startup; it does not prevent a GPU/driver hang or guarantee that a damaged device can recover without intervention.
 
@@ -78,11 +96,11 @@ For structured Qwen output, registered model stop tokens are excluded from selec
 
 Other request-provided stop conditions remain active, and raw-output requests do not apply this structured-output guard.
 
-Message roles retain their input order through schema translation. The Qwen family frontend maps both `system` and `developer` to system-class ChatML blocks at their original positions; it does not move later instructions to the beginning of the conversation. A leading instruction keeps the artifact template's existing tool/reasoning-instruction composition.
+Message roles retain their input order through schema translation. Qwen3.8-27B maps `system` and `developer` to system-class ChatML blocks at their original positions. Qwen4 uses its native turn, instruction, and tool-result rendering. The loaded artifact template controls how instructions and tool definitions are composed.
 
 Only chat-template markup encodes as control tokens. Client-supplied text (message content, reasoning history, tool-call names and arguments, tool results, and tool definitions) is literal: a file or tool result that spells `<|im_end|>`, `<tool_call>`, `<think>`, or a vision placeholder encodes as ordinary text and cannot open or close a turn, a tool call, or a media slot.
 
-At startup, NInfer resolves prompt capabilities from the exact `frontend/chat_template.jinja` resource embedded in the loaded artifact. It does not infer them from the request's `model` field, the artifact identity, or a target profile. A recognized effort-capable template exposes `low`, `medium`, and `xhigh`; omitting effort uses that template's declared default (`xhigh` for the recognized effort-capable template). Set `--default-reasoning-effort low|medium|xhigh` to override omitted request effort; omission or `template` retains the artifact default. Startup rejects a configured effort unsupported by the loaded template. Explicit request effort takes precedence, including `none` to disable thinking. A server effort default applies only when thinking is enabled; it does not turn thinking back on after `--no-thinking` or an explicit request disabling it. Docker uses `NINFER_DEFAULT_REASONING_EFFORT`, default `low`. An explicit effort not exposed by the loaded template returns HTTP 400 with code `reasoning_effort_not_supported` before prompt preparation.
+At startup, NInfer resolves prompt capabilities from the exact `frontend/chat_template.jinja` resource embedded in the loaded artifact. It does not infer them from the request's `model` field, the artifact identity, or a target profile. The effort-capable Qwen3.8-27B template exposes `low`, `medium`, and `xhigh` (default `xhigh`). Qwen4 exposes `low` and `xhigh` (default native `high` when omitted); it does not accept explicit `medium` or `high`. Set `--default-reasoning-effort low|medium|xhigh` to override omitted request effort; omission or `template` retains the artifact default. Startup rejects a configured effort unsupported by the loaded template. Explicit request effort takes precedence, including `none` to disable thinking. A server effort default applies only when thinking is enabled; it does not turn thinking back on after `--no-thinking` or an explicit request disabling it. Docker uses `NINFER_DEFAULT_REASONING_EFFORT`, default `low`. An explicit effort not exposed by the loaded template returns HTTP 400 with code `reasoning_effort_not_supported` before prompt preparation.
 
 For Chat Completions, `reasoning_effort: "none"` disables thinking. `low`, `medium`, and `xhigh` select the corresponding template effort when available. The other OpenAI protocol values `minimal`, `high`, and `max` are parsed but rejected when the loaded template does not expose them. `enable_thinking` controls the same new-turn thinking switch; a contradictory combination with `reasoning_effort` returns `conflicting_template_option`.
 
@@ -487,7 +505,17 @@ The endpoint supports top-level system text, ordered mid-conversation system mes
 
 `thinking.type: "disabled"` disables thinking; other supported values enable it. Returned thinking blocks carry the message id as a non-empty opaque `signature` (a `signature_delta` just before the block's `content_block_stop` when streaming); echoed thinking text is lowered directly into history and the signature is not validated. The independent top-level `preserve_thinking` boolean controls closed-turn history and otherwise uses the server default.
 
-Anthropic `output_config.effort` accepts the protocol values `low`, `medium`, `high`, `xhigh`, and `max`. The value is then checked against the loaded chat template in the same way as the OpenAI endpoints; the registered effort-capable template exposes `low`, `medium`, and `xhigh`. Combining an effort with `thinking.type: "disabled"` is rejected as contradictory.
+Anthropic `output_config.effort` parses `low`, `medium`, `high`, `xhigh`, and `max`, then checks
+the loaded template. The effort-capable 27B template accepts `low`, `medium`, `xhigh` (default
+`xhigh`); Qwen4 accepts `low`, `xhigh` and renders native `high` only when omitted. Combining an
+effort with `thinking.type: "disabled"`, or setting `thinking.budget_tokens` with thinking off,
+is rejected. Tool `input_schema` constrains tool arguments. Unlike the OpenAI interfaces,
+Messages does not expose answer JSON formats (`output_config.format` is rejected) or token
+logprobs. Image blocks require 27B with Vision enabled; Qwen4 is text-only.
+
+**Inherited stop-sequence limitation (both targets):** `stop_sequences` can stop generation,
+but Messages does not echo the matched string. JSON and SSE return `stop_sequence: null` and
+map a caller-string stop to `end_turn` (`tool_use` if a tool call completed), as upstream does.
 
 Anthropic's `model` field is treated as a response label and does not select the loaded artifact.
 
@@ -522,19 +550,19 @@ curl http://127.0.0.1:8080/v1/models \
 | `--api-key KEY` | required bearer or `x-api-key` value | unset |
 | `--model-id ID` | override the public OpenAI model alias | artifact `identity.model_id` |
 | `--max-context N` | logical context ceiling of each sequence | `8192` |
-| `--kv-cache fp8-int4\|nvfp4\|tq-k4-v3` | startup-fixed growing Text/MTP KV codec; NVFP4 is the production default and comparison baseline; `fp8-int4` and `tq-k4-v3` remain opt-in | `nvfp4` |
+| `--kv-cache fp8-int4\|nvfp4\|tq-k4-v3` | startup-fixed growing KV codec; both targets support G16 NVFP4 and TQ; `fp8-int4` is 27B-only | `nvfp4` |
 | `--kv-capacity N\|auto` | explicit shared Main Text KV capacity, or maximize it from remaining GPU memory | `auto` |
 | `--kv-capacity-headroom MiB` | device memory `--kv-capacity auto` leaves free; requires `auto` | `32` |
 | `--kv-ram-capacity off\|N` | pinned host capacity in MiB for completed prefixes and live suspension; enables output windows up to 8192 tokens | `off` |
 | `--kv-disk-capacity off\|N` | SSD KV prefix-cache capacity in MiB of allocated pack extents; `off` disables the tier | `off` |
 | `--kv-disk-location PATH` | directory for the SSD page store; required iff `--kv-disk-capacity` is enabled | unset |
 | `--kv-disk-compress off\|zstd` | zstd-1 on new GDN/hidden/cyclic writes; KV pages stay uncompressed | `off` |
-| `--max-concurrency N` | maximum resident requests; logical lifetime count remains bounded by concurrency plus pending capacity; valid range `1..16` with `--spec none` or `mtp`, DFlash: `1..12` (startup rejects more) | `1` |
+| `--max-concurrency N` | maximum resident requests; logical lifetime count remains bounded by concurrency plus pending capacity; 27B `1..16` with `none` or `mtp`, `1..12` with DFlash; Qwen4 `1..12` on all routes | `1` |
 | `--max-pending-requests N` | additional requests allowed to wait for admission | `16` |
 | `--pending-timeout-ms N` | maximum preparation-plus-admission wait | `300000` |
-| `--prefill-chunk N` | text-prefill chunk, a multiple of 128 in [128,8192] | `2048` |
-| `--mixed-forward auto\|N` | forward width (columns) of each prefill step while other requests are decoding; `0` runs each prompt's whole prefill first. With DFlash a text prompt's slice rides inside a decode round: one forward of `N` columns holds the verify columns of the decoding requests and the prompt tokens fill the rest, at least `N - (C-1)*W`. Other prompts run a separate step of `N` tokens. `N` must be a multiple of 256 (prefill loses 3–5% between multiples), at most `--prefill-chunk` and `--max-context`, and wider than `(C-1)*W`. `auto` is 1024 (bounded by those, rounded down to a multiple of 256) under DFlash with C > 1 and `0` otherwise; startup logs the resolved value. Smaller widths shorten each decode pause (about 0.18 s at 512 against 0.30 s at 1024) at some prefill throughput. See [prefill/decode frontier](performance.md#mixed-prefilldecode-frontier-2026-09-29) | `auto` |
-| `--mixed-forward-rounds N` | decode rounds per prefill slice (`1` = every decode round carries one slice; larger values leave plain decode rounds between slices) | `1` |
+| `--prefill-chunk N` | 27B: a multiple of 128 in [128,8192]; Qwen4: [1,16384] | `2048` |
+| `--mixed-forward auto\|N` | 27B only (Qwen4 resolves auto to off). Forward width (columns) of each prefill step while other requests are decoding; `0` runs each prompt's whole prefill first. With DFlash a text prompt's slice rides inside a decode round: one forward of `N` columns holds the verify columns of the decoding requests and the prompt tokens fill the rest, at least `N - (C-1)*W`. Other prompts run a separate step of `N` tokens. `N` must be a multiple of 256 (prefill loses 3–5% between multiples), at most `--prefill-chunk` and `--max-context`, and wider than `(C-1)*W`. `auto` is 1024 (bounded by those, rounded down to a multiple of 256) under DFlash with C > 1 and `0` otherwise; startup logs the resolved value. Smaller widths shorten each decode pause (about 0.18 s at 512 against 0.30 s at 1024) at some prefill throughput. See [prefill/decode frontier](performance.md#mixed-prefilldecode-frontier-2026-09-29) | `auto` |
+| `--mixed-forward-rounds N` | 27B only. Decode rounds per prefill slice (`1` = every decode round carries one slice; larger values leave plain decode rounds between slices) | `1` |
 | `--log-stats-interval-ms N` | aggregate throughput report interval; `0` disables it | `5000` |
 | `--device N` | HIP device index | `0` |
 | `--max-request-mib N` | body-size limit before JSON parsing | `384` |
@@ -542,17 +570,19 @@ curl http://127.0.0.1:8080/v1/models \
 | `--response-store-location DIR` | optional directory for restart-persistent Responses history | unset (process-local) |
 | `--response-store-max-records N` | maximum locally retained Responses objects | `1024` |
 | `--response-store-max-mib N` | total local Response envelope/Item/context budget | `256` |
-| `--spec none\|mtp\|dflash` | speculative backend | `dflash` |
-| `--draft-tokens N` | MTP `1..5`, DFlash2 `1..7` | `7` with DFlash; required with MTP |
-| `--adaptive-draft` | pick live draft K in `{3..N}` (DFlash `--draft-tokens N>=5`; MTP `{3,4,5}`) by locking `E[Y]/T(k,C,L)` (nested `r_i`; least-squares T; at most one probe of an unmeasured k; 1 ms switch cost). `--draft-tokens 4` stays `{4}` | on with DFlash; off with MTP |
+| `--spec auto\|none\|mtp\|dflash` | speculative backend (`auto` Qwen4-only; `mtp` 27B-only) | 27B `dflash`; Qwen4 `auto` |
+| `--draft-tokens N` | 27B MTP `1..5`, DFlash2 `1..7`; Qwen4 DFlash fixed `0..7`, adaptive ceiling `1..7` | `7` with DFlash; required with MTP |
+| `--adaptive-draft` | 27B: DFlash `{3..N}` with `N>=5` and MTP `{3,4,5}`; Qwen4: selects a captured K0–K7 arm against measured yield and time, with the configured ceiling. An explicit Qwen4 `--draft-tokens N` is fixed unless `--adaptive-draft` is supplied | on with default DFlash; off with MTP |
 | `--no-adaptive-draft` | use the fixed `--draft-tokens` length instead of adapting | off |
-| `--dflash-verify-width N` | DFlash2 chain verify width `W=k+1`, `2..8` | auto |
+| `--dflash-verify-width N` | 27B-only DFlash2 chain verify width `W=k+1`, `2..8` | auto |
 | `--dflash-p-less-draft-temperature T` | Pins the DFlash2 draft temperature `0..2` for p-less requests: drafts are drawn from the 16-candidate path-select softmax at `T` and verified against that proposal, so output stays exactly the p-less target distribution. `0` drafts greedily. Unset, the engine calibrates it online per p-less `--temperature` and draft length: every chain round scores eight candidate temperatures against the verified target distribution and the next round uses the best ([model §8](maintainer/qwen3.8-27b-model.md#8-dflash2-block-diffusion-draft-model)) | calibrated |
-| `--lm-head-draft` / `--no-lm-head-draft` | enable or disable the optimized proposal head | on with DFlash |
+| `--lm-head-draft` / `--no-lm-head-draft` | toggle the 27B optimized proposal head; Qwen4 requires full head | on with 27B DFlash |
+| `--speculation-log FILE` | Qwen4 DFlash versioned round/request/timing trace | off |
+| `--expert-route-profile STEM` | Qwen4 opt-in expert-job counts and mapped-tail attribution | off |
 | `--default-reasoning-effort template\|low\|medium\|xhigh` | effort when omitted by a thinking request; explicit request effort takes precedence | `template` (Docker: `low`) |
 | `--default-max-tokens N` | output limit when omitted by a request | `8192` |
-| `--vision` | enable media input and load Vision GPU allocations | off |
-| `--no-device-graph` | disable Device Graph decode | graphs on |
+| `--vision` | enable 27B media input and load Vision GPU allocations | off |
+| `--no-device-graph` | disable 27B Device Graph decode; Qwen4 requires graphs | graphs on |
 | `--no-prefix-reuse` | disable compatible-prefix caching | prefix reuse on |
 | `--context-checkpoints off\|on\|a,b,c` | automatic prefill ladder: `off` captures none, `on` uses the standard marks (24576, 36864, 53248, 77824, 102400, 151552), and a comma list sets custom marks. `on` and custom lists require `--spec mtp` or `--spec dflash`. Marks at or above `--max-context` stay unused. Advertised freeze `F` is the committed chunk end at or past the mark. | `off` |
 | `--context-checkpoint-keep N` | cap each lane at its N newest ladder heads to shrink the pinned checkpoint slab: crossing a further mark recycles the lane's oldest ladder head, the startup pool is sized for N per lane, and RAM/disk restores import at most N. A rewrite older than the lane's N-th newest head restores an earlier image or re-prefills. `0` keeps every reached mark. A nonzero N requires an enabled ladder (`--context-checkpoints on\|a,b,c`); startup fails otherwise | `0` |
@@ -596,6 +626,7 @@ scrape_configs:
 |---|---|
 | identity | `ninfer_engine_info` (target, weights, model alias, `spec`, `kv_cache_format` (`nvfp4` by default; opt-in `fp8-k-int4-v` or `tq-k4-v3`), compile-bound `kv_value_group` and `xattention` profile, Device Graph, prefix reuse, Vision, auth/CORS) and `ninfer_build_info` (HIP compile/runtime/driver version, `gpu_arch`, `gpu_name`) |
 | startup | context, prefill chunk, pending timeout, default output budget, draft/DFlash verify width, load seconds, arena capacities, `ninfer_device_graph_{allowance,observed}_bytes`, and `ninfer_device_memory_bytes{kind}` (`total`, `available_after_weights`, `runtime_reservation`, `kv_payload`, `available_after_startup`) as measured once at startup |
+| Qwen4 placement | `ninfer_kv_full_context_lanes` is the number of full logical contexts that fit the pool; `ninfer_expert_memory_bytes{placement="device"|"mapped_host"}` reports the immutable expert bank split. JSON fields are `engine.full_context_lanes`, `engine.resident_expert_bytes`, and `engine.mapped_host_expert_bytes`. These are startup measurements; the mapped-host tail is not an expert refill/cache policy. |
 | scheduler | `ninfer_scheduler_{running,prefilling,decode_ready,waiting}_requests`, configured concurrency and FIFO depth, and `ninfer_engine_{computed_prefill_tokens,committed_decode_tokens,decode_rounds,decode_row_rounds}_total` |
 | device KV | `ninfer_gpu_kv_pages{pool,state}` for `pool="main"` (Text in the startup-selected codec) and `pool="spec"` (the MTP paged pool; 0 without MTP, including DFlash2 whose private BF16 state is not paged) with `state` `capacity` / `entitled` / `mapped` / `free`, and `ninfer_gpu_kv_capacity_tokens{pool}` (64 tokens per page group) |
 | live KV execution | `ninfer_kv_execution_window_tokens` (8192 with RAM on, zero with RAM off), `ninfer_kv_growth_blocked_requests`, `ninfer_kv_suspended_requests`, and absolute counters `ninfer_kv_window_extensions_total`, `ninfer_kv_live_suspensions_total`, `ninfer_kv_live_resumes_total`; JSON `kv_execution` contains `window_tokens`, `growth_blocked_requests`, `suspended_requests`, `window_extensions`, `suspensions`, `resumes` |
@@ -662,7 +693,7 @@ Every line is one `ninfer_serve_request_log` schema-v29 JSON object. All events 
 | `request_error` | the resolved request configuration and generation error message |
 | `throughput` | interval token deltas and rates, scheduler occupancy including device KV pages (`gpu_kv_{main,spec}_{capacity,entitled,mapped,free}_pages`) and absolute `kv_cache_fallbacks`, interval `timings_seconds.kv_ram_save` / `kv_ram_load` / `kv_disk_save` / `kv_disk_load` / `kv_disk_h2d`, and decode-round batch statistics |
 
-`server_start.engine.xattention_qualification` is always present. It is `false` in the ordinary product build. The OFF-by-default qualification build reports `true` plus the exact `xattention_profile`, `xattention_find_block`, `xattention_stride`, and `xattention_tau_permille` compiled into that executable; these are evidence fields, not runtime selectors. `server_start.engine.kv_value_group` likewise records the compile-bound G16/G32 Text and MTP value-cache group; it is not a runtime cache selector.
+`server_start.engine.xattention_qualification` is always present. It is `false` on Qwen4 and in the ordinary 27B product build. The OFF-by-default 27B qualification build reports `true` plus the exact `xattention_profile`, `xattention_find_block`, `xattention_stride`, and `xattention_tau_permille` compiled into that executable; these are evidence fields, not runtime selectors. `server_start.engine.kv_value_group` likewise records the compile-bound G16/G32 Text and MTP value-cache group; it is not a runtime cache selector.
 
 `request_done.timings_seconds` contains `prepare`, `prepare_cpu`, `media_wait`, `media_fetch`, `queued`, `copy_hold`, `ttft`, `vision`, `prefill`, `decode`, `total`, `recovery_prepare`, `recovery_prefill`, `kv_ram_save`, `kv_ram_load`, `kv_disk_save`, `kv_disk_load`, `kv_disk_h2d`, and `http_tail` as full-precision JSON numbers. They need not sum to `total`: recovery re-prefill, HIP copy time, and copy-hold wall overlap. `prepare_cpu` is `prepare` minus the media permit wait (`media_wait`) and media acquisition (`media_fetch`). `queued` is pending-FIFO wall from Engine submit until admission, including a requeue after a failed host restore, and excludes copy-hold. `copy_hold` is wall blocked on victim spill or RAM/disk restore until prefill starts. `http_tail` is the HTTP handler clock minus engine end-to-end, so it includes JSON parsing and the SSE or JSON body built after the Engine result.
 
@@ -670,7 +701,7 @@ Every line is one `ninfer_serve_request_log` schema-v29 JSON object. All events 
 
 Its `speculative` object contains `backend`, `draft_window`, `rounds`, `drafted_tokens`, `accepted_tokens`, `fallback_steps`, `accepted_per_position`, and `p_less_draft_temperature` (the last p-less chain round’s draft temperature, or zero when no such round ran). Rates can be derived downstream from raw token counts and seconds instead of rounded stderr strings. When a stop cuts a licensed speculative round short, accepted-token counters include only the committed drafts; rounds and drafted-token counters still include the work performed.
 
-The JSONL file contains no generated response text and never records an API-key value; `argv` replaces that value with `<redacted>`. Started request records (also carried by completion/error events) include `reasoning_effort` (null when omitted) and `reasoning_effort_param` (the source request field, empty when omitted). Submitted console lines include these fields only when the request explicitly supplies effort, including when it matches the default or is `none` to disable thinking. The separate `effective_reasoning_effort` field records the actual selected effort (null with thinking off or a template without effort support); it includes inherited server/template defaults. The startup JSONL server record includes `default_reasoning_effort` (null for the template default). The existing stderr summaries remain available for operators but are rounded and are not the aggregation source. Console lines use local `[YYYY-MM-DD HH:MM:SS.mmm] [level]` timestamps. A tools-off completion whose answer contains parseable Qwen `<tool_call>` markup also writes a `warning` line naming the ignored functions and the request's `tools` / `tool_choice` / `tool_history` shape; the same names are in `request_done.result.ignored_qwen_tool_call_names`. OpenAI Responses, OpenAI Chat, and Anthropic generation requests receive a request ID when they enter synchronous preparation. A `request_prepare` event precedes synchronous preparation. Successful preparation produces `request_start`; a preparation failure produces `request_rejected` without a matching start. Later generation failures produce `request_error`. Schema/model validation rejections before preparation and token-count-only calls are not measurement requests and do not receive request IDs.
+The JSONL file contains no generated response text and never records an API-key value; `argv` replaces that value with `<redacted>`. Started request records (also carried by completion/error events) include `reasoning_effort` (null when omitted) and `reasoning_effort_param` (the source request field, empty when omitted). Submitted console lines include these fields only when the request explicitly supplies effort, including when it matches the default or is `none` to disable thinking. The separate `effective_reasoning_effort` field records the rendered effort, including inherited server/template defaults: Qwen4 logs native `high` for omitted enabled effort (without an override), and `off` with thinking disabled. 27B logs null with thinking off or a template without effort support. The startup JSONL server record includes `default_reasoning_effort` (null for the template default). The existing stderr summaries remain available for operators but are rounded and are not the aggregation source. Console lines use local `[YYYY-MM-DD HH:MM:SS.mmm] [level]` timestamps. A tools-off completion whose answer contains parseable Qwen `<tool_call>` markup also writes a `warning` line naming the ignored functions and the request's `tools` / `tool_choice` / `tool_history` shape; the same names are in `request_done.result.ignored_qwen_tool_call_names`. OpenAI Responses, OpenAI Chat, and Anthropic generation requests receive a request ID when they enter synchronous preparation. A `request_prepare` event precedes synchronous preparation. Successful preparation produces `request_start`; a preparation failure produces `request_rejected` without a matching start. Later generation failures produce `request_error`. Schema/model validation rejections before preparation and token-count-only calls are not measurement requests and do not receive request IDs.
 
 By default the server also reports aggregate activity every five seconds. `prefill` counts prompt suffix tokens actually computed during the interval, excluding prefix-cache hits; `decode` counts tokens finally committed by decode rounds, excluding the first token produced by prefill. For MTP and DFlash this is the accepted committed output, not draft or rejected tokens. `avg_decode_batch` is decode row-rounds divided by decode rounds during the same interval. The `running`, `prefilling`, `decode_ready`, and `waiting` fields are the Engine scheduler snapshot at the end of the interval. Fully idle zero intervals are omitted. The JSONL `throughput` event keeps the raw token and round deltas as well as derived rates; downstream measurement should prefer those raw values.
 
@@ -682,7 +713,7 @@ The preparation line is emitted after JSON/protocol parsing and, for Responses, 
 
 ## Execution behavior
 
-The server owns one resident Engine with a startup-fixed capacity of `1..16` active generation requests (`1..12` with DFlash). At each decode boundary, every decode-ready request is compacted into one batch and processed by one model traversal and, when graphs are enabled, one exact-batch Device Graph replay. A request joins that batch only after its single-request prefill finishes; when it completes or is cancelled, the next boundary rebuilds the batch without an empty row.
+The server owns one resident Engine with a startup-fixed capacity of `1..16` 27B requests (`1..12` with DFlash), or `1..12` Qwen4 requests. The server binds before opening the artifact; the startup watchdog covers artifact inspection, loading and warmup. At each decode boundary, every decode-ready request is compacted into one batch and processed by one model traversal and, when graphs are enabled, one exact-batch Device Graph replay. A request joins that batch only after its single-request prefill finishes; when it completes or is cancelled, the next boundary rebuilds the batch without an empty row.
 
 `--max-pending-requests` bounds the requests waiting behind the active set. The total generation request lifetime capacity is `max_concurrency + max_pending_requests`, including requests still in CPU/media preparation and completed model results whose response has not yet been released. A full capacity returns HTTP 429 with code `server_overloaded`. The absolute `--pending-timeout-ms` deadline starts before preparation, covers media acquisition and Engine FIFO waiting, and returns HTTP 503 with code `request_queue_timeout` if admission does not occur in time. There is no admission ETA or unbounded overflow queue. The HTTP layer keeps 32 workers beyond this capacity, so up to 32 additional connections (`/health`, `/metrics`, 429 rejections and idle keep-alive connections) stay served while it is full.
 

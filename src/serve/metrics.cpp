@@ -382,6 +382,14 @@ struct Startup {
     double max_pending_requests                 = 0;
     double response_max_records                 = 0;
     double response_max_bytes                   = 0;
+
+    struct Qwen4Memory {
+        std::uint32_t full_context_lanes;
+        std::size_t resident_expert_bytes;
+        std::size_t mapped_host_expert_bytes;
+    };
+
+    std::optional<Qwen4Memory> qwen4;
     // Sorted by key.
     std::vector<std::pair<const char*, std::string>> engine_labels;
     std::vector<std::pair<const char*, std::string>> build_labels;
@@ -736,6 +744,14 @@ std::string render_text(const MetricsSnapshotData& data) {
     w.gauge("ninfer_speculative_configured_draft_tokens", "Configured draft tokens.",
             startup.configured_draft_tokens);
     w.gauge("ninfer_engine_load_seconds", "Artifact load seconds.", startup.load_seconds);
+    if (startup.qwen4) {
+        w.gauge("ninfer_kv_full_context_lanes", "Lanes whose full contexts fit the KV pool.",
+                std::uint64_t{startup.qwen4->full_context_lanes});
+        w.family("ninfer_expert_memory_bytes", "Immutable routed expert bank placement.", "gauge");
+        w.sample(R"(placement="device")", std::uint64_t{startup.qwen4->resident_expert_bytes});
+        w.sample(R"(placement="mapped_host")",
+                 std::uint64_t{startup.qwen4->mapped_host_expert_bytes});
+    }
     w.gauge("ninfer_device_graph_allowance_bytes", "Device Graph memory allowance at startup.",
             startup.device_graph_allowance_bytes);
     w.gauge("ninfer_device_graph_observed_bytes", "Device Graph memory observed at startup.",
@@ -918,10 +934,9 @@ std::string render_text(const MetricsSnapshotData& data) {
     w.counter("ninfer_engine_decode_rounds_total", "Decode batch executions.", stats.decode_rounds);
     w.counter("ninfer_engine_decode_row_rounds_total", "Decode rows across batches.",
               stats.decode_row_rounds);
-    w.family(
-        "ninfer_gpu_kv_pages",
-        "Device KV page groups by pool (main FP8-K/INT4-V Text, spec paged speculative) and state.",
-        "gauge");
+    w.family("ninfer_gpu_kv_pages",
+             "Device KV page groups by pool (main growing Text, spec paged speculative) and state.",
+             "gauge");
     constexpr const char* kPools[]      = {"main", "spec"};
     constexpr const char* kPageStates[] = {"capacity", "entitled", "free", "mapped"};
     const std::uint32_t pages[2][4]     = {
@@ -1105,6 +1120,11 @@ Json render_json(const MetricsSnapshotData& data) {
     engine["dflash_verify_width"]                 = startup.dflash_verify_width;
     engine["speculative_configured_draft_tokens"] = startup.configured_draft_tokens;
     engine["load_seconds"]                        = startup.load_seconds;
+    if (startup.qwen4) {
+        engine["full_context_lanes"]       = startup.qwen4->full_context_lanes;
+        engine["resident_expert_bytes"]    = startup.qwen4->resident_expert_bytes;
+        engine["mapped_host_expert_bytes"] = startup.qwen4->mapped_host_expert_bytes;
+    }
 
     Json build = Json::object();
     for (const auto& [key, value] : startup.build_labels) { build[key] = value; }
@@ -1368,6 +1388,7 @@ void ServeMetrics::attach(const ServeOptions& options, const ninfer::LoadSummary
 #else
     std::string xattention = "off";
 #endif
+    const bool qwen4       = load.target == "qwen4_35b_a3b";
     startup->engine_labels = {
         {"adaptive_draft", yn(options.speculative.adaptive_draft)},
         {"auth", yn(!options.api_key.empty())},
@@ -1391,8 +1412,13 @@ void ServeMetrics::attach(const ServeOptions& options, const ninfer::LoadSummary
         {"target", load.target},
         {"vision", yn(options.enable_vision)},
         {"weights_id", load.weights_id},
-        {"xattention", std::move(xattention)},
+        {"xattention", qwen4 ? "off" : std::move(xattention)},
     };
+    if (qwen4) {
+        startup->qwen4 =
+            Startup::Qwen4Memory{memory.full_context_lanes, memory.resident_expert_bytes,
+                                 memory.mapped_host_expert_bytes};
+    }
     startup->build_labels = {{"gpu_arch", environment.architecture_name},
                              {"gpu_name", environment.gpu_name},
                              {"hip_compile_version", environment.hip_compile_version},

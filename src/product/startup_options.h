@@ -1,0 +1,52 @@
+#pragma once
+
+#include "ninfer/types.h"
+#include "targets/identity.h"
+
+#include <optional>
+#include <string_view>
+
+namespace ninfer::targets {
+class TargetStartup;
+}
+
+namespace ninfer::product {
+
+struct StartupFlags {
+    enum class SpecSelection { Default, Auto, Explicit };
+    SpecSelection spec           = SpecSelection::Default;
+    bool draft_tokens_explicit   = false;
+    bool adaptive_draft_explicit = false;
+    bool proposal_head_explicit  = false;
+    bool verify_width_explicit   = false;
+    std::optional<std::uint64_t> kv_headroom_mib;
+};
+
+enum class StartupUse { Generation, Scoring };
+
+// Consumes one Qwen4-only flag and its value, otherwise leaves the index unchanged.
+bool parse_qwen4_startup_flag(Qwen4Options& options, std::string_view flag, int& index, int argc,
+                              char** argv);
+void parse_startup_spec(SpeculativeOptions& options, StartupFlags& flags, std::string_view value);
+[[nodiscard]] std::uint32_t parse_startup_u32(std::string_view value, std::string_view flag);
+
+void resolve_startup_options(EngineOptions& options, const StartupFlags& flags,
+                             targets::TargetKind target, bool companion_present,
+                             StartupUse use = StartupUse::Generation);
+
+// Preflight the inspected artifact and the resolved options before opening device resources.
+void validate_startup_artifact(const targets::TargetStartup& artifact,
+                               const EngineOptions& options);
+
+inline constexpr std::string_view kQwen4StartupHelp =
+    "Qwen4 requires --ngram-table FILE and supports --ngram-ram-capacity off|MiB,\n"
+    "--qsa-select-budget 512|1024|2048, --expert-prefill-activation a16|a8,\n"
+    "--prefill-chunk 1..16384, concurrency 1..12, and --kv-cache nvfp4|tq-k4-v3.\n"
+    "Qwen4 --spec auto (default) selects adaptive full-head DFlash up to K7 if present,\n"
+    "otherwise none. --spec none disables it; --spec dflash --draft-tokens 0..7 fixes K\n"
+    "unless --adaptive-draft sets a positive ceiling. --speculation-log FILE traces DFlash.\n"
+    "--expert-route-profile STEM records distinct decode/verify expert jobs and placement.\n"
+    "Qwen4 RAM idle expiry: --kv-idle-timeout SECONDS (30 with RAM, 0 disables),\n"
+    "--kv-idle-headroom TOKENS (200000, rounded to whole extents).\n";
+
+} // namespace ninfer::product

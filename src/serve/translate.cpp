@@ -124,6 +124,25 @@ void apply_leading_system_prepend(std::vector<ninfer::ChatMessage>& messages,
 
 } // namespace
 
+std::optional<RenderedReasoningEffort>
+ResolvedRequestSemantics::rendered_effort(const ReasoningEffortCapabilities& capabilities) const {
+    if (!enable_thinking) {
+        return capabilities.renders_off ? std::optional(RenderedReasoningEffort::Off)
+                                        : std::nullopt;
+    }
+    if (reasoning_effort) {
+        switch (*reasoning_effort) {
+        case ReasoningEffort::Low:
+            return RenderedReasoningEffort::Low;
+        case ReasoningEffort::Medium:
+            return RenderedReasoningEffort::Medium;
+        case ReasoningEffort::XHigh:
+            return RenderedReasoningEffort::XHigh;
+        }
+    }
+    return capabilities.default_effort;
+}
+
 ResolvedRequestSemantics resolve_request_semantics(const GenerationRequest& request,
                                                    const ServeOptions& server,
                                                    const ninfer::PromptCapabilities& capabilities) {

@@ -173,12 +173,14 @@ enum class ExpertPrefillActivation : std::uint8_t { A16, A8 };
 
 struct Qwen4Options {
     std::filesystem::path ngram_table;
-    std::filesystem::path speculation_log; // optional numeric Qwen4 fixed-DFlash trace
+    std::filesystem::path speculation_log;      // optional Qwen4 DFlash trace
+    std::filesystem::path expert_route_profile; // optional Qwen4 decode/verify profile stem
     std::optional<std::uint64_t> ngram_ram_capacity_mib;
     std::optional<std::uint32_t> qsa_select_budget;
     std::optional<ExpertPrefillActivation> expert_prefill_activation;
     std::optional<std::uint32_t> idle_lane_timeout_seconds; // default 30 with KV RAM, 0 disables
-    std::optional<std::uint32_t> idle_kv_headroom_tokens; // default 200000, rounded to whole extents
+    std::optional<std::uint32_t>
+        idle_kv_headroom_tokens; // default 200000, rounded to whole extents
 };
 
 struct EngineOptions {
@@ -427,11 +429,15 @@ enum class ReasoningEffort : std::uint8_t {
     XHigh,
 };
 
+// Rendered template state is not the set of accepted request overrides.
+enum class RenderedReasoningEffort : std::uint8_t { Off, Low, Medium, High, XHigh };
+
 struct ReasoningEffortCapabilities {
     bool low    = false;
     bool medium = false;
     bool xhigh  = false;
-    std::optional<ReasoningEffort> default_effort;
+    std::optional<RenderedReasoningEffort> default_effort;
+    bool renders_off = false;
 
     [[nodiscard]] constexpr bool supports(ReasoningEffort effort) const noexcept {
         switch (effort) {

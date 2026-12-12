@@ -19,10 +19,18 @@ inline constexpr std::size_t kTokenDomain = 248077;
 // Qwen4's checkpoint presets. The Qwen4 package selects these by model identity;
 // a frontend sharing this tokenizer domain does not imply the same sampling policy.
 inline constexpr ModelSamplingDefaults kQwen4SamplingDefaults{
-    .thinking = {.temperature = 1.0F, .top_k = 20, .top_p = 0.95F, .min_p = 0.0F,
-                 .presence_penalty = 0.0F, .frequency_penalty = 0.0F},
-    .non_thinking = {.temperature = 0.7F, .top_k = 20, .top_p = 0.80F, .min_p = 0.0F,
-                     .presence_penalty = 1.5F, .frequency_penalty = 0.0F},
+    .thinking     = {.temperature       = 1.0F,
+                     .top_k             = 20,
+                     .top_p             = 0.95F,
+                     .min_p             = 0.0F,
+                     .presence_penalty  = 0.0F,
+                     .frequency_penalty = 0.0F},
+    .non_thinking = {.temperature       = 0.7F,
+                     .top_k             = 20,
+                     .top_p             = 0.80F,
+                     .min_p             = 0.0F,
+                     .presence_penalty  = 1.5F,
+                     .frequency_penalty = 0.0F},
 };
 
 struct FrontendResources;
@@ -156,6 +164,7 @@ public:
         const PreparedPrompt& prompt, const GenerationRecoveryContext& context,
         std::uint32_t maximum_attempts = GenerationRecoveryContext::maximum_attempts) const;
     [[nodiscard]] std::uint32_t count_tokens(PromptInput input) const;
+    [[nodiscard]] std::vector<TokenId> encode_text(std::string_view text) const;
     [[nodiscard]] PreparedPrompt prepare_tokens(std::vector<TokenId> token_ids,
                                                 bool allow_prefix_identity = true) const;
     [[nodiscard]] PromptCapabilities prompt_capabilities() const noexcept;

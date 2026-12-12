@@ -16,12 +16,19 @@ namespace targets {
 class TargetStartup {
 public:
     explicit TargetStartup(const std::filesystem::path& path);
+
     [[nodiscard]] TargetKind kind() const noexcept { return kind_; }
+
     // Discovery only. The Qwen4 binder validates the complete namespace in either mode.
     [[nodiscard]] bool has_qwen4_dflash_companion() const {
-        return kind_ == TargetKind::Qwen4_35B_A3B && reader_.find("dflash/feature_projection") != nullptr;
+        return kind_ == TargetKind::Qwen4_35B_A3B &&
+               reader_.find("dflash/feature_projection") != nullptr;
     }
+
+    [[nodiscard]] const artifact::Reader& reader() const noexcept { return reader_; }
+
     [[nodiscard]] double inspection_seconds() const noexcept { return inspection_seconds_; }
+
     [[nodiscard]] Engine start(EngineOptions options) &&;
 
 private:

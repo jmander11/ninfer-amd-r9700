@@ -4,6 +4,7 @@ add_library(ninfer_qwen4_program STATIC
   impl/runtime/dflash.cpp
   impl/runtime/speculation.cpp
   impl/runtime/speculation_log.cpp
+  impl/runtime/expert_route_profile.cpp
   impl/runtime/forward.cpp
   impl/runtime/layouts.cpp
   impl/runtime/program.cpp

@@ -121,7 +121,7 @@ struct PreparedRequest {
     bool tool_capable                = false;
     std::size_t tool_name_max_length = 64;
     std::optional<std::uint32_t> thinking_token_budget;
-    std::optional<ninfer::ReasoningEffort> effective_reasoning_effort;
+    std::optional<ninfer::RenderedReasoningEffort> effective_reasoning_effort;
     bool enable_thinking                   = true;
     bool preserve_thinking                 = false;
     bool preserve_thinking_semantic_change = false;
@@ -130,7 +130,7 @@ struct PreparedRequest {
 
 class GenerationService {
 public:
-    explicit GenerationService(ServeOptions options, LoadProgress load_progress = {});
+    GenerationService(ServeOptions options, ninfer::Engine engine);
 
     [[nodiscard]] const ServeOptions& options() const noexcept { return options_; }
 
@@ -174,6 +174,7 @@ private:
     ServeOptions options_;
     std::unique_ptr<ninfer::Engine> engine_;
     ninfer::PromptCapabilities prompt_capabilities_;
+    bool public_checkpoint_capture_ = false;
     std::shared_ptr<RequestCapacity> request_capacity_;
     std::shared_ptr<MediaInputCapacity> media_input_capacity_;
 };

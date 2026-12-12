@@ -2,10 +2,12 @@
 #include "ninfer/engine.h"
 #include "product/prompt_input/prompt_input.h"
 #include "product/speculative_options.h"
+#include "product/startup_options.h"
+#include "targets/startup.h"
 #include "ops/r9700/linear/r9700_q4_activation_profile.h"
 #include "ops/r9700/linear/r9700_w8_activation_profile.h"
 #include "ops/r9700/kv/r9700_attention_profile.h"
-#include "targets/qwen3/impl/frontend/tokenizer.h"
+#include <ninfer/targets/qwen3/frontend_resources.h>
 #include "targets/qwen3/impl/runtime/r9700_cache_profile.h"
 
 #include <algorithm>
@@ -90,9 +92,7 @@ void write_sidecar(const std::string& json_path, std::string_view suffix,
 }
 
 void write_cell_json(const std::string& path, const std::string& scheme, const std::string& weights,
-                     const ninfer::LoadSummary& load, ninfer::KvCacheFormat kv_cache_format,
-                     std::uint32_t prefill_chunk, bool use_device_graph,
-                     ninfer::SpeculativeBackend spec, std::uint32_t draft_tokens,
+                     const ninfer::LoadSummary& load, const ninfer::EngineOptions& options,
                      const ninfer::ScoreResult& score) {
     std::ostringstream body;
     body << std::setprecision(17);
@@ -101,44 +101,63 @@ void write_cell_json(const std::string& path, const std::string& scheme, const s
          << "  \"weights\": " << json_escape(weights) << ",\n"
          << "  \"model_id\": " << json_escape(load.model_id) << ",\n"
          << "  \"weights_id\": " << json_escape(load.weights_id) << ",\n"
-         << "  \"kv_format\": \"" << ninfer::kv_cache_format_name(kv_cache_format) << "\",\n"
-         << "  \"kv_value_group\": " << ninfer::targets::qwen3::detail::kR9700TextKVValueGroup
-         << ",\n"
-         << "  \"kv_plane_layouts\": {\"key\": \""
-         << ninfer::targets::qwen3::detail::kR9700TextKVKeyPlaneLayoutName << "\", \"value\": \""
-         << ninfer::targets::qwen3::detail::kR9700TextKVValuePlaneLayoutName
-         << "\", \"value_scale\": \""
-         << ninfer::targets::qwen3::detail::kR9700TextKVValueScalePlaneLayoutName << "\"},\n"
-         << "  \"q4_activation_bits\": " << ninfer::ops::r9700::linear::kQ4ActivationBits << ",\n"
-         << "  \"q4_activation_profile\": \"" << ninfer::ops::r9700::linear::kQ4ActivationProfile
-         << "\",\n"
-         << "  \"q4_prefill_gate_up_a4\": "
-         << (ninfer::ops::r9700::linear::kQ4PrefillGateUpA4 ? "true" : "false") << ",\n"
-         << "  \"q4_prefill_cta_profile\": \"" << ninfer::ops::r9700::linear::kQ4PrefillCtaProfile
-         << "\",\n"
-         << "  \"w8_activation_bits\": " << ninfer::ops::r9700::linear::kW8ActivationBits << ",\n"
-         << "  \"split512_enabled\": "
-         << (ninfer::ops::r9700::kv::kFp8QkWmmaDecode ? "true" : "false") << ",\n"
-         << "  \"decode_attention_profile\": \"packed-t1to6-split512-t4tree-v1\",\n"
-         << "  \"packed_decode_min_context\": "
-         << ninfer::ops::r9700::kv::kPackedDecodeMinimumContext << ",\n"
-         << "  \"split512_min_context\": " << ninfer::ops::r9700::kv::kSplit512MinimumContext
-         << ",\n"
+         << "  \"kv_format\": \"" << ninfer::kv_cache_format_name(options.kv_cache_format)
+         << "\",\n";
+    if (load.target == "qwen4_35b_a3b") {
+        body << "  \"qsa_select_budget\": " << options.qwen4.qsa_select_budget.value_or(512)
+             << ",\n  \"expert_prefill_activation\": \""
+             << (options.qwen4.expert_prefill_activation == ninfer::ExpertPrefillActivation::A8
+                     ? "a8"
+                     : "a16")
+             << "\",\n  \"ngram_table\": " << json_escape(options.qwen4.ngram_table.string())
+             << ",\n  \"ngram_ram_capacity_mib\": "
+             << options.qwen4.ngram_ram_capacity_mib.value_or(0) << ",\n  \"adaptive_draft\": "
+             << (options.speculative.adaptive_draft ? "true" : "false") << ",\n";
+    } else {
+        body << "  \"kv_value_group\": " << ninfer::targets::qwen3::detail::kR9700TextKVValueGroup
+             << ",\n"
+             << "  \"kv_plane_layouts\": {\"key\": \""
+             << ninfer::targets::qwen3::detail::kR9700TextKVKeyPlaneLayoutName
+             << "\", \"value\": \""
+             << ninfer::targets::qwen3::detail::kR9700TextKVValuePlaneLayoutName
+             << "\", \"value_scale\": \""
+             << ninfer::targets::qwen3::detail::kR9700TextKVValueScalePlaneLayoutName << "\"},\n"
+             << "  \"q4_activation_bits\": " << ninfer::ops::r9700::linear::kQ4ActivationBits
+             << ",\n"
+             << "  \"q4_activation_profile\": \""
+             << ninfer::ops::r9700::linear::kQ4ActivationProfile << "\",\n"
+             << "  \"q4_prefill_gate_up_a4\": "
+             << (ninfer::ops::r9700::linear::kQ4PrefillGateUpA4 ? "true" : "false") << ",\n"
+             << "  \"q4_prefill_cta_profile\": \""
+             << ninfer::ops::r9700::linear::kQ4PrefillCtaProfile << "\",\n"
+             << "  \"w8_activation_bits\": " << ninfer::ops::r9700::linear::kW8ActivationBits
+             << ",\n"
+             << "  \"split512_enabled\": "
+             << (ninfer::ops::r9700::kv::kFp8QkWmmaDecode ? "true" : "false") << ",\n"
+             << "  \"decode_attention_profile\": \"packed-t1to6-split512-t4tree-v1\",\n"
+             << "  \"packed_decode_min_context\": "
+             << ninfer::ops::r9700::kv::kPackedDecodeMinimumContext << ",\n"
+             << "  \"split512_min_context\": " << ninfer::ops::r9700::kv::kSplit512MinimumContext
+             << ",\n"
 #if defined(NINFER_R9700_XATTENTION_QUALIFICATION)
-         << "  \"xattention_qualification\": true,\n"
-         << "  \"xattention_profile\": \"b128-s" << NINFER_R9700_XATTENTION_STRIDE << "-tau"
-         << NINFER_R9700_XATTENTION_TAU_PERMILLE << "\",\n"
-         << "  \"xattention_find_block\": 128,\n"
-         << "  \"xattention_stride\": " << NINFER_R9700_XATTENTION_STRIDE << ",\n"
-         << "  \"xattention_tau_permille\": " << NINFER_R9700_XATTENTION_TAU_PERMILLE << ",\n"
+             << "  \"xattention_qualification\": true,\n"
+             << "  \"xattention_profile\": \"b128-s" << NINFER_R9700_XATTENTION_STRIDE << "-tau"
+             << NINFER_R9700_XATTENTION_TAU_PERMILLE << "\",\n"
+             << "  \"xattention_find_block\": 128,\n"
+             << "  \"xattention_stride\": " << NINFER_R9700_XATTENTION_STRIDE << ",\n"
+             << "  \"xattention_tau_permille\": " << NINFER_R9700_XATTENTION_TAU_PERMILLE << ",\n"
 #else
-         << "  \"xattention_qualification\": false,\n"
+             << "  \"xattention_qualification\": false,\n"
 #endif
-         << "  \"schedule\": " << json_escape(ninfer::score_schedule_name(score.schedule)) << ",\n"
-         << "  \"spec\": " << json_escape(ninfer::product::speculative_backend_name(spec)) << ",\n"
-         << "  \"draft_tokens\": " << draft_tokens << ",\n"
-         << "  \"device_graph\": " << (use_device_graph ? "true" : "false") << ",\n"
-         << "  \"prefill_chunk\": " << prefill_chunk << ",\n"
+            ;
+    }
+    body << "  \"schedule\": " << json_escape(ninfer::score_schedule_name(score.schedule)) << ",\n"
+         << "  \"spec\": "
+         << json_escape(ninfer::product::speculative_backend_name(options.speculative.backend))
+         << ",\n"
+         << "  \"draft_tokens\": " << options.speculative.draft_tokens << ",\n"
+         << "  \"device_graph\": " << (options.use_device_graph ? "true" : "false") << ",\n"
+         << "  \"prefill_chunk\": " << options.prefill_chunk << ",\n"
          << "  \"skip_tokens\": " << score.skip_tokens << ",\n"
          << "  \"prompt_tokens\": " << score.prompt_tokens << ",\n"
          << "  \"tokens_scored\": " << score.tokens_scored << ",\n"
@@ -176,24 +195,24 @@ std::string read_text_file(const std::string& path) {
     return body.str();
 }
 
-void encode_text_file(const std::string& weights, const std::string& text_path,
+void encode_text_file(const ninfer::artifact::Reader& reader, const std::string& text_path,
                       const std::string& out_ids, std::uint32_t limit) {
-    ninfer::artifact::Reader reader(weights);
-    const std::string tokenizer_json = load_resource(reader, "frontend/tokenizer.json");
-    const std::string tokenizer_config_json =
-        load_resource(reader, "frontend/tokenizer_config.json");
-    const std::string generation_config_json =
-        load_resource(reader, "frontend/generation_config.json");
-    const ninfer::targets::qwen3::frontend_internal::Tokenizer tokenizer(
-        {.tokenizer_json         = tokenizer_json,
-         .tokenizer_config_json  = tokenizer_config_json,
-         .generation_config_json = generation_config_json});
-    const std::vector<int> encoded = tokenizer.encode(read_text_file(text_path));
-    if (encoded.size() < 2) {
-        throw std::invalid_argument("encoded text produced fewer than two tokens");
-    }
+    using namespace ninfer::targets::qwen3;
+    const auto frontend = make_frontend(
+        {
+            .tokenizer_json           = load_resource(reader, "frontend/tokenizer.json"),
+            .tokenizer_config_json    = load_resource(reader, "frontend/tokenizer_config.json"),
+            .chat_template_jinja      = load_resource(reader, "frontend/chat_template.jinja"),
+            .generation_config_json   = load_resource(reader, "frontend/generation_config.json"),
+            .preprocessor_config_json = load_resource(reader, "frontend/preprocessor_config.json"),
+            .video_preprocessor_config_json =
+                load_resource(reader, "frontend/video_preprocessor_config.json"),
+        },
+        false);
+    const auto encoded = frontend.encode_text(read_text_file(text_path));
     const std::size_t count =
         limit == 0 ? encoded.size() : std::min(encoded.size(), static_cast<std::size_t>(limit));
+    if (count < 2) { throw std::invalid_argument("encoded text produced fewer than two tokens"); }
     std::ofstream output(out_ids);
     if (!output) { throw std::runtime_error("failed to write ids: " + out_ids); }
     for (std::size_t i = 0; i < count; ++i) {
@@ -214,19 +233,23 @@ int main(int argc, char** argv) {
         std::string scheme = "r9700";
         std::string out_json;
         ninfer::ScoreOptions score_options;
-        ninfer::SpeculativeOptions speculative;
-        std::uint32_t tokens                  = 0;
-        std::uint32_t max_context             = 4096;
-        ninfer::KvCacheFormat kv_cache_format = ninfer::KvCacheFormat::Nvfp4;
-        std::uint32_t prefill_chunk           = ninfer::kDefaultPrefillChunk;
-        int device                            = 0;
-        bool help                             = false;
-        bool encode                           = false;
-        bool enable_vision                    = false;
-        bool enable_thinking                  = false;
-        bool score_last_message               = false;
-        bool skip_set                         = false;
-        bool use_device_graph                 = true;
+        ninfer::EngineOptions options;
+        options.max_context = 4096;
+        ninfer::product::StartupFlags startup;
+        std::uint32_t tokens    = 0;
+        bool help               = false;
+        bool encode             = false;
+        bool enable_thinking    = false;
+        bool score_last_message = false;
+        bool skip_set           = false;
+        std::string_view scoring_only;
+
+        struct NumericOption {
+            std::uint32_t& dest;
+            std::string_view flag, value;
+        };
+
+        std::vector<NumericOption> numerics;
         for (int i = 1; i < argc; ++i) {
             const std::string_view arg(argv[i]);
             auto value = [&](const char* flag) -> const char* {
@@ -235,6 +258,13 @@ int main(int argc, char** argv) {
                 }
                 return argv[++i];
             };
+            auto number = [&](std::uint32_t& dest) {
+                numerics.push_back({dest, arg, value(arg.data())});
+            };
+            if (arg != "--weights" && arg != "--ids" && arg != "--encode" && arg != "--text" &&
+                arg != "--tokens" && arg != "--help" && arg != "-h") {
+                scoring_only = arg;
+            }
             if (arg == "-h" || arg == "--help") {
                 help = true;
             } else if (arg == "--weights") {
@@ -255,47 +285,49 @@ int main(int argc, char** argv) {
                 score_options.skip_tokens = parse_skip(value("--skip"));
                 skip_set                  = true;
             } else if (arg == "--spec") {
-                speculative.backend = ninfer::product::parse_speculative_backend(value("--spec"));
+                ninfer::product::parse_startup_spec(options.speculative, startup, value("--spec"));
             } else if (arg == "--draft-tokens") {
-                speculative.draft_tokens =
-                    static_cast<std::uint32_t>(std::stoul(value("--draft-tokens")));
+                startup.draft_tokens_explicit = true;
+                number(options.speculative.draft_tokens);
+            } else if (arg == "--adaptive-draft" || arg == "--no-adaptive-draft") {
+                startup.adaptive_draft_explicit    = true;
+                options.speculative.adaptive_draft = arg == "--adaptive-draft";
             } else if (arg == "--dflash-verify-width") {
-                speculative.dflash_verify_width =
-                    static_cast<std::uint32_t>(std::stoul(value("--dflash-verify-width")));
-            } else if (arg == "--device-graph") {
-                use_device_graph = true;
-            } else if (arg == "--no-device-graph") {
-                use_device_graph = false;
+                startup.verify_width_explicit = true;
+                number(options.speculative.dflash_verify_width);
+            } else if (arg == "--device-graph" || arg == "--no-device-graph") {
+                options.use_device_graph = arg == "--device-graph";
             } else if (arg == "--tokens") {
-                tokens = static_cast<std::uint32_t>(std::stoul(value("--tokens")));
+                number(tokens);
             } else if (arg == "--kv-cache") {
                 const std::string selected = value("--kv-cache");
                 if (selected == "nvfp4") {
-                    kv_cache_format = ninfer::KvCacheFormat::Nvfp4;
+                    options.kv_cache_format = ninfer::KvCacheFormat::Nvfp4;
                 } else if (selected == "tq-k4-v3") {
-                    kv_cache_format = ninfer::KvCacheFormat::TqK4V3;
+                    options.kv_cache_format = ninfer::KvCacheFormat::TqK4V3;
                 } else if (selected == "fp8-int4") {
-                    kv_cache_format = ninfer::KvCacheFormat::Fp8KInt4V;
+                    options.kv_cache_format = ninfer::KvCacheFormat::Fp8KInt4V;
                 } else {
                     throw std::invalid_argument("--kv-cache must be fp8-int4, nvfp4 or tq-k4-v3");
                 }
             } else if (arg == "--max-context") {
-                max_context = static_cast<std::uint32_t>(std::stoul(value("--max-context")));
+                number(options.max_context);
             } else if (arg == "--prefill-chunk") {
-                prefill_chunk = static_cast<std::uint32_t>(std::stoul(value("--prefill-chunk")));
+                number(options.prefill_chunk);
             } else if (arg == "--device") {
-                device = std::stoi(value("--device"));
+                options.device = std::stoi(value("--device"));
             } else if (arg == "--out-json") {
                 out_json = value("--out-json");
             } else if (arg == "--vision") {
-                enable_vision = true;
+                options.enable_vision = true;
             } else if (arg == "--thinking") {
                 enable_thinking = true;
             } else if (arg == "--no-thinking") {
                 enable_thinking = false;
             } else if (arg == "--score-last-message") {
                 score_last_message = true;
-            } else {
+            } else if (!ninfer::product::parse_qwen4_startup_flag(options.qwen4, arg, i, argc,
+                                                                  argv)) {
                 throw std::invalid_argument("unknown argument: " + std::string(arg));
             }
         }
@@ -323,16 +355,40 @@ int main(int argc, char** argv) {
                 << "  --vision                    enable image/video parts in --messages\n"
                 << "  --thinking / --no-thinking message template mode (default: no-thinking)\n"
                 << "  --score-last-message        score only the final assistant message\n"
-                << "  --out-json <path|->\n";
+                << "  --out-json <path|->\n"
+                << "Qwen4 scores with --schedule prefill only; --encode does not need a row "
+                   "table.\n"
+                << "  --ngram-table FILE          required for Qwen4 scoring\n"
+                << "  --ngram-ram-capacity off|MiB  optional Qwen4 table subset\n"
+                << "  --qsa-select-budget 512|1024|2048 (Qwen4 default: 512)\n"
+                << "  --expert-prefill-activation a16|a8 (Qwen4 default: a16)\n"
+                << "  --spec auto                 Qwen4 default: adaptive K7 if bundled, else "
+                   "none\n"
+                << "  --adaptive-draft / --no-adaptive-draft  override Qwen4 DFlash picker\n";
             return 0;
         }
         if (weights.empty()) { throw std::invalid_argument("--weights is required"); }
+        ninfer::targets::TargetStartup artifact(weights);
+        const bool qwen4 = artifact.kind() == ninfer::targets::TargetKind::Qwen4_35B_A3B;
+        for (const auto& [dest, flag, value] : numerics) {
+            dest = qwen4 ? ninfer::product::parse_startup_u32(value, flag)
+                         : static_cast<std::uint32_t>(std::stoul(std::string(value)));
+        }
         if (encode) {
             if (text_path.empty() || ids_path.empty()) {
                 throw std::invalid_argument("--encode requires --text and --ids");
             }
-            encode_text_file(weights, text_path, ids_path, tokens);
+            if (!scoring_only.empty()) {
+                throw std::invalid_argument(std::string(scoring_only) +
+                                            " does not apply to --encode");
+            }
+            encode_text_file(artifact.reader(), text_path, ids_path, tokens);
             return 0;
+        }
+        if (!text_path.empty()) { throw std::invalid_argument("--text requires --encode"); }
+        if (startup.adaptive_draft_explicit && !qwen4) {
+            throw std::invalid_argument(
+                "ninfer-ppl --adaptive-draft/--no-adaptive-draft apply only to Qwen4");
         }
         if (ids_path.empty() == messages_path.empty()) {
             throw std::invalid_argument("exactly one of --ids or --messages is required");
@@ -347,32 +403,28 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("--score-last-message and --skip are mutually exclusive");
         }
 
-        ninfer::product::validate_speculative_cli_options(speculative);
-        if (speculative.backend == ninfer::SpeculativeBackend::DFlash &&
-            score_options.schedule == ninfer::ScoreSchedule::Decode) {
-            throw std::invalid_argument(
-                "ninfer-ppl does not teacher-force DFlash decode; use --schedule prefill");
-        }
         std::vector<ninfer::TokenId> ids;
         if (!ids_path.empty()) { ids = load_ids(ids_path, tokens); }
-        ninfer::EngineOptions options;
         options.artifact_path = weights;
-        options.device        = device;
-        options.max_context   = ids.empty() ? max_context : static_cast<std::uint32_t>(ids.size());
-        options.kv_cache_format  = kv_cache_format;
-        options.kv_capacity      = ninfer::KvCapacityPolicy::explicit_capacity(options.max_context);
-        options.max_concurrency  = 1;
-        options.prefill_chunk    = prefill_chunk;
-        options.speculative      = speculative;
-        options.enable_vision    = enable_vision;
-        options.use_device_graph = use_device_graph;
-        ninfer::Engine engine(std::move(options));
+        if (!ids.empty()) { options.max_context = static_cast<std::uint32_t>(ids.size()); }
+        options.kv_capacity = ninfer::KvCapacityPolicy::explicit_capacity(options.max_context);
+        ninfer::product::resolve_startup_options(options, startup, artifact.kind(),
+                                                 artifact.has_qwen4_dflash_companion(),
+                                                 ninfer::product::StartupUse::Scoring);
+        if (score_options.schedule == ninfer::ScoreSchedule::Decode &&
+            (artifact.kind() == ninfer::targets::TargetKind::Qwen4_35B_A3B ||
+             options.speculative.backend == ninfer::SpeculativeBackend::DFlash)) {
+            throw std::invalid_argument(
+                "ninfer-ppl does not teacher-force Qwen4 or DFlash decode; use --schedule prefill");
+        }
+        ninfer::product::validate_startup_artifact(artifact, options);
+        auto engine = std::move(artifact).start(std::move(options));
         ninfer::PreparedPrompt prompt;
         if (messages_path.empty()) {
             prompt = engine.prepare_tokens(std::move(ids), false);
         } else {
             ninfer::PromptInput input = ninfer::product::prompt_from_messages(
-                messages_path, enable_thinking, enable_vision);
+                messages_path, enable_thinking, engine.options().enable_vision);
             if (score_last_message) {
                 if (input.messages.size() < 2 ||
                     input.messages.back().role != ninfer::ChatRole::Assistant) {
@@ -392,9 +444,7 @@ int main(int argc, char** argv) {
             }
         }
         const ninfer::ScoreResult score = engine.score(std::move(prompt), score_options);
-        write_cell_json(out_json, scheme, weights, engine.load_summary(), kv_cache_format,
-                        prefill_chunk, use_device_graph, speculative.backend,
-                        speculative.draft_tokens, score);
+        write_cell_json(out_json, scheme, weights, engine.load_summary(), engine.options(), score);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "ninfer-ppl: " << error.what() << '\n';

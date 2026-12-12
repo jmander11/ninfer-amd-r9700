@@ -9,25 +9,27 @@
 namespace ninfer::targets::qwen4 {
 
 struct ProgramOptions {
-    int context_tokens = 4096;
-    int lanes = 1;
-    int prefill_chunk = kMaxPrefillChunk;
-    KvCacheFormat codec = KvCacheFormat::Nvfp4;
-    ops::QsaSelectBudget select_budget = kQsaDefaultSelectBudget;
+    int context_tokens                           = 4096;
+    int lanes                                    = 1;
+    int prefill_chunk                            = kMaxPrefillChunk;
+    KvCacheFormat codec                          = KvCacheFormat::Nvfp4;
+    ops::QsaSelectBudget select_budget           = kQsaDefaultSelectBudget;
     ops::MoeActivationProfile prefill_activation = ops::MoeActivationProfile::A8;
     std::optional<int> kv_capacity_tokens;
     std::size_t headroom_bytes = 64U << 20;
     std::optional<std::size_t> diagnostic_expert_cap_bytes;
     std::uint64_t ngram_ram_bytes = 0;
-    bool sampler_enabled = true;
+    bool sampler_enabled          = true;
     std::optional<int> draft_tokens; // null: ordinary; zero: transactional DFlash K0
-    bool adaptive_draft = false;
+    bool adaptive_draft       = false;
+    bool measure_round_device = false; // private timing without a proposal-q readback
     std::optional<float> draft_temperature;
     std::filesystem::path speculation_log;
-    bool retain_prefixes = false;
-    std::size_t reserve_kv_ram_bytes = 0;
+    std::filesystem::path expert_route_profile;
+    bool retain_prefixes              = false;
+    std::size_t reserve_kv_ram_bytes  = 0;
     std::uint32_t system_prompt_limit = 0;
-    std::size_t disk_capacity = 0;
+    std::size_t disk_capacity         = 0;
     std::filesystem::path disk_location;
     KvDiskCompress disk_compress = KvDiskCompress::Off;
     std::chrono::seconds idle_timeout{};
@@ -35,10 +37,10 @@ struct ProgramOptions {
 };
 
 struct StartupMemoryPlan {
-    std::size_t sampler_bytes = 0;
+    std::size_t sampler_bytes      = 0;
     std::size_t dflash_state_bytes = 0, dflash_workspace_bytes = 0;
     std::size_t ram_registration_bytes = 0, disk_staging_bytes = 0;
-    std::size_t tier_host_bytes = 0;
+    std::size_t tier_host_bytes        = 0;
     std::size_t driver_allowance_bytes = 0;
     [[nodiscard]] std::size_t device_reservation_bytes() const;
 };
@@ -49,14 +51,14 @@ public:
 };
 
 struct ProgramMemory {
-    std::uint32_t pages = 0;
-    int context_tokens = 0;
-    int full_context_lanes = 0;
+    std::uint32_t pages     = 0;
+    int context_tokens      = 0;
+    int full_context_lanes  = 0;
     std::size_t state_bytes = 0, forward_bytes = 0, pool_bytes = 0;
     std::size_t free_before_graphs = 0, free_after_graphs = 0, free_at_ready = 0;
     std::size_t headroom_bytes = 0;
     StartupMemoryPlan startup;
-    std::uint32_t first_over_pages = 0; // zero if the complete envelope fit
+    std::uint32_t first_over_pages    = 0; // zero if the complete envelope fit
     std::size_t resident_expert_bytes = 0, host_expert_bytes = 0;
 };
 
@@ -72,16 +74,22 @@ public:
     static constexpr bool prefill_mixable = false;
     void open(int lane, int reserve_tokens);
     void close(int lane);
+
     [[nodiscard]] int position(int lane) const { return state_.position(lane); }
+
     [[nodiscard]] bool healthy(int lane) const { return state_.healthy(lane); }
+
     [[nodiscard]] Tensor tail(int lane) const { return state_.tail(lane); }
+
     [[nodiscard]] const ProgramMemory& memory() const { return memory_; }
 
     [[nodiscard]] bool continuation_ready(int lane) const;
     [[nodiscard]] std::uint32_t entitlement(int lane) const;
     [[nodiscard]] std::uint32_t mapped_pages(int lane) const;
     void resize(int lane, int reserve_tokens, std::uint32_t minimum_pages = 0);
+
     [[nodiscard]] const ContinuationLayout& continuation_layout() const { return continuation_; }
+
     [[nodiscard]] ContinuationHeader continuation_header(int lane) const;
     [[nodiscard]] bool matches_continuation(const ContinuationHeader&, std::size_t payload_bytes,
                                             std::size_t ledger_tokens) const noexcept;
@@ -101,15 +109,23 @@ public:
     [[nodiscard]] const PagedKVPool& kv_pool() const;
     [[nodiscard]] PagedKVPool& kv_pool();
     [[nodiscard]] PagedKVAllocation& kv_allocation(int lane);
+
     [[nodiscard]] std::string ngram_content_identity() const { return table_.content_identity(); }
+
     void prepare_disk_restore(int lane, int reserve_tokens, std::uint32_t frontier);
-    [[nodiscard]] bool disk_image_ready(std::span<const std::byte>, std::uint32_t frontier) const noexcept;
-    [[nodiscard]] ContinuationHeader disk_image_header(std::span<const std::byte>, std::uint32_t frontier) const;
-    void unpack_disk_image(int lane, const ContinuationHeader&, std::span<const std::byte>, hipStream_t);
+    [[nodiscard]] bool disk_image_ready(std::span<const std::byte>,
+                                        std::uint32_t frontier) const noexcept;
+    [[nodiscard]] ContinuationHeader disk_image_header(std::span<const std::byte>,
+                                                       std::uint32_t frontier) const;
+    void unpack_disk_image(int lane, const ContinuationHeader&, std::span<const std::byte>,
+                           hipStream_t);
     void publish_continuation(int lane, const ContinuationHeader&, std::span<const TokenId> ledger,
                               const runtime::AdaptiveDraftState& evidence = {});
+
     [[nodiscard]] const auto& draft_evidence(int lane) const { return draft_evidence_.at(lane); }
+
     [[nodiscard]] std::span<std::byte> checkpoint_storage(int lane, int index);
+
     [[nodiscard]] int prefill_chunk_limit() const { return chunk_; }
 
     // Intermediate chunks can omit the head; the old tail then becomes unavailable.
@@ -122,9 +138,10 @@ public:
     [[nodiscard]] DecodeResult decode(std::span<const DecodeRow> rows,
                                       const DecodeEpilogue& epilogue = {});
     [[nodiscard]] DecodeResult decode_eager_diagnostic(std::span<const DecodeRow> rows);
-    [[nodiscard]] SpecResult speculate(std::span<const SpecRow> rows,
-        runtime::AdaptiveTimingSample timing_sample = runtime::AdaptiveTimingSample::Clean,
-        DraftCandidates* trace = nullptr);
+    [[nodiscard]] SpecResult
+    speculate(std::span<const SpecRow> rows,
+              runtime::AdaptiveTimingSample timing_sample = runtime::AdaptiveTimingSample::Clean,
+              DraftCandidates* trace                      = nullptr);
     void resolve_speculation(std::span<const std::uint32_t> counts);
 
 private:
@@ -136,7 +153,8 @@ private:
 
     void unpack_continuation(int lane, const ContinuationHeader&, std::span<const std::byte>,
                              hipMemcpyKind, hipStream_t);
-    void open_image(int lane, int reserve_tokens, std::uint32_t frontier, std::uint32_t mapped_pages);
+    void open_image(int lane, int reserve_tokens, std::uint32_t frontier,
+                    std::uint32_t mapped_pages);
 
     int chunk_;
     ProgramMemory memory_;
@@ -154,12 +172,14 @@ private:
     runtime::AdaptiveHopRates draft_rates_{};
     runtime::AdaptiveRoundTimeModel draft_time_{};
     std::array<runtime::AdaptiveDraftState, kMaxLanes> draft_evidence_{};
+
     struct PendingDraft {
         SpecResult packet;
         std::array<runtime::AdaptiveDraftState*, kMaxLanes> states;
         std::uint32_t context;
         runtime::AdaptiveTimingSample timing_sample;
     };
+
     std::optional<PendingDraft> pending_draft_;
 };
 

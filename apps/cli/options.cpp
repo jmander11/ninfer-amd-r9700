@@ -1,6 +1,8 @@
 #include "options.h"
-#include "product/speculative_options.h"
+#include "core/paged_kv_cache.h"
+#include "product/startup_options.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
@@ -122,8 +124,8 @@ std::string usage_text(const char* argv0) {
            "       [--kv-ram-capacity off|N] [--kv-ram-system-prompts N] [--kv-disk-capacity "
            "off|N] [--kv-disk-location PATH]\n"
            "       [--kv-disk-compress off|zstd] [--prefill-chunk N] [--max-new N]\n"
-           "       [--device N]\n"
-           "       [--spec none|mtp|dflash] [--draft-tokens N]\n"
+           "       [--device N] [--max-concurrency N] [--no-prefix-reuse]\n"
+           "       [--spec auto|none|mtp|dflash] [--draft-tokens N]\n"
            "       [--adaptive-draft|--no-adaptive-draft] [--dflash-verify-width N] "
            "[--lm-head-draft|--no-lm-head-draft]\n"
            "       [--dflash-p-less-draft-temperature T]\n"
@@ -141,15 +143,8 @@ std::string usage_text(const char* argv0) {
            "Streams answer content to stdout and reasoning plus diagnostics to stderr.\n"
            "Structured message content accepts text, image/image_url, and video/video_url parts;\n"
            "media sources may be local paths, HTTP(S) URLs, or base64 data URIs.\n"
-           "--vision enables image/video input and loads the fixed Vision GPU allocations.\n"
-           "Qwen4 requires --ngram-table FILE. Optional: --ngram-ram-capacity MiB,\n"
-           "--qsa-select-budget 512|1024|2048, --expert-prefill-activation a16|a8,\n"
-           "--prefill-chunk 1..16384. Qwen4 uses nvfp4 or tq-k4-v3.\n"
-           "Qwen4 bundles with DFlash default to adaptive K0..7; --spec none disables it.\n"
-           "--draft-tokens 0..7 selects a fixed K, or a ceiling (1..7) with --adaptive-draft.\n"
-           "--speculation-log FILE records numeric Qwen4 DFlash round data.\n"
-           "Qwen4 KV RAM: --kv-idle-timeout SECONDS (30, 0 disables),\n"
-           "--kv-idle-headroom TOKENS (200000, rounded up to whole extents).\n"
+           "--vision enables image/video input and loads the fixed Vision GPU allocations.\n" +
+           std::string(product::kQwen4StartupHelp) +
            "--kv-cache selects the growing Text/MTP KV codec: nvfp4 (default), fp8-int4\n"
            "(opt-in), or tq-k4-v3 (opt-in rotated 4-bit K / 3-bit V). NVFP4 and TQ require\n"
            "a G16 build; with a G32 evaluation build select --kv-cache fp8-int4 explicitly.\n"
@@ -169,7 +164,8 @@ std::string usage_text(const char* argv0) {
            "--capture-context-checkpoint pins the current resume frontier on an exact-hit "
            "(no-op on a fresh one-shot run).\n"
            "On Qwen3.8-27B, --prefill-chunk accepts multiples of 128 in [128,8192] and the native "
-           "context ceiling is 262144 tokens. Qwen4 has a 1048576-token logical ceiling, subject to memory.\n"
+           "context ceiling is 262144 tokens. Qwen4 has a 1048576-token logical ceiling, subject "
+           "to memory.\n"
            "On Qwen3.8-27B, speculation defaults to DFlash with the optimized draft head and "
            "adaptive drafting up to 7 tokens; "
            "--spec none disables speculation, --no-lm-head-draft selects the full head, and "
@@ -179,21 +175,17 @@ std::string usage_text(const char* argv0) {
            "--no-p-less-sampling opts into the registered production sampler.\n";
 }
 
-Options parse_options(int argc, char** argv, targets::TargetKind target, bool qwen4_companion_present) {
-    const bool qwen4 = target == targets::TargetKind::Qwen4_35B_A3B;
+Options parse_options(int argc, char** argv, targets::TargetKind target,
+                      bool qwen4_companion_present) {
     Options options;
     if (argc >= 2 && (std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "-h")) {
         options.help_requested = true;
         return options;
     }
     if (argc < 2) { throw std::invalid_argument(".ninfer model path is required"); }
-    options.artifact_path        = argv[1];
-    bool spec_explicit           = false;
-    bool draft_tokens_explicit   = false;
-    bool proposal_head_explicit  = false;
-    bool adaptive_draft_explicit = false;
-    bool kv_capacity_explicit    = false;
-    std::optional<std::uint64_t> kv_capacity_headroom_mib;
+    options.artifact_path = argv[1];
+    product::StartupFlags startup;
+    bool kv_capacity_explicit = false;
 
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg(argv[i]);
@@ -226,7 +218,7 @@ Options parse_options(int argc, char** argv, targets::TargetKind target, bool qw
             options.kv_capacity  = parse_kv_capacity(value(arg));
             kv_capacity_explicit = true;
         } else if (arg == "--kv-capacity-headroom") {
-            kv_capacity_headroom_mib = parse_u64(value(arg), "kv-capacity-headroom");
+            startup.kv_headroom_mib = parse_u64(value(arg), "kv-capacity-headroom");
         } else if (arg == "--kv-ram-capacity") {
             options.kv_ram_capacity_bytes = parse_kv_ram_capacity_bytes(value(arg));
         } else if (arg == "--kv-ram-system-prompts") {
@@ -239,48 +231,31 @@ Options parse_options(int argc, char** argv, targets::TargetKind target, bool qw
             options.kv_disk_compress = parse_kv_disk_compress(value(arg));
         } else if (arg == "--prefill-chunk") {
             options.prefill_chunk = parse_u32(value(arg), "prefill-chunk");
-        } else if (arg == "--ngram-table") {
-            options.qwen4.ngram_table = value(arg);
-        } else if (arg == "--speculation-log") {
-            options.qwen4.speculation_log = value(arg);
-        } else if (arg == "--ngram-ram-capacity") {
-            options.qwen4.ngram_ram_capacity_mib = parse_u64(value(arg), "ngram-ram-capacity");
-        } else if (arg == "--kv-idle-timeout") {
-            options.qwen4.idle_lane_timeout_seconds = parse_u32(value(arg), "kv-idle-timeout", true);
-        } else if (arg == "--kv-idle-headroom") {
-            options.qwen4.idle_kv_headroom_tokens = parse_u32(value(arg), "kv-idle-headroom", true);
-        } else if (arg == "--qsa-select-budget") {
-            options.qwen4.qsa_select_budget = parse_u32(value(arg), "qsa-select-budget");
-        } else if (arg == "--expert-prefill-activation") {
-            const std::string_view activation = value(arg);
-            if (activation == "a16") options.qwen4.expert_prefill_activation = ExpertPrefillActivation::A16;
-            else if (activation == "a8") options.qwen4.expert_prefill_activation = ExpertPrefillActivation::A8;
-            else throw std::invalid_argument("--expert-prefill-activation must be a16 or a8");
+        } else if (arg == "--max-concurrency") {
+            options.max_concurrency = parse_u32(value(arg), "max-concurrency");
+        } else if (arg == "--no-prefix-reuse") {
+            options.allow_prefix_reuse = false;
         } else if (arg == "--device") {
             options.device = parse_device(value(arg));
         } else if (arg == "--spec") {
-            spec_explicit = true;
-            options.speculative.backend = product::parse_speculative_backend(value(arg));
+            product::parse_startup_spec(options.speculative, startup, value(arg));
         } else if (arg == "--draft-tokens") {
-            draft_tokens_explicit            = true;
-            options.speculative.draft_tokens = parse_u32(value(arg), "draft-tokens", qwen4);
-        } else if (arg == "--adaptive-draft") {
-            options.speculative.adaptive_draft = true;
-            adaptive_draft_explicit            = true;
-        } else if (arg == "--no-adaptive-draft") {
-            options.speculative.adaptive_draft = false;
-            adaptive_draft_explicit            = true;
+            startup.draft_tokens_explicit = true;
+            options.speculative.draft_tokens =
+                parse_u32(value(arg), "draft-tokens", target == targets::TargetKind::Qwen4_35B_A3B);
+        } else if (arg == "--adaptive-draft" || arg == "--no-adaptive-draft") {
+            options.speculative.adaptive_draft = arg == "--adaptive-draft";
+            startup.adaptive_draft_explicit    = true;
         } else if (arg == "--dflash-p-less-draft-temperature") {
             options.speculative.dflash_p_less_draft_temperature =
                 parse_float(value(arg), "dflash-p-less-draft-temperature", 0.0F, 2.0F);
         } else if (arg == "--dflash-verify-width") {
+            startup.verify_width_explicit           = true;
             options.speculative.dflash_verify_width = parse_u32(value(arg), "dflash-verify-width");
-        } else if (arg == "--lm-head-draft") {
-            options.speculative.proposal_head = ProposalHead::Optimized;
-            proposal_head_explicit            = true;
-        } else if (arg == "--no-lm-head-draft") {
-            options.speculative.proposal_head = ProposalHead::Full;
-            proposal_head_explicit            = true;
+        } else if (arg == "--lm-head-draft" || arg == "--no-lm-head-draft") {
+            options.speculative.proposal_head =
+                arg == "--lm-head-draft" ? ProposalHead::Optimized : ProposalHead::Full;
+            startup.proposal_head_explicit = true;
         } else if (arg == "--thinking-token-budget") {
             options.thinking_token_budget = parse_u32(value(arg), "thinking-token-budget");
         } else if (arg == "--raw-output") {
@@ -338,25 +313,20 @@ Options parse_options(int argc, char** argv, targets::TargetKind target, bool qw
             options.greedy = true;
         } else if (arg == "--no-p-less-sampling") {
             options.sampling.p_less = false;
-        } else {
+        } else if (!product::parse_qwen4_startup_flag(options.qwen4, arg, i, argc, argv)) {
             throw std::invalid_argument("unknown argument: " + std::string(arg));
         }
     }
 
     if (!kv_capacity_explicit) {
-        options.kv_capacity = KvCapacityPolicy::explicit_capacity(options.max_context);
+        const auto capacity =
+            target == targets::TargetKind::Qwen4_35B_A3B
+                ? std::max(options.max_context,
+                           options.max_concurrency * std::uint32_t{kPagedKVPageSize})
+                : options.max_context;
+        options.kv_capacity = KvCapacityPolicy::explicit_capacity(capacity);
     }
-    if (kv_capacity_headroom_mib) {
-        if (options.kv_capacity.mode != KvCapacityMode::Automatic) {
-            throw std::invalid_argument("--kv-capacity-headroom requires --kv-capacity auto");
-        }
-        constexpr std::uint64_t mib = 1024ULL * 1024ULL;
-        if (*kv_capacity_headroom_mib > std::numeric_limits<std::size_t>::max() / mib) {
-            throw std::invalid_argument("--kv-capacity-headroom is too large");
-        }
-        options.kv_capacity.automatic_headroom_bytes =
-            static_cast<std::size_t>(*kv_capacity_headroom_mib * mib);
-    }
+    product::resolve_startup_options(options, startup, target, qwen4_companion_present);
 
     if (static_cast<int>(options.json_object) +
             static_cast<int>(!options.json_schema_path.empty()) +
@@ -372,23 +342,11 @@ Options parse_options(int argc, char** argv, targets::TargetKind target, bool qw
     if (has_prompt == has_messages) {
         throw std::invalid_argument("pass exactly one of --prompt or --messages");
     }
-    if (!qwen4 && (options.prefill_chunk == 0 || options.prefill_chunk % 128 != 0 ||
-                   options.prefill_chunk > ninfer::kMaximumPrefillChunk)) {
-        throw std::invalid_argument("--prefill-chunk must be a multiple of 128 in [128,8192]");
-    }
-    if (options.kv_capacity.mode == KvCapacityMode::Explicit &&
-        options.kv_capacity.explicit_tokens < options.max_context) {
-        throw std::invalid_argument("--kv-capacity must be at least --max-context");
-    }
-    validate_kv_system_prompt_options(options.kv_ram_capacity_bytes, options.kv_ram_system_prompts);
-    validate_kv_disk_options(options.kv_ram_capacity_bytes, options.kv_disk_capacity_bytes,
-                             options.kv_disk_location);
-    if (qwen4) {
-        product::resolve_qwen4_speculative_options(options.speculative, qwen4_companion_present,
-            spec_explicit, draft_tokens_explicit, adaptive_draft_explicit, proposal_head_explicit);
-    } else {
-        product::resolve_speculative_cli_options(options.speculative, draft_tokens_explicit,
-                                                 adaptive_draft_explicit, proposal_head_explicit);
+    if (target == targets::TargetKind::Qwen4_35B_A3B &&
+        (options.capture_context_checkpoint ||
+         options.reasoning_effort == ReasoningEffort::Medium)) {
+        throw std::invalid_argument(
+            "Qwen4 does not support public checkpoint capture or medium reasoning effort");
     }
     if (options.thinking_token_budget && (!options.enable_thinking || options.raw_output)) {
         throw std::invalid_argument("--thinking-token-budget requires thinking and parsed output");

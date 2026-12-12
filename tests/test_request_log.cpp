@@ -346,7 +346,7 @@ int main() {
     PreparedRequest capped_prepared;
     capped_prepared.enable_thinking            = effective.enable_thinking;
     capped_prepared.thinking_token_budget      = effective.thinking_token_budget;
-    capped_prepared.effective_reasoning_effort = ninfer::ReasoningEffort::Low;
+    capped_prepared.effective_reasoning_effort = ninfer::RenderedReasoningEffort::Low;
     const auto capped_context =
         make_request_log_context(8, "openai_chat_completions", inherited, capped_prepared, 0.0);
     const auto inherited_log =

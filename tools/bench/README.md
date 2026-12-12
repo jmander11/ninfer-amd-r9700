@@ -2,6 +2,26 @@
 
 Benchmark runners, report analysis and workload preparation for `ninfer_bench` and the server. Numerical comparison tools are in [`tools/parity`](../parity).
 
+## Qwen4 needle retrieval
+
+Run against a Qwen4 server on a named endpoint, with a fixture sized using the Qwen4 tokenizer:
+
+```bash
+"$PY" -m tools.bench.run_niah_check --target qwen4-35b-a3b \
+  --base http://127.0.0.1:18084 --fixture /path/to/qwen4-8k.json \
+  --expected-prompt-tokens 8192 --exact-answer \
+  --needle 'ORCHID=493817; COLOR=COBALT' --out profiles/qwen4/niah-8k.json
+```
+
+Use `--fixture-dir DIR --lengths ...` for a matrix of local Qwen4 fixtures; the length labels
+specify the exact prompt-token counts (`k` means 1024). Qwen4 paths never fall back to the 27B
+fixture catalog. The runner checks the loaded target and exact HTTP prompt-token count and can
+verify the stripped answer exactly, not merely a substring. Use `--model` if the server advertises
+an alias. Durable evidence additionally uses `--server-log`, `--artifact`, and `--serve-bin` with a
+fresh schema-29 request log, one resident lane, and `--no-prefix-reuse`. Qwen4 binds
+the logged G16 codec, QSA budget, prefill profile and n-gram table instead of the 27B `--selection`
+authority. Keep the long-context quality runs separate from short startup and protocol checks.
+
 ## Reusable context speed and quality comparison
 
 `context_ladder.py` runs or collects serial C1 context ladders, retaining average and trailing prefill rates; it also runs matched-token PPL and compares dense with a separately compiled XAttention candidate. Commands, resume rules, corpus requirements and focused trace analysis are in `context_ladder.md`. Timing and quality are separate evidence; cyclic timing inputs do not establish natural long-context quality.

@@ -24,7 +24,11 @@ ServeOptions parse(std::vector<std::string> arguments) {
     std::vector<char*> argv;
     argv.reserve(arguments.size());
     for (std::string& argument : arguments) { argv.push_back(argument.data()); }
-    return parse_serve_options(static_cast<int>(argv.size()), argv.data());
+    auto startup = parse_serve_options(static_cast<int>(argv.size()), argv.data());
+    if (!startup.options.help_requested) {
+        startup.resolve(ninfer::targets::TargetKind::Qwen3_8_27B, false);
+    }
+    return startup.options;
 }
 
 ninfer::RequestOptions test_request_options(const GenerationRequest& request,
@@ -36,6 +40,25 @@ ninfer::RequestOptions test_request_options(const GenerationRequest& request,
 
 int main() {
     int failures = 0;
+    {
+        using ninfer::targets::TargetKind;
+        for (const bool bundle : {false, true}) {
+            char app[] = "ninfer-serve", path[] = "no-artifact-io.ninfer", port[] = "--port",
+                 value[] = "18084";
+            char* argv[] = {app, path, port, value};
+            auto startup = parse_serve_options(4, argv);
+            startup.resolve(TargetKind::Qwen4_35B_A3B, bundle);
+            const auto& o = startup.options;
+            failures +=
+                check(o.port == 18084 && o.kv_capacity.mode == ninfer::KvCapacityMode::Automatic &&
+                          o.mixed_forward == 0 &&
+                          o.speculative.proposal_head == ninfer::ProposalHead::Full &&
+                          o.speculative.backend == (bundle ? ninfer::SpeculativeBackend::DFlash
+                                                           : ninfer::SpeculativeBackend::None) &&
+                          o.speculative.adaptive_draft == bundle,
+                      "Qwen4 serve omitted spec or capacity resolved incorrectly");
+        }
+    }
     failures += check(ServeOptions{}.pending_timeout_ms == 300000,
                       "default pending timeout must be five minutes");
 
@@ -100,10 +123,11 @@ int main() {
     auto low_server = parse({"ninfer-serve", "model.ninfer", "--default-reasoning-effort", "low"});
     ninfer::PromptCapabilities effort_capabilities;
     effort_capabilities.enable_thinking  = true;
-    effort_capabilities.reasoning_effort = {.low            = true,
-                                            .medium         = true,
-                                            .xhigh          = true,
-                                            .default_effort = ninfer::ReasoningEffort::XHigh};
+    effort_capabilities.reasoning_effort = {.low    = true,
+                                            .medium = true,
+                                            .xhigh  = true,
+                                            .default_effort =
+                                                ninfer::RenderedReasoningEffort::XHigh};
     GenerationRequest effort_request;
     effort_request.messages.resize(1);
     const auto inherit = resolve_request_semantics(effort_request, low_server, effort_capabilities);

@@ -1,4 +1,5 @@
 #include "cli/options.h"
+#include "targets/registry.h"
 
 #include <algorithm>
 #include <array>
@@ -16,19 +17,119 @@ int check(bool condition, const char* message) {
     return 1;
 }
 
-ninfer::cli::Options parse(std::vector<std::string> arguments,
-                           ninfer::targets::TargetKind target = ninfer::targets::TargetKind::Qwen3_8_27B,
-                           bool companion = false) {
+ninfer::cli::Options
+parse(std::vector<std::string> arguments,
+      ninfer::targets::TargetKind target = ninfer::targets::TargetKind::Qwen3_8_27B,
+      bool companion                     = false) {
     std::vector<char*> argv;
     argv.reserve(arguments.size());
     for (std::string& argument : arguments) { argv.push_back(argument.data()); }
-    return ninfer::cli::parse_options(static_cast<int>(argv.size()), argv.data(), target, companion);
+    return ninfer::cli::parse_options(static_cast<int>(argv.size()), argv.data(), target,
+                                      companion);
+}
+
+int qwen4_startup_matrix() {
+    using namespace ninfer;
+    using targets::TargetKind;
+    const auto q4  = TargetKind::Qwen4_35B_A3B;
+    const auto cli = [&](bool companion, std::initializer_list<std::string> args) {
+        std::vector<std::string> tokens{"ninfer", "qwen4.ninfer",  "--prompt",
+                                        "hi",     "--ngram-table", __FILE__};
+        tokens.insert(tokens.end(), args);
+        auto result = parse(std::move(tokens), q4, companion);
+        targets::validate_target_startup(result, q4);
+        return result;
+    };
+    const auto rejects = [&](bool companion, std::initializer_list<std::string> args,
+                             std::string_view expected) {
+        try {
+            (void)cli(companion, args);
+        } catch (const std::invalid_argument& e) {
+            return std::string_view(e.what()).find(expected) != std::string_view::npos;
+        }
+        return false;
+    };
+    int errors = 0;
+#if NINFER_R9700_KV_VALUE_GROUP == 32
+    for (const auto* codec : {"nvfp4", "tq-k4-v3"}) {
+        errors += check(rejects(false, {"--kv-cache", codec}, "NINFER_R9700_KV_VALUE_GROUP=16"),
+                        "Qwen4 accepted a G32 build");
+    }
+#else
+    for (const bool bundle : {false, true}) {
+        for (const auto selection : {"default", "auto", "none"}) {
+            const auto o      = selection == std::string_view("default")
+                                    ? cli(bundle, {})
+                                    : cli(bundle, {"--spec", selection});
+            const bool dflash = bundle && selection != std::string_view("none");
+            errors += check(o.speculative.backend == (dflash ? SpeculativeBackend::DFlash
+                                                             : SpeculativeBackend::None) &&
+                                o.speculative.adaptive_draft == dflash &&
+                                o.speculative.draft_tokens == (dflash ? 7u : 0u) &&
+                                o.speculative.proposal_head == ProposalHead::Full &&
+                                o.speculative.dflash_verify_width == 0,
+                            "Qwen4 omitted/auto/none did not resolve against companion presence");
+        }
+    }
+    for (const auto* k : {"0", "4", "7"}) {
+        const auto o = cli(true, {"--spec", "dflash", "--draft-tokens", k, "--no-lm-head-draft"});
+        errors += check(!o.speculative.adaptive_draft &&
+                            o.speculative.draft_tokens == unsigned(std::stoi(k)),
+                        "Qwen4 explicit K was not fixed, including K0");
+    }
+    const auto adaptive =
+        cli(true, {"--spec", "dflash", "--draft-tokens", "4", "--adaptive-draft"});
+    const auto fixed_default = cli(true, {"--no-adaptive-draft"});
+    errors += check(adaptive.speculative.adaptive_draft && adaptive.speculative.draft_tokens == 4 &&
+                        !fixed_default.speculative.adaptive_draft &&
+                        fixed_default.speculative.draft_tokens == 7,
+                    "Qwen4 explicit adaptive ceiling or fixed default width was lost");
+    const auto c2 =
+        cli(false, {"--max-context", "64", "--max-concurrency", "2", "--kv-cache", "tq-k4-v3"});
+    errors +=
+        check(c2.kv_capacity.explicit_tokens == 128 && c2.kv_cache_format == KvCacheFormat::TqK4V3,
+              "Qwen4 CLI omitted pool must fund a page per lane");
+    const auto ram = cli(false, {"--ngram-ram-capacity", "4294967296", "--kv-ram-capacity", "32",
+                                 "--kv-idle-timeout", "2", "--kv-idle-headroom", "128"});
+    errors += check(ram.qwen4.ngram_ram_capacity_mib == (1ULL << 32) &&
+                        ram.qwen4.idle_lane_timeout_seconds == 2 &&
+                        ram.qwen4.idle_kv_headroom_tokens == 128,
+                    "Qwen4 64-bit n-gram MiB or RAM idle options were lost");
+    errors += check(
+        rejects(true, {"--spec", "dflash", "--draft-tokens", "0", "--adaptive-draft"},
+                "adaptive ceiling") &&
+            rejects(true, {"--spec", "none", "--draft-tokens", "0"}, "require DFlash2") &&
+            rejects(false, {"--kv-cache", "fp8-int4"}, "nvfp4 or tq-k4-v3") &&
+            rejects(false, {"--max-context", "64", "--max-concurrency", "2", "--kv-capacity", "64"},
+                    "one page per lane") &&
+            rejects(false, {"--ngram-ram-capacity", "17592186044416"}, "too large") &&
+            rejects(false, {"--ngram-ram-capacity", "18446744073709551616"}, "unsigned integer") &&
+            rejects(false, {"--kv-idle-timeout", "1"}, "requires --kv-ram-capacity") &&
+            rejects(
+                false,
+                {"--kv-ram-capacity", "32", "--kv-idle-timeout", "0", "--kv-idle-headroom", "256"},
+                "requires an enabled --kv-idle-timeout") &&
+            rejects(false, {"--kv-disk-compress", "zstd"}, "requires the KV disk tier") &&
+            rejects(false, {"--kv-disk-capacity", "32", "--kv-disk-location", "disk"},
+                    "requires --kv-ram-capacity") &&
+            rejects(false, {"--kv-capacity", "auto", "--kv-capacity-headroom", "17592186044416"},
+                    "too large") &&
+            rejects(false, {"--kv-ram-system-prompts", "2"}, "requires --kv-ram-capacity"),
+        "Qwen4 accepted an invalid K, pool, codec, MiB size, or tier combination");
+#endif
+    errors += check(
+        rejects(false, {"--spec", "dflash"}, "requires an artifact with a DFlash2 companion") &&
+            rejects(true, {"--lm-head-draft"}, "full DFlash head") &&
+            rejects(true, {"--dflash-verify-width", "8"}, "does not expose verify width") &&
+            rejects(true, {"--spec", "mtp"}, "MTP is not supported"),
+        "Qwen4 accepted missing companion or an unsupported head/width");
+    return errors;
 }
 
 } // namespace
 
 int main() {
-    int failures = 0;
+    int failures = qwen4_startup_matrix();
     const auto capped =
         parse({"ninfer", "model.ninfer", "--prompt", "hi", "--thinking-token-budget", "8192"});
     failures += check(capped.thinking_token_budget == 8192, "CLI reasoning cap missing");
@@ -92,35 +193,6 @@ int main() {
                 {"ninfer", "model.ninfer", "--prompt", "hi", "--choice", "yes", flag, "value"});
         } catch (const std::invalid_argument&) { conflict = true; }
         failures += check(conflict, "CLI accepted conflicting choice constraint");
-    }
-
-    constexpr auto qwen4 = ninfer::targets::TargetKind::Qwen4_35B_A3B;
-    const auto q4 = [=](bool companion, std::initializer_list<std::string> flags) {
-        std::vector<std::string> args{"ninfer", "model.ninfer", "--prompt", "hi"};
-        args.insert(args.end(), flags);
-        return parse(std::move(args), qwen4, companion).speculative;
-    };
-    const auto q4_auto = q4(true, {});
-    failures += check(q4(false, {}).backend == ninfer::SpeculativeBackend::None &&
-                          q4(true, {"--spec", "none"}).backend == ninfer::SpeculativeBackend::None &&
-                          q4_auto.backend == ninfer::SpeculativeBackend::DFlash &&
-                          q4_auto.draft_tokens == 7 && q4_auto.adaptive_draft &&
-                          q4_auto.proposal_head == ninfer::ProposalHead::Full &&
-                          q4(false, {"--spec", "dflash"}).adaptive_draft,
-                      "Qwen4 default should enable adaptive full-head DFlash only with a companion");
-    const auto q4_k0 = q4(true, {"--spec", "dflash", "--draft-tokens", "0"});
-    const auto q4_ceiling = q4(true, {"--draft-tokens", "3", "--adaptive-draft"});
-    failures += check(q4_k0.backend == ninfer::SpeculativeBackend::DFlash &&
-                          q4_k0.draft_tokens == 0 && !q4_k0.adaptive_draft &&
-                          !q4(true, {"--no-adaptive-draft"}).adaptive_draft &&
-                          q4_ceiling.draft_tokens == 3 && q4_ceiling.adaptive_draft,
-                      "Qwen4 fixed K0, fixed default width or explicit adaptive ceiling was lost");
-    for (const auto flags : {std::initializer_list<std::string>{"--draft-tokens", "0", "--adaptive-draft"},
-                            {"--dflash-verify-width", "8"}, {"--lm-head-draft"}, {"--spec", "mtp"}}) {
-        bool rejected = false;
-        try { (void)q4(true, flags); }
-        catch (const std::invalid_argument&) { rejected = true; }
-        failures += check(rejected, "Qwen4 accepted an unsupported DFlash route");
     }
 
     const auto default_spec = parse({"ninfer", "model.ninfer", "--prompt", "hi"});

@@ -213,7 +213,8 @@ TargetKind resolve_target(const artifact::ArtifactIdentity& identity) {
                              "' has no registered target for this device");
 }
 
-TargetStartup::TargetStartup(const std::filesystem::path& path) : TargetStartup(path, Clock::now()) {}
+TargetStartup::TargetStartup(const std::filesystem::path& path)
+    : TargetStartup(path, Clock::now()) {}
 
 TargetStartup::TargetStartup(const std::filesystem::path& path, Clock::time_point started)
     : reader_([&]() -> const std::filesystem::path& {
@@ -221,7 +222,8 @@ TargetStartup::TargetStartup(const std::filesystem::path& path, Clock::time_poin
               throw std::invalid_argument("NInfer accepts only .ninfer artifacts");
           }
           return path;
-      }()), kind_(resolve_target(reader_.identity())),
+      }()),
+      kind_(resolve_target(reader_.identity())),
       inspection_seconds_(std::chrono::duration<double>(Clock::now() - started).count()) {}
 
 void validate_target_startup(const EngineOptions& options, TargetKind kind) {
@@ -230,9 +232,12 @@ void validate_target_startup(const EngineOptions& options, TargetKind kind) {
         qwen4_35b_a3b::Package::validate_options(options);
     } else {
         const auto& q = options.qwen4;
-        if (!q.ngram_table.empty() || !q.speculation_log.empty() || q.ngram_ram_capacity_mib || q.qsa_select_budget ||
-            q.expert_prefill_activation || q.idle_lane_timeout_seconds || q.idle_kv_headroom_tokens) {
-            throw std::invalid_argument("n-gram, QSA, expert prefill, speculation log and idle lane options require Qwen4");
+        if (!q.ngram_table.empty() || !q.speculation_log.empty() ||
+            !q.expert_route_profile.empty() || q.ngram_ram_capacity_mib || q.qsa_select_budget ||
+            q.expert_prefill_activation || q.idle_lane_timeout_seconds ||
+            q.idle_kv_headroom_tokens) {
+            throw std::invalid_argument(
+                "n-gram, QSA, expert prefill, speculation log and idle lane options require Qwen4");
         }
     }
 }
@@ -245,29 +250,30 @@ ConstructedTarget construct_target(const EngineOptions& options, DeviceContext& 
             options, device, reader, load_start, qwen3_8_27b::Package::target_key);
     }
     using qwen4_35b_a3b::Instance;
-    auto progress = artifact_progress(options.load_progress);
+    auto progress     = artifact_progress(options.load_progress);
     const bool dflash = options.speculative.backend == SpeculativeBackend::DFlash;
-    auto loaded = std::make_unique<Instance::Loaded>(reader, device, &progress, dflash);
+    auto loaded       = std::make_unique<Instance::Loaded>(reader, device, &progress, dflash);
     if (dflash && !loaded->model.view().dflash) {
         throw std::invalid_argument("Qwen4 --spec dflash requires a complete DFlash2 companion");
     }
     const auto stats = loaded->model.materialization_stats();
-    auto instance = std::make_unique<Instance>(std::move(loaded), device, options, &progress, reader);
+    auto instance =
+        std::make_unique<Instance>(std::move(loaded), device, options, &progress, reader);
     device.synchronize();
     const auto& identity = reader.identity();
     LoadSummary summary;
-    summary.target = qwen4_35b_a3b::Package::target_key;
-    summary.model_id = identity.model_id;
-    summary.weights_id = identity.weights_id;
-    summary.load_seconds = std::chrono::duration<double>(Clock::now() - load_start).count();
-    summary.upload_seconds = stats.upload_seconds;
-    summary.artifact_bytes_read = stats.file_bytes + qwen4::kExpertBankBytes;
-    const auto memory = instance->program->memory_summary();
+    summary.target               = qwen4_35b_a3b::Package::target_key;
+    summary.model_id             = identity.model_id;
+    summary.weights_id           = identity.weights_id;
+    summary.load_seconds         = std::chrono::duration<double>(Clock::now() - load_start).count();
+    summary.upload_seconds       = stats.upload_seconds;
+    summary.artifact_bytes_read  = stats.file_bytes + qwen4::kExpertBankBytes;
+    const auto memory            = instance->program->memory_summary();
     summary.host_to_device_bytes = stats.h2d_bytes + memory.resident_expert_bytes;
-    summary.mapped_host_bytes = stats.mapped_host_bytes + memory.mapped_host_expert_bytes;
-    summary.peak_staging_bytes = stats.peak_staging_bytes;
-    summary.tensor_count = stats.tensor_count + 1; // routed bank is streamed separately
-    summary.resource_count = stats.resource_count;
+    summary.mapped_host_bytes    = stats.mapped_host_bytes + memory.mapped_host_expert_bytes;
+    summary.peak_staging_bytes   = stats.peak_staging_bytes;
+    summary.tensor_count         = stats.tensor_count + 1; // routed bank is streamed separately
+    summary.resource_count       = stats.resource_count;
     return {ActiveTarget(std::move(instance)), std::move(summary),
             qwen4_35b_a3b::Package::sampling_defaults};
 }

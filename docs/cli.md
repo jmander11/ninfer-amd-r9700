@@ -1,6 +1,6 @@
 # NInfer CLI
 
-`build-r9700/apps/ninfer` runs one request with the selected Qwen3.8-27B R9700 `.ninfer` artifact. Follow the [project README](../README.md) to build the engine and see [model-artifact.md](model-artifact.md) for the required weights.
+`build-r9700/apps/ninfer` runs one request with a registered R9700 `.ninfer` artifact. Follow the [project README](../README.md) to build the engine and see [model-artifact.md](model-artifact.md) for Qwen3.8-27B weights or [Qwen4 startup options](#qwen4-startup-options) for the Qwen4-35B-A3B preview.
 
 ## Text input
 
@@ -115,9 +115,10 @@ For DFlash, K describes the physical captured graph. Per-request output and cont
 
 ## Qwen4 startup options
 
-For `qwen4-35b-a3b/nvfp4-fp8`, pass `--ngram-table FILE` with the checkpoint's external
-INT8 table. `--ngram-ram-capacity MiB` optionally puts a scale-ranked subset in host RAM
-(default off; independent of KV RAM). `--qsa-select-budget 512|1024|2048` defaults to
+For [`qwen4-35b-a3b/nvfp4-fp8`](maintainer/qwen4-35b-a3b-artifact.md), pass `--ngram-table FILE`
+with the checkpoint's [external INT8 table](maintainer/qwen4-35b-a3b-ngram-table.md).
+`--ngram-ram-capacity off|MiB` optionally puts a scale-ranked subset in ordinary host RAM
+(default off; independent of pinned KV RAM). `--qsa-select-budget 512|1024|2048` defaults to
 512 blocks; `--expert-prefill-activation a16|a8` defaults to `a16` (decode remains A16).
 `--prefill-chunk` accepts 1–16,384 tokens. The G16 build supports `--kv-cache nvfp4`
 (default) or `tq-k4-v3`, not `fp8-int4`. Qwen4 supports exact resident prefix reuse and the
@@ -126,9 +127,13 @@ separate `--kv-disk-location` for each computation profile; a mismatch is reject
 System anchors and suspended live requests are RAM-only. With RAM enabled, retained non-newest
 lanes can expire after `--kv-idle-timeout SECONDS` (default 30, 0 disables) if the pool has
 fewer free whole extents than `--kv-idle-headroom TOKENS` (default 200,000, rounded up).
-Qwen4 does not support Vision, graph-off decode or the context-checkpoint ladder.
+Use `--no-prefix-reuse` to disable prefix reads and writes without disabling live RAM suspension.
+The resident lane limit is 1–12. Qwen4 schedules whole prefill chunks without mixed forwards.
+It does not support Vision, graph-off decode, or public context-checkpoint capture or ladders.
+The Qwen4 template accepts `--reasoning-effort low|xhigh`; omission uses its native `high`
+mode, and `--no-thinking` turns thinking off. Explicit `medium` is unsupported.
 
-The CLI enables adaptive DFlash through K7 when the Qwen4 artifact bundles the companion;
+The CLI and server default to `--spec auto` on Qwen4: adaptive DFlash through K7 when the artifact bundles the companion;
 with a base artifact, speculation defaults to off. `--spec none` disables it even on a bundle.
 `--draft-tokens N` selects fixed K in `0..7` unless `--adaptive-draft` is supplied, in which
 case N (`1..7`) is the ceiling. `--no-adaptive-draft` fixes the otherwise adaptive default at K7.
@@ -137,22 +142,30 @@ root transactionally. Qwen4 uses the full draft head; MTP, the optimized proposa
 explicit verify width are unsupported. Direct `EngineOptions` still select the backend explicitly.
 
 The CLI reports a histogram of published row-rounds by physical K, starting at K0.
-`--speculation-log FILE` writes a JSON Lines row per request per settled batch. `k` is the
-captured arm; `extent` is the funded row's draft count. The trace also reports accepted and
-published counts, whether the complete verifier walk survived publication (`full_walk`),
-sampling law, and per-hop maximum proposal probability. `replay_ms`, `time_source` and
-`explored` describe the shared batch; count them once per batch. The batch's first row also
-contains `timings`: the `append_width` of the prior committed taps and adaptive `candidates`
-as tuples of `[K, expected batch tokens, predicted replay ms, optimistic replay ms, time source]`.
-Unmeasured durations with no estimate are zero. `draft_temperature` is zero
-when no draft is funded or for greedy, the request temperature for filtered sampling, and
-calibrated or pinned for p-less sampling.
+`--speculation-log FILE` appends versioned Qwen4 DFlash traces. `--expert-route-profile STEM`
+opts in to separate decode/verify expert-job counts and immutable VRAM/mapped-tail attribution;
+it adds no collection buffers, readbacks or graph nodes when off. Both flags also work on the
+server. See [Qwen4 diagnostics](../tools/parity/qwen4_35b_a3b/README.md#expert-routes-and-dflash-traces)
+for formats and readers.
 
 Automatic KV capacity keeps all routed experts in VRAM and reserves the configured headroom.
 Explicit capacity can place a fixed expert tail in mapped host memory and reserves no automatic
 headroom. Both modes budget for uploaded graphs and a separate driver allowance. The CLI's
 planned slack is the after-weights budget (including the cost of resident experts) minus the
-runtime reservation; free after startup is a separate measurement.
+runtime reservation; free after startup is a separate measurement. The omitted CLI pool is
+explicit: it covers one full context and at least one 64-token page for each selected lane.
+This is not an entitlement to run every lane at maximum context simultaneously. Serve defaults
+to automatic capacity.
+
+**Intentional AMD differences from upstream:** R9700 defaults to A16 expert prefill and
+2048-token chunks (upstream A8 and 4096) and the CLI defaults to the explicit pool above
+(upstream automatic). Match activation, chunk, KV capacity/codec, QSA budget and sampling when
+comparing runs rather than comparing defaults. `--kv-cache nvfp4` replaces `--kv-dtype nvfp4`;
+BF16 growing KV is not supported. HIP Device Graph controls replace CUDA Graph controls on paths
+that support them; the Qwen4 product requires graphs. The port excludes `--sage`, `--keep-frac`,
+`--xattn-tau`, scorer `--s3-tma`, serve `--mixed-forward-min-tokens`, `--expert-helper-pci`, and
+`--expert-residency` and its `gate`, `gen5-rate`, `half-life`, `hysteresis`, and `x4-rate` controls.
+The mapped host tail is fixed at startup, not an expert cache.
 
 ## Common options
 
@@ -160,7 +173,7 @@ runtime reservation; free after startup is a separate measurement.
 |---|---|---:|
 | `--max-context N` | per-sequence logical context ceiling | `2048` |
 | `--kv-cache fp8-int4\|nvfp4\|tq-k4-v3` | growing KV codec; both targets accept `nvfp4` and `tq-k4-v3`; only Qwen3.8-27B accepts `fp8-int4` | `nvfp4` |
-| `--kv-capacity N\|auto` | explicit shared Main Text KV capacity, or maximize it from remaining GPU memory; omitted means `--max-context` | `2048` |
+| `--kv-capacity N\|auto` | explicit shared Main Text KV capacity, or maximize it from remaining GPU memory; omitted covers `--max-context` (Qwen4 also covers one page per selected lane) | `2048` |
 | `--kv-capacity-headroom MiB` | device memory `--kv-capacity auto` leaves free; requires `auto` | `32` |
 | `--kv-ram-capacity off\|N` | pinned host capacity in MiB for completed prefixes and live suspension; enables output windows up to 8192 tokens | `off` |
 | `--kv-ram-system-prompts N` | Retain up to N rendered system prefixes in the RAM budget; requires RAM capacity when nonzero | `0` |
@@ -170,7 +183,7 @@ runtime reservation; free after startup is a separate measurement.
 | `--prefill-chunk N` | text-prefill chunk: Qwen3.8-27B accepts multiples of 128 in [128,8192]; Qwen4 accepts [1,16384] | `2048` |
 | `--max-new N` | requested output-token limit | `128` |
 | `--device N` | HIP device index | `0` |
-| `--spec none\|mtp\|dflash` | speculative backend; Qwen4 supports `none` and `dflash` | `dflash` on Qwen3.8-27B; Qwen4 `dflash` on a companion bundle, otherwise `none` |
+| `--spec auto\|none\|mtp\|dflash` | speculative backend; `auto` is Qwen4-only, `mtp` is Qwen3.8-27B-only | `dflash` on Qwen3.8-27B; `auto` on Qwen4 |
 | `--draft-tokens N` | MTP `1..5`, Qwen3.8 DFlash2 `1..7`, Qwen4 DFlash2 `0..7` | `7` with DFlash; required with MTP |
 | `--adaptive-draft` | pick per-round K by expected published tokens per measured round time. Qwen3.8-27B: DFlash `{3..N}` for `N>=5`, MTP `{3,4,5}`. Qwen4: DFlash `0..N` | on with Qwen3.8-27B DFlash or the default Qwen4 DFlash width; off with MTP |
 | `--no-adaptive-draft` | use the fixed `--draft-tokens` length instead of adapting | off |
@@ -241,6 +254,10 @@ Live-image credit metadata allocation failure follows the unfunded-capacity poli
   --messages tests/fixtures/frontend/ppl_reply_messages.json \
   --max-context 1024 --score-last-message --out-json /tmp/reply-score.json
 ```
+
+For Qwen4 scoring, add `--ngram-table FILE` and use `--schedule prefill`; decode scoring is not
+supported. `--encode` is host-only and does not need a table. For an aligned BF16-source
+comparison on a named Qwen4 sequence, see the [paired PPL gate](../tools/ppl/README.md#qwen4-paired-prefill-gate).
 
 ## Context and memory
 

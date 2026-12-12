@@ -13,28 +13,31 @@ constexpr auto kMiB = 1ULL << 20;
 
 qwen4::ProgramOptions program_options(const EngineOptions& o) {
     qwen4::ProgramOptions p;
-    p.context_tokens = static_cast<int>(o.max_context);
-    p.lanes = static_cast<int>(o.max_concurrency);
-    p.prefill_chunk = static_cast<int>(o.prefill_chunk);
-    p.codec = o.kv_cache_format;
+    p.context_tokens  = static_cast<int>(o.max_context);
+    p.lanes           = static_cast<int>(o.max_concurrency);
+    p.prefill_chunk   = static_cast<int>(o.prefill_chunk);
+    p.codec           = o.kv_cache_format;
     p.ngram_ram_bytes = o.qwen4.ngram_ram_capacity_mib.value_or(0) * kMiB;
-    p.select_budget = static_cast<ops::QsaSelectBudget>(o.qwen4.qsa_select_budget.value_or(512));
-    p.prefill_activation = o.qwen4.expert_prefill_activation == ExpertPrefillActivation::A8
-        ? ops::MoeActivationProfile::A8 : ops::MoeActivationProfile::A16;
-    p.headroom_bytes = o.kv_capacity.automatic_headroom_bytes;
-    p.retain_prefixes = true;
+    p.select_budget   = static_cast<ops::QsaSelectBudget>(o.qwen4.qsa_select_budget.value_or(512));
+    p.prefill_activation   = o.qwen4.expert_prefill_activation == ExpertPrefillActivation::A8
+                                 ? ops::MoeActivationProfile::A8
+                                 : ops::MoeActivationProfile::A16;
+    p.headroom_bytes       = o.kv_capacity.automatic_headroom_bytes;
+    p.expert_route_profile = o.qwen4.expert_route_profile;
+    p.retain_prefixes      = true;
     p.reserve_kv_ram_bytes = o.kv_ram_capacity_bytes;
-    p.system_prompt_limit = o.kv_ram_system_prompts;
-    p.disk_capacity = o.kv_disk_capacity_bytes;
-    p.disk_location = o.kv_disk_location;
-    p.disk_compress = o.kv_disk_compress;
-    p.idle_timeout = std::chrono::seconds(o.qwen4.idle_lane_timeout_seconds.value_or(o.kv_ram_capacity_bytes ? 30 : 0));
+    p.system_prompt_limit  = o.kv_ram_system_prompts;
+    p.disk_capacity        = o.kv_disk_capacity_bytes;
+    p.disk_location        = o.kv_disk_location;
+    p.disk_compress        = o.kv_disk_compress;
+    p.idle_timeout         = std::chrono::seconds(
+        o.qwen4.idle_lane_timeout_seconds.value_or(o.kv_ram_capacity_bytes ? 30 : 0));
     p.idle_headroom_tokens = o.qwen4.idle_kv_headroom_tokens.value_or(200000);
     if (o.speculative.backend == SpeculativeBackend::DFlash) {
-        p.draft_tokens = static_cast<int>(o.speculative.draft_tokens);
-        p.adaptive_draft = o.speculative.adaptive_draft;
+        p.draft_tokens      = static_cast<int>(o.speculative.draft_tokens);
+        p.adaptive_draft    = o.speculative.adaptive_draft;
         p.draft_temperature = o.speculative.dflash_p_less_draft_temperature;
-        p.speculation_log = o.qwen4.speculation_log;
+        p.speculation_log   = o.qwen4.speculation_log;
     }
     if (o.kv_capacity.mode == KvCapacityMode::Explicit) {
         p.kv_capacity_tokens = static_cast<int>(o.kv_capacity.explicit_tokens);
@@ -54,8 +57,10 @@ qwen4::DiskArtifactIdentity disk_identity(const artifact::Reader& reader, const 
         } else if (name.starts_with("frontend/")) {
             const auto bytes = reader.payload(object).data;
             using namespace qwen3::frontend_internal;
-            frontend += std::string(name) + ":" + sha256_hex(sha256(
-                std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()))) + ";";
+            frontend += std::string(name) + ":" +
+                        sha256_hex(sha256(std::string_view(
+                            reinterpret_cast<const char*>(bytes.data()), bytes.size()))) +
+                        ";";
         }
     }
     return {reader.identity().model_id, reader.identity().weights_id,
@@ -71,14 +76,15 @@ void Package::validate_identity(const artifact::ArtifactIdentity& id) {
 }
 
 void Package::validate_options(const EngineOptions& o) {
-    const auto& spec = o.speculative;
+    const auto& spec  = o.speculative;
     const bool dflash = spec.backend == SpeculativeBackend::DFlash;
     if ((!dflash && (spec.backend != SpeculativeBackend::None || spec.draft_tokens ||
                      spec.dflash_p_less_draft_temperature || !o.qwen4.speculation_log.empty())) ||
         spec.draft_tokens > qwen4::kDflashMaxK || spec.proposal_head != ProposalHead::Full ||
         spec.dflash_verify_width != 0 || (spec.adaptive_draft && spec.draft_tokens == 0)) {
-        throw std::invalid_argument("Qwen4 supports --spec none or full-head DFlash with fixed K in [0,7] "
-                                    "or adaptive ceiling in [1,7]");
+        throw std::invalid_argument(
+            "Qwen4 supports --spec none or full-head DFlash with fixed K in [0,7] "
+            "or adaptive ceiling in [1,7]");
     }
     if (spec.dflash_p_less_draft_temperature &&
         (!std::isfinite(*spec.dflash_p_less_draft_temperature) ||
@@ -105,7 +111,8 @@ void Package::validate_options(const EngineOptions& o) {
     validate_kv_disk_options(o.kv_ram_capacity_bytes, o.kv_disk_capacity_bytes, o.kv_disk_location);
     if (!o.kv_disk_capacity_bytes && o.kv_disk_compress != KvDiskCompress::Off)
         throw std::invalid_argument("Qwen4 disk compression requires the KV disk tier");
-    const auto idle_timeout = o.qwen4.idle_lane_timeout_seconds.value_or(o.kv_ram_capacity_bytes ? 30 : 0);
+    const auto idle_timeout =
+        o.qwen4.idle_lane_timeout_seconds.value_or(o.kv_ram_capacity_bytes ? 30 : 0);
     if (idle_timeout && !o.kv_ram_capacity_bytes)
         throw std::invalid_argument("--kv-idle-timeout requires --kv-ram-capacity");
     if (o.qwen4.idle_kv_headroom_tokens && !idle_timeout)
@@ -124,12 +131,13 @@ void Package::validate_options(const EngineOptions& o) {
         *q.qsa_select_budget != 2048) {
         throw std::invalid_argument("Qwen4 --qsa-select-budget must be 512, 1024 or 2048 blocks");
     }
-    if (q.expert_prefill_activation && *q.expert_prefill_activation != ExpertPrefillActivation::A16 &&
+    if (q.expert_prefill_activation &&
+        *q.expert_prefill_activation != ExpertPrefillActivation::A16 &&
         *q.expert_prefill_activation != ExpertPrefillActivation::A8) {
         throw std::invalid_argument("Qwen4 --expert-prefill-activation must be a16 or a8");
     }
-    if (q.ngram_ram_capacity_mib && *q.ngram_ram_capacity_mib >
-            std::numeric_limits<std::size_t>::max() / kMiB) {
+    if (q.ngram_ram_capacity_mib &&
+        *q.ngram_ram_capacity_mib > std::numeric_limits<std::size_t>::max() / kMiB) {
         throw std::invalid_argument("Qwen4 --ngram-ram-capacity is too large");
     }
     std::error_code ec;
@@ -147,12 +155,13 @@ Instance::Loaded::Loaded(const artifact::Reader& reader, DeviceContext& device,
 Instance::Instance(std::unique_ptr<Loaded> model, DeviceContext& device, const EngineOptions& o,
                    const artifact::LoadProgress* progress, const artifact::Reader& reader)
     : loaded(std::move(model)),
-      program(std::make_unique<Package::Program>(device, loaded->model.view(),
-          qwen4::ExpertRecordSource(loaded->model.expert_records()),
-          loaded->model.ngram_constants(), o.qwen4.ngram_table,
-          program_options(o), loaded->model.materialization_stats().device_capacity_bytes, progress,
+      program(std::make_unique<Package::Program>(
+          device, loaded->model.view(), qwen4::ExpertRecordSource(loaded->model.expert_records()),
+          loaded->model.ngram_constants(), o.qwen4.ngram_table, program_options(o),
+          loaded->model.materialization_stats().device_capacity_bytes, progress,
           disk_identity(reader, o))),
-      capacity(o.max_context), kv_capacity_resolution(program->capacity_resolution(o.kv_capacity.mode)) {}
+      capacity(o.max_context),
+      kv_capacity_resolution(program->capacity_resolution(o.kv_capacity.mode)) {}
 
 Instance::~Instance() = default;
 

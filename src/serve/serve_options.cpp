@@ -1,5 +1,5 @@
 #include "serve/serve_options.h"
-#include "product/speculative_options.h"
+#include "product/startup_options.h"
 
 #include <cerrno>
 #include <cstdint>
@@ -117,7 +117,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--max-request-mib N] [--request-log-jsonl FILE] "
            "[--response-store-location DIR] [--response-store-max-records N] "
            "[--response-store-max-mib N] "
-           "[--spec none|mtp|dflash] [--draft-tokens N] "
+           "[--spec auto|none|mtp|dflash] [--draft-tokens N] "
            "[--adaptive-draft|--no-adaptive-draft] [--dflash-verify-width N] "
            "[--dflash-p-less-draft-temperature T] "
            "[--default-max-tokens N] "
@@ -181,17 +181,19 @@ std::string serve_usage_text(const char* argv0) {
            "       sampler defaults come from the loaded model and resolved thinking mode; "
            "server flags and request fields override individual values.\n"
            "       --greedy forces temperature 0 (exact argmax).\n"
-           "       Speculation defaults to DFlash with the optimized draft head and adaptive "
+           "       Qwen3.8-27B defaults to DFlash with the optimized draft head and adaptive "
            "drafting up to 7 tokens; "
            "--spec none disables speculation, --no-lm-head-draft selects the full head, and "
            "--no-adaptive-draft fixes the draft length.\n"
            "       p-less sampling is enabled by default and uses temperature (default 1.5) and "
            "seed only; top-p, top-k, min-p, and penalties from flags and requests are ignored.\n"
-           "       --no-p-less-sampling opts into the registered production sampler.\n";
+           "       --no-p-less-sampling opts into the registered production sampler.\n" +
+           std::string(product::kQwen4StartupHelp);
 }
 
-ServeOptions parse_serve_options(int argc, char** argv) {
-    ServeOptions options;
+ServeStartup parse_serve_options(int argc, char** argv) {
+    ServeStartup parsed;
+    auto& [options, startup] = parsed;
     options.startup_argv.reserve(static_cast<std::size_t>(argc));
     bool redact_next = false;
     for (int i = 0; i < argc; ++i) {
@@ -204,13 +206,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         redact_next = options.startup_argv.back() == "--api-key";
     }
     bool default_max_tokens_explicit = false;
-    bool draft_tokens_explicit       = false;
-    bool proposal_head_explicit      = false;
-    bool adaptive_draft_explicit     = false;
-    std::optional<std::uint64_t> kv_capacity_headroom_mib;
     if (argc >= 2 && (std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h")) {
         options.help_requested = true;
-        return options;
+        return parsed;
     }
     if (argc < 2) { throw std::invalid_argument("artifact path is required"); }
     options.artifact_path = argv[1];
@@ -239,7 +237,7 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--kv-capacity") {
             options.kv_capacity = parse_kv_capacity(require_value("--kv-capacity"));
         } else if (arg == "--kv-capacity-headroom") {
-            kv_capacity_headroom_mib =
+            startup.kv_headroom_mib =
                 parse_u64(require_value("--kv-capacity-headroom"), "kv-capacity-headroom");
         } else if (arg == "--kv-ram-capacity") {
             options.kv_ram_capacity_bytes =
@@ -320,23 +318,20 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--device") {
             options.device = parse_nonnegative_int(require_value("--device"), "device");
         } else if (arg == "--spec") {
-            options.speculative.backend =
-                product::parse_speculative_backend(require_value("--spec"));
+            product::parse_startup_spec(options.speculative, startup, require_value("--spec"));
         } else if (arg == "--draft-tokens") {
-            draft_tokens_explicit            = true;
+            startup.draft_tokens_explicit    = true;
             options.speculative.draft_tokens = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--draft-tokens"), "draft-tokens"));
-        } else if (arg == "--adaptive-draft") {
-            options.speculative.adaptive_draft = true;
-            adaptive_draft_explicit            = true;
-        } else if (arg == "--no-adaptive-draft") {
-            options.speculative.adaptive_draft = false;
-            adaptive_draft_explicit            = true;
+        } else if (arg == "--adaptive-draft" || arg == "--no-adaptive-draft") {
+            options.speculative.adaptive_draft = arg == "--adaptive-draft";
+            startup.adaptive_draft_explicit    = true;
         } else if (arg == "--dflash-p-less-draft-temperature") {
             options.speculative.dflash_p_less_draft_temperature =
                 parse_float_in(require_value("--dflash-p-less-draft-temperature"),
                                "dflash-p-less-draft-temperature", 0.0f, 2.0f);
         } else if (arg == "--dflash-verify-width") {
+            startup.verify_width_explicit = true;
             options.speculative.dflash_verify_width =
                 static_cast<std::uint32_t>(parse_nonnegative_int(
                     require_value("--dflash-verify-width"), "dflash-verify-width"));
@@ -357,12 +352,10 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.context_checkpoint_ladder_keep =
                 static_cast<std::uint32_t>(parse_nonnegative_int(
                     require_value("--context-checkpoint-keep"), "context-checkpoint-keep"));
-        } else if (arg == "--lm-head-draft") {
-            options.speculative.proposal_head = ProposalHead::Optimized;
-            proposal_head_explicit            = true;
-        } else if (arg == "--no-lm-head-draft") {
-            options.speculative.proposal_head = ProposalHead::Full;
-            proposal_head_explicit            = true;
+        } else if (arg == "--lm-head-draft" || arg == "--no-lm-head-draft") {
+            options.speculative.proposal_head =
+                arg == "--lm-head-draft" ? ProposalHead::Optimized : ProposalHead::Full;
+            startup.proposal_head_explicit = true;
         } else if (arg == "--no-thinking") {
             options.enable_thinking = false;
         } else if (arg == "--default-reasoning-effort") {
@@ -423,32 +416,13 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.greedy = true;
         } else if (arg == "--no-p-less-sampling") {
             options.sampling_overrides.p_less = false;
-        } else {
+        } else if (!product::parse_qwen4_startup_flag(options.qwen4, arg, i, argc, argv)) {
             throw std::invalid_argument("unknown argument: " + arg);
         }
-    }
-    if (kv_capacity_headroom_mib) {
-        if (options.kv_capacity.mode != KvCapacityMode::Automatic) {
-            throw std::invalid_argument("--kv-capacity-headroom requires --kv-capacity auto");
-        }
-        constexpr std::uint64_t mib = 1024ULL * 1024ULL;
-        if (*kv_capacity_headroom_mib > std::numeric_limits<std::size_t>::max() / mib) {
-            throw std::invalid_argument("--kv-capacity-headroom is too large");
-        }
-        options.kv_capacity.automatic_headroom_bytes =
-            static_cast<std::size_t>(*kv_capacity_headroom_mib * mib);
     }
     if (options.port <= 0 || options.port > 65535) {
         throw std::invalid_argument("--port must be in [1,65535]");
     }
-    if (options.max_context == 0) { throw std::invalid_argument("--max-context must be positive"); }
-    if (options.kv_capacity.mode == KvCapacityMode::Explicit &&
-        options.kv_capacity.explicit_tokens < options.max_context) {
-        throw std::invalid_argument("--kv-capacity must be at least --max-context");
-    }
-    validate_kv_system_prompt_options(options.kv_ram_capacity_bytes, options.kv_ram_system_prompts);
-    validate_kv_disk_options(options.kv_ram_capacity_bytes, options.kv_disk_capacity_bytes,
-                             options.kv_disk_location);
     if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
         throw std::invalid_argument("--max-concurrency must be in [1,16]");
     }
@@ -461,18 +435,12 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     if (options.max_request_bytes == 0) {
         throw std::invalid_argument("--max-request-mib must be positive");
     }
-    if (options.prefill_chunk == 0 || options.prefill_chunk % 128 != 0 ||
-        options.prefill_chunk > ninfer::kMaximumPrefillChunk) {
-        throw std::invalid_argument("--prefill-chunk must be a multiple of 128 in [128,8192]");
-    }
     if (options.mixed_forward && *options.mixed_forward % 256 != 0) {
         throw std::invalid_argument("--mixed-forward must be auto or a multiple of 256");
     }
     if (options.mixed_forward_rounds == 0) {
         throw std::invalid_argument("--mixed-forward-rounds must be positive");
     }
-    product::resolve_speculative_cli_options(options.speculative, draft_tokens_explicit,
-                                             adaptive_draft_explicit, proposal_head_explicit);
     if (default_max_tokens_explicit) {
         if (options.default_max_tokens <= 0) {
             throw std::invalid_argument("--default-max-tokens must be positive");
@@ -483,7 +451,15 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             "--context-checkpoint-keep: the context ladder is turned off by default; turn it on "
             "with --context-checkpoints on (or a,b,c) to limit the number of ladder entries");
     }
-    return options;
+    return parsed;
+}
+
+void ServeStartup::resolve(targets::TargetKind target, bool qwen4_companion_present) {
+    product::resolve_startup_options(options, flags, target, qwen4_companion_present);
+    if (target == targets::TargetKind::Qwen4_35B_A3B &&
+        options.default_reasoning_effort == ReasoningEffort::Medium) {
+        throw std::invalid_argument("Qwen4 does not support --default-reasoning-effort medium");
+    }
 }
 
 std::string resolve_public_model_id(const ServeOptions& options,

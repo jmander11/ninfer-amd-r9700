@@ -62,19 +62,27 @@ struct MediaInputPermit {
     std::shared_ptr<MediaInputCapacity> capacity;
 };
 
-void reject_unavailable_context_checkpoint_capture(bool capture_requested, bool allow_prefix_reuse,
-                                                   ninfer::SpeculativeBackend spec) {
-    if (!capture_requested ||
-        ninfer::context_checkpoint_capture_available(allow_prefix_reuse, spec)) {
-        return;
-    }
+namespace {
+
+[[noreturn]] void throw_unavailable_context_checkpoint_capture(std::string message) {
     ApiError error;
     error.status  = 400;
     error.type    = "invalid_request_error";
     error.code    = "context_checkpoint_unavailable";
     error.param   = "ninfer.capture_context_checkpoint";
-    error.message = "capture_context_checkpoint requires prefix reuse and --spec mtp or dflash";
+    error.message = std::move(message);
     throw ApiException(std::move(error));
+}
+
+} // namespace
+
+void reject_unavailable_context_checkpoint_capture(bool capture_requested, bool allow_prefix_reuse,
+                                                   ninfer::SpeculativeBackend spec) {
+    if (capture_requested &&
+        !ninfer::context_checkpoint_capture_available(allow_prefix_reuse, spec)) {
+        throw_unavailable_context_checkpoint_capture(
+            "capture_context_checkpoint requires prefix reuse and --spec mtp or dflash");
+    }
 }
 
 ApiError request_error_to_api_error(const ninfer::RequestError& exception,
@@ -363,35 +371,11 @@ private:
 
 } // namespace
 
-GenerationService::GenerationService(ServeOptions options, LoadProgress load_progress)
-    : options_(std::move(options)) {
-    ninfer::EngineOptions engine_options;
-    engine_options.artifact_path                  = options_.artifact_path;
-    engine_options.device                         = options_.device;
-    engine_options.max_context                    = options_.max_context;
-    engine_options.kv_capacity                    = options_.kv_capacity;
-    engine_options.kv_ram_capacity_bytes          = options_.kv_ram_capacity_bytes;
-    engine_options.kv_ram_system_prompts          = options_.kv_ram_system_prompts;
-    engine_options.kv_disk_capacity_bytes         = options_.kv_disk_capacity_bytes;
-    engine_options.kv_disk_location               = options_.kv_disk_location;
-    engine_options.kv_disk_compress               = options_.kv_disk_compress;
-    engine_options.kv_cache_format                = options_.kv_cache_format;
-    engine_options.context_checkpoint_marks       = options_.context_checkpoint_marks;
-    engine_options.context_checkpoint_ladder_keep = options_.context_checkpoint_ladder_keep;
-    engine_options.max_concurrency                = options_.max_concurrency;
-    engine_options.generation_recovery            = options_.generation_recovery;
-    engine_options.max_pending_requests           = options_.max_pending_requests;
-    engine_options.pending_timeout_ms             = options_.pending_timeout_ms;
-    engine_options.prefill_chunk                  = options_.prefill_chunk;
-    engine_options.mixed_forward                  = options_.mixed_forward;
-    engine_options.mixed_forward_rounds           = options_.mixed_forward_rounds;
-    engine_options.enable_vision                  = options_.enable_vision;
-    engine_options.use_device_graph               = options_.use_device_graph;
-    engine_options.speculative                    = options_.speculative;
-    engine_options.load_progress                  = std::move(load_progress);
-    engine_                = std::make_unique<ninfer::Engine>(std::move(engine_options));
-    options_.mixed_forward = engine_->options().mixed_forward;
-    prompt_capabilities_   = engine_->prompt_capabilities();
+GenerationService::GenerationService(ServeOptions options, ninfer::Engine engine)
+    : options_(std::move(options)), engine_(std::make_unique<ninfer::Engine>(std::move(engine))) {
+    options_.mixed_forward     = engine_->options().mixed_forward;
+    prompt_capabilities_       = engine_->prompt_capabilities();
+    public_checkpoint_capture_ = engine_->load_summary().model_id == "qwen3.8-27b";
     if (options_.default_reasoning_effort &&
         !prompt_capabilities_.reasoning_effort.supports(*options_.default_reasoning_effort)) {
         throw std::invalid_argument(
@@ -473,6 +457,10 @@ PreparedRequest GenerationService::prepare(const GenerationRequest& request,
                                  "capture_context_checkpoint=true requires cache_write=true "
                                  "because it creates a retained context checkpoint."));
     }
+    if (request.capture_context_checkpoint && !public_checkpoint_capture_) {
+        throw_unavailable_context_checkpoint_capture(
+            "The loaded target does not support public context checkpoint capture");
+    }
     reject_unavailable_context_checkpoint_capture(request.capture_context_checkpoint,
                                                   options_.allow_prefix_reuse,
                                                   options_.speculative.backend);
@@ -485,11 +473,8 @@ PreparedRequest GenerationService::prepare(const GenerationRequest& request,
     prepared.tool_name_max_length          = request.tool_name_max_length;
     prepared.thinking_token_budget         = semantics.thinking_token_budget;
     prepared.enable_thinking               = semantics.enable_thinking;
-    if (semantics.enable_thinking) {
-        prepared.effective_reasoning_effort =
-            semantics.reasoning_effort ? semantics.reasoning_effort
-                                       : prompt_capabilities_.reasoning_effort.default_effort;
-    }
+    prepared.effective_reasoning_effort =
+        semantics.rendered_effort(prompt_capabilities_.reasoning_effort);
     prepared.preserve_thinking                 = semantics.preserve_thinking;
     prepared.preserve_thinking_semantic_change = request.preserve_thinking_semantic_change;
     const std::size_t media_items              = request.media_item_count();

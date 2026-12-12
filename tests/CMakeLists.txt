@@ -286,7 +286,7 @@ if(TARGET ninfer)
     LIBRARIES ninfer_product_prompt_input)
   ninfer_add_r9700_test(ninfer_cli_options_test
     SOURCES test_cli_options.cpp ${PROJECT_SOURCE_DIR}/apps/cli/options.cpp
-    LIBRARIES ninfer_engine)
+    LIBRARIES ninfer_product_startup)
   target_include_directories(ninfer_cli_options_test PRIVATE ${PROJECT_SOURCE_DIR}/apps)
 endif()
 

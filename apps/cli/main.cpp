@@ -3,6 +3,7 @@
 #include "product/load_progress/load_progress.h"
 #include "product/prompt_input/prompt_input.h"
 #include "targets/startup.h"
+#include "product/startup_options.h"
 
 #include "ninfer/engine.h"
 #include <nlohmann/json.hpp>
@@ -420,7 +421,8 @@ void print_generation_summary(const ninfer::GenerationResult& result,
 int main(int argc, char** argv) {
     try {
         std::optional<ninfer::targets::TargetStartup> startup;
-        if (argc >= 2 && std::string_view(argv[1]) != "--help" && std::string_view(argv[1]) != "-h") {
+        if (argc >= 2 && std::string_view(argv[1]) != "--help" &&
+            std::string_view(argv[1]) != "-h") {
             startup.emplace(argv[1]);
         }
         const ninfer::cli::Options cli = ninfer::cli::parse_options(
@@ -432,6 +434,7 @@ int main(int argc, char** argv) {
             return 0;
         }
 
+        ninfer::product::validate_startup_artifact(*startup, cli);
         if (cli.sampling.p_less) {
             std::cerr << ninfer::kPLessSamplingIgnoredParamsWarning << '\n';
         }
@@ -474,6 +477,7 @@ int main(int argc, char** argv) {
         ninfer::RequestOptions request;
         request.execution.sampling                   = cli.sampling;
         request.execution.requested_output_tokens    = cli.max_new;
+        request.execution.allow_prefix_reuse         = cli.allow_prefix_reuse;
         request.execution.capture_context_checkpoint = cli.capture_context_checkpoint;
         request.stop.token_ids                       = cli.stop_token_ids;
         request.stop.strings                         = cli.stop_strings;
@@ -483,30 +487,14 @@ int main(int argc, char** argv) {
         std::cerr << "phase       detail                      elapsed/progress\n";
         ninfer::product::LoadProgressRenderer load_progress(
             std::cerr, ninfer::product::stderr_load_progress_options());
-        ninfer::EngineOptions engine_options;
-        engine_options.artifact_path            = cli.artifact_path;
-        engine_options.device                   = cli.device;
-        engine_options.max_context              = cli.max_context;
-        engine_options.kv_capacity              = cli.kv_capacity;
-        engine_options.kv_ram_capacity_bytes    = cli.kv_ram_capacity_bytes;
-        engine_options.kv_ram_system_prompts    = cli.kv_ram_system_prompts;
-        engine_options.kv_disk_capacity_bytes   = cli.kv_disk_capacity_bytes;
-        engine_options.kv_disk_location         = cli.kv_disk_location;
-        engine_options.kv_disk_compress         = cli.kv_disk_compress;
-        engine_options.kv_cache_format          = cli.kv_cache_format;
-        engine_options.context_checkpoint_marks = cli.context_checkpoint_marks;
-        engine_options.prefill_chunk            = cli.prefill_chunk;
-        engine_options.speculative              = cli.speculative;
-        engine_options.qwen4                    = cli.qwen4;
-        engine_options.enable_vision            = cli.enable_vision;
-        engine_options.use_device_graph         = cli.use_device_graph;
-        engine_options.load_progress            = load_progress.callback();
+        ninfer::EngineOptions engine_options = cli;
+        engine_options.load_progress         = load_progress.callback();
 
-        const auto load_started = Clock::now();
+        const auto load_started       = Clock::now();
         const auto inspection_seconds = startup->inspection_seconds();
-        auto engine = std::move(*startup).start(std::move(engine_options));
-        const double load_wall = inspection_seconds +
-            std::chrono::duration<double>(Clock::now() - load_started).count();
+        auto engine                   = std::move(*startup).start(std::move(engine_options));
+        const double load_wall =
+            inspection_seconds + std::chrono::duration<double>(Clock::now() - load_started).count();
         print_load_summary(engine.load_summary(), load_wall);
         engine.reset_memory_peaks();
 

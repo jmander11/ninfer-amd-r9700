@@ -11,10 +11,11 @@
 
 namespace ninfer::cli {
 
-struct Options {
+struct Options : EngineOptions {
+    Options() { speculative.backend = SpeculativeBackend::DFlash; }
+
     bool help_requested = false;
 
-    std::filesystem::path artifact_path;
     std::string prompt;
     std::filesystem::path messages_path;
     std::filesystem::path json_schema_path;
@@ -23,25 +24,9 @@ struct Options {
     std::optional<std::string> output_regex;
     std::vector<std::string> output_choices;
 
-    std::uint32_t max_new               = 128;
-    std::uint32_t max_context           = 2048;
-    KvCapacityPolicy kv_capacity        = KvCapacityPolicy::explicit_capacity(2048);
-    std::size_t kv_ram_capacity_bytes   = 0;
-    std::uint32_t kv_ram_system_prompts = 0;
-    std::size_t kv_disk_capacity_bytes  = 0;
-    std::filesystem::path kv_disk_location;
-    KvDiskCompress kv_disk_compress = KvDiskCompress::Off;
-    KvCacheFormat kv_cache_format   = KvCacheFormat::Nvfp4;
-    std::uint32_t prefill_chunk     = kDefaultPrefillChunk;
-    int device                      = 0;
-
-    SpeculativeOptions speculative{.backend = SpeculativeBackend::DFlash};
-    Qwen4Options qwen4;
-    bool enable_vision    = false;
-    bool use_device_graph = true;
-
+    std::uint32_t max_new           = 128;
+    bool allow_prefix_reuse         = true;
     bool capture_context_checkpoint = false;
-    std::vector<std::uint32_t> context_checkpoint_marks;
 
     std::optional<std::uint32_t> thinking_token_budget;
     bool raw_output      = false;
@@ -58,7 +43,7 @@ struct Options {
 };
 
 [[nodiscard]] Options parse_options(int argc, char** argv,
-                                    targets::TargetKind target = targets::TargetKind::Qwen3_8_27B,
+                                    targets::TargetKind target   = targets::TargetKind::Qwen3_8_27B,
                                     bool qwen4_companion_present = false);
 [[nodiscard]] std::string usage_text(const char* argv0);
 

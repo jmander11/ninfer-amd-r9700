@@ -189,8 +189,7 @@ httplib::Server::HandlerResponse handle_unrendered_http_error(const ServeOptions
 HttpServer::HttpServer(ServeOptions options)
     : options_(std::move(options)),
       response_store_(options_.response_store_max_records, options_.response_store_max_bytes,
-                      options_.response_store_location),
-      request_jsonl_(options_.request_log_jsonl, options_.artifact_path) {
+                      options_.response_store_location) {
     // Generation lifetimes hold at most max_concurrency + max_pending_requests workers; the
     // reserve keeps control routes, 429 rejections and idle keep-alive connections served.
     constexpr std::size_t kConnectionReserve = 32;
@@ -217,28 +216,28 @@ void HttpServer::log_request_prepare(std::uint64_t id, std::string protocol,
                                                .tool_count    = request.tools.size(),
                                                .parse_seconds = parse_seconds};
     log_line(format_request_prepare(context));
-    request_jsonl_.write_request_prepare(context);
+    request_jsonl_->write_request_prepare(context);
 }
 
 void HttpServer::log_request_start(const RequestLogContext& context) {
     log_line(format_request_start(context));
-    request_jsonl_.write_request_start(context);
+    request_jsonl_->write_request_start(context);
 }
 
 void HttpServer::log_request_rejected(const RequestRejectionLogContext& context) {
     log_line(format_request_rejected(context));
-    request_jsonl_.write_request_rejected(context);
+    request_jsonl_->write_request_rejected(context);
 }
 
 void HttpServer::log_request_done(const RequestLogContext& context,
                                   const GenerationOutcome& outcome) {
-    write_request_done_logs(request_jsonl_, context, outcome);
+    write_request_done_logs(*request_jsonl_, context, outcome);
 }
 
 void HttpServer::log_request_error(const RequestLogContext& context, const std::string& message,
                                    const ninfer::ReasoningLimitStats* reasoning_limit) {
     log_line(format_request_error(context, message));
-    request_jsonl_.write_request_error(context, message, reasoning_limit);
+    request_jsonl_->write_request_error(context, message, reasoning_limit);
 }
 
 void HttpServer::emit_openai_error(httplib::Response& response, const ApiError& error) {
@@ -313,7 +312,7 @@ std::function<void(const ninfer::RecoveryEvent&)>
 HttpServer::recovery_callback(std::uint64_t request_id) {
     return [this, request_id](const ninfer::RecoveryEvent& event) {
         metrics_.observe_recovery_event(event);
-        request_jsonl_.write_recovery(request_id, event);
+        request_jsonl_->write_recovery(request_id, event);
     };
 }
 
@@ -338,7 +337,7 @@ void HttpServer::handle_metrics_scrape(httplib::Response& response, bool json) {
 
 void HttpServer::log_throughput(const ThroughputReport& report) {
     log_line(format_throughput(report));
-    request_jsonl_.write_throughput(report);
+    request_jsonl_->write_throughput(report);
 }
 
 void HttpServer::run_stats_reporter() {
@@ -1087,19 +1086,24 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
 
 bool HttpServer::bind() { return server_.bind_to_port(options_.host, options_.port); }
 
+void HttpServer::open_request_log() {
+    request_jsonl_.emplace(options_.request_log_jsonl, options_.artifact_path);
+}
+
 void HttpServer::attach(GenerationService& service) {
     if (service_ != nullptr) {
         throw std::logic_error("HTTP generation service is already attached");
     }
-    const ninfer::LoadSummary load     = service.load_summary();
-    const ninfer::MemorySummary memory = service.memory_summary();
-    public_model_id_                   = resolve_public_model_id(options_, load.model_id);
-    options_.mixed_forward             = service.options().mixed_forward;
-    service_                           = &service;
+    if (!request_jsonl_) throw std::logic_error("HTTP request logging was not initialized");
+    const ninfer::LoadSummary load        = service.load_summary();
+    const ninfer::MemorySummary memory    = service.memory_summary();
+    public_model_id_                      = resolve_public_model_id(options_, load.model_id);
+    static_cast<EngineOptions&>(options_) = service.options();
     metrics_.attach(options_, load, memory, public_model_id_,
                     query_server_log_environment(options_.device));
-    request_jsonl_.write_server_start(options_, service.sampling_defaults(), public_model_id_, load,
-                                      memory);
+    request_jsonl_->write_server_start(options_, service.sampling_defaults(), public_model_id_,
+                                       load, memory);
+    service_ = &service;
 }
 
 bool HttpServer::listen() {

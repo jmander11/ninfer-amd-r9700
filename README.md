@@ -1,6 +1,6 @@
 # NInfer AMD — Radeon AI PRO R9700
 
-C++/HIP inference for **Qwen3.8-27B on one AMD Radeon AI PRO R9700**, with **1–16 concurrent requests** (1–12 with DFlash2).
+C++/HIP inference on **one AMD Radeon AI PRO R9700**. Qwen3.8-27B supports **1–16 concurrent requests** (1–12 with DFlash2). The **Qwen4-35B-A3B preview** supports text-only CLI, HTTP serving, and teacher-forced scoring, with up to 12 resident requests.
 
 An AMD port of [Neroued/NInfer](https://github.com/Neroued/ninfer), distributed under Apache-2.0. Model weights are separate; see `docs/acknowledgements.md` for credits.
 
@@ -19,6 +19,8 @@ An AMD port of [Neroued/NInfer](https://github.com/Neroued/ninfer), distributed 
 HIP kernels and Device Graphs are tuned for `gfx1201` (wave32). The engine batches up to sixteen requests with MTP or without speculation, and up to twelve with DFlash. With DFlash, it can process a new prompt while other requests generate. GPU memory is planned at startup, with workspace shared between execution phases.
 
 **LQ4: 4-bit codebook weights decoded to FP8 for computation.** Most Text projections and the output head use LQ4; 21 sensitive projections stay in FP8. The DFlash-enabled artifact, `qwen3.8-27b/r9700-lq4`, is **16.75 GB** on disk. This is a decimal size, not a VRAM requirement. The default paged KV cache uses NVFP4 E2M1 keys and values with E4M3 scales per 16 features. FP8 keys with INT4 values and FP16 scales remain opt-in (`--kv-cache fp8-int4`), as does TQ-K4-V3 (`--kv-cache tq-k4-v3`). DFlash keeps its own BF16 state.
+
+For Qwen4-35B-A3B, use `qwen4-35b-a3b/nvfp4-fp8` and its [external n-gram table](docs/maintainer/qwen4-35b-a3b-ngram-table.md). It supports NVFP4 or TQ-K4-V3 growing KV, and defaults to adaptive DFlash2 when the companion is bundled. See [Qwen4 startup options](docs/cli.md#qwen4-startup-options). The performance tables below describe Qwen3.8-27B, not the Qwen4 preview.
 
 For image/video inference, select the **17.42 GB** `qwen3.8-27b/r9700-lq4-vision-bf16` artifact and add `--vision`. It keeps the admitted Text weights byte-exact and uses original BF16 Vision matrices, adding about 640 MiB to storage and Vision-enabled weight memory. Vision-off loading has the same memory plan. Conversion and accuracy/performance evidence are in `docs/maintainer/qwen3.8-27b-artifact.md`.
 

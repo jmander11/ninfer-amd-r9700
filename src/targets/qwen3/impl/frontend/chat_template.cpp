@@ -412,7 +412,10 @@ void append_qwen4_number(std::string& out, std::string_view number) {
         throw JsonWalkError{};
     }
     if (std::signbit(value)) { out += '-'; }
-    if (std::isinf(value)) { out += "Infinity"; return; }
+    if (std::isinf(value)) {
+        out += "Infinity";
+        return;
+    }
 
     std::array<char, 32> buf;
     const auto rep = std::to_chars(buf.data(), buf.data() + buf.size(), std::abs(value),
@@ -420,10 +423,13 @@ void append_qwen4_number(std::string& out, std::string_view number) {
     if (rep.ec != std::errc{}) { throw std::logic_error("could not format Qwen4 float"); }
     const std::string_view scientific(buf.data(), rep.ptr);
     const auto exp = scientific.find('e');
-    int exponent = 0;
+    int exponent   = 0;
     std::from_chars(scientific.data() + exp + 2, rep.ptr, exponent);
     if (scientific[exp + 1] == '-') { exponent = -exponent; }
-    if (exponent < -4 || exponent >= 16) { out += scientific; return; }
+    if (exponent < -4 || exponent >= 16) {
+        out += scientific;
+        return;
+    }
 
     const auto tail = exp > 1 ? scientific.substr(2, exp - 2) : std::string_view{};
     if (exponent < 0) {
@@ -452,7 +458,10 @@ OrderedJson qwen4_json_object(std::string_view text, std::size_t& index) {
     if (index == text.size() || text[index++] != '{') { throw JsonWalkError{}; }
     skip_json_ws(text, index);
     auto object = OrderedJson::object();
-    if (index < text.size() && text[index] == '}') { ++index; return object; }
+    if (index < text.size() && text[index] == '}') {
+        ++index;
+        return object;
+    }
     for (;;) {
         auto key = decode_json_string(text, index);
         skip_json_ws(text, index);
@@ -587,8 +596,11 @@ void append_tojson_value(std::string& out, std::string_view text, std::size_t& i
         while (index < text.size() && text[index] >= '0' && text[index] <= '9') { ++index; }
     }
     const auto number = text.substr(start, index - start);
-    if (qwen4) { append_qwen4_number(out, number); }
-    else { out += number; }
+    if (qwen4) {
+        append_qwen4_number(out, number);
+    } else {
+        out += number;
+    }
 }
 
 std::string tojson_text(const OrderedJson& value) {
@@ -868,32 +880,40 @@ void append_rendered_messages(RenderBuffer& rendered, const std::vector<ChatMess
 std::string_view qwen4_effort(const ChatRenderOptions& options) {
     if (!options.enable_thinking) {
         if (options.reasoning_effort) {
-            throw std::invalid_argument("reasoning effort cannot be combined with disabled thinking");
+            throw std::invalid_argument(
+                "reasoning effort cannot be combined with disabled thinking");
         }
         return "off";
     }
     if (!options.reasoning_effort) { return "high"; }
     switch (*options.reasoning_effort) {
-    case ReasoningEffort::Low: return "low";
-    case ReasoningEffort::XHigh: return "xhigh";
+    case ReasoningEffort::Low:
+        return "low";
+    case ReasoningEffort::XHigh:
+        return "xhigh";
     case ReasoningEffort::Medium:
-        throw std::invalid_argument("the Qwen4 chat template supports low, xhigh, or omitted effort, not medium");
+        throw std::invalid_argument(
+            "the Qwen4 chat template supports low, xhigh, or omitted effort, not medium");
     }
     throw std::invalid_argument("invalid reasoning effort");
 }
 
 // Python str.strip() uses Unicode whitespace plus these control separators.
 std::string_view qwen4_strip(std::string_view text, bool left = true, bool right = true) {
-    const auto points = text::unicode_internal::utf8_codepoints(text, "Qwen4 chat text");
+    const auto points   = text::unicode_internal::utf8_codepoints(text, "Qwen4 chat text");
     const auto is_space = [](const auto& point) {
         const auto value = point.value;
-        return text::unicode_internal::is_whitespace(value) ||
-               (value >= 0x1C && value <= 0x1F) || value == 0x85;
+        return text::unicode_internal::is_whitespace(value) || (value >= 0x1C && value <= 0x1F) ||
+               value == 0x85;
     };
     auto begin = points.begin();
     auto end   = points.end();
-    if (left) { while (begin != end && is_space(*begin)) { ++begin; } }
-    if (right) { while (begin != end && is_space(end[-1])) { --end; } }
+    if (left) {
+        while (begin != end && is_space(*begin)) { ++begin; }
+    }
+    if (right) {
+        while (begin != end && is_space(end[-1])) { --end; }
+    }
     if (begin == end) { return {}; }
     return text.substr(begin->offset, end[-1].offset + end[-1].length - begin->offset);
 }
@@ -932,8 +952,11 @@ std::string qwen4_tool_schema(std::string_view source) {
             append_qwen4_json_object(rendered, tool);
         } else {
             rendered = "{\"type\": \"function\", \"function\": ";
-            if (function == tool.end()) { append_qwen4_json_object(rendered, tool); }
-            else { rendered += function->get_ref<const std::string&>(); }
+            if (function == tool.end()) {
+                append_qwen4_json_object(rendered, tool);
+            } else {
+                rendered += function->get_ref<const std::string&>();
+            }
             rendered += '}';
         }
         return rendered;
@@ -944,9 +967,9 @@ std::string qwen4_tool_schema(std::string_view source) {
 
 std::string qwen4_tool_call_body(const ToolCall& call) {
     std::string body = "<function=" + call.name + ">\n";
-    const auto args = qwen4_strip(call.arguments_json);
+    const auto args  = qwen4_strip(call.arguments_json);
     if (args.empty() || args == "null") { return body + "</function>\n"; }
-    std::size_t pos = 0;
+    std::size_t pos    = 0;
     const auto consume = [&](char expected) {
         skip_json_ws(args, pos);
         if (pos == args.size() || args[pos] != expected) { return false; }
@@ -979,7 +1002,8 @@ std::string qwen4_tool_call_body(const ToolCall& call) {
         skip_json_ws(args, pos);
         if (pos != args.size()) { throw JsonWalkError{}; }
     } catch (const JsonWalkError&) {
-        throw std::invalid_argument("tool call arguments must be a JSON object or array of objects");
+        throw std::invalid_argument(
+            "tool call arguments must be a JSON object or array of objects");
     }
     return body + "</function>\n";
 }
@@ -1003,7 +1027,7 @@ std::vector<std::size_t> qwen4_message_order(const std::vector<ChatMessage>& mes
         }
         // An unresolved ID leaves the whole run in input order.
         const auto begin = order.size();
-        bool resolved = true;
+        bool resolved    = true;
         do {
             resolved = resolved && calls.contains(messages[i].tool_call_id);
             order.push_back(i++);
@@ -1087,9 +1111,10 @@ RenderedChat render_qwen4(const std::vector<ChatMessage>& messages,
     out.markup("<|im_start|>system\n");
     out.segment("Reasoning effort is set to " + std::string(effort) + ".");
     if (!options.tool_jsons.empty()) {
-        out.markup("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
-                   "You are provided with function signatures within <tools></tools> XML tags:\n"
-                   "<tools>\n");
+        out.markup(
+            "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+            "You are provided with function signatures within <tools></tools> XML tags:\n"
+            "<tools>\n");
         for (const auto& tool : options.tool_jsons) {
             out.segment(qwen4_tool_schema(tool));
             out.markup("\n");
@@ -1116,14 +1141,15 @@ RenderedChat render_qwen4(const std::vector<ChatMessage>& messages,
         } else {
             result.turn_closure_offsets.push_back(opener);
             if (!result.rewrite_checkpoint) {
-                result.rewrite_checkpoint = RewriteCheckpointByteSpec{
-                    .kind = RewriteCheckpointKind::TurnClosure, .offset = opener,
-                    .generation_opener = true};
+                result.rewrite_checkpoint =
+                    RewriteCheckpointByteSpec{.kind   = RewriteCheckpointKind::TurnClosure,
+                                              .offset = opener,
+                                              .generation_opener = true};
             }
         }
     }
-    auto fragment = std::move(out).take();
-    result.text = std::move(fragment.text);
+    auto fragment        = std::move(out).take();
+    result.text          = std::move(fragment.text);
     result.literal_spans = std::move(fragment.literal_spans);
     return result;
 }
@@ -1186,12 +1212,14 @@ PromptCapabilities CompiledChatTemplate::capabilities() const noexcept {
         result.reasoning_effort.low            = true;
         result.reasoning_effort.medium         = true;
         result.reasoning_effort.xhigh          = true;
-        result.reasoning_effort.default_effort = ReasoningEffort::XHigh;
+        result.reasoning_effort.default_effort = RenderedReasoningEffort::XHigh;
     }
     if (semantics_ == ChatTemplateSemantics::Qwen4) {
         // Default high is internal; it has no public enum value.
-        result.reasoning_effort.low = true;
-        result.reasoning_effort.xhigh = true;
+        result.reasoning_effort.low            = true;
+        result.reasoning_effort.xhigh          = true;
+        result.reasoning_effort.default_effort = RenderedReasoningEffort::High;
+        result.reasoning_effort.renders_off    = true;
     }
     return result;
 }

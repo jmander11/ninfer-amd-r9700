@@ -42,7 +42,7 @@ ninfer::PromptCapabilities effort_capabilities() {
     capabilities.reasoning_effort.low            = true;
     capabilities.reasoning_effort.medium         = true;
     capabilities.reasoning_effort.xhigh          = true;
-    capabilities.reasoning_effort.default_effort = ninfer::ReasoningEffort::XHigh;
+    capabilities.reasoning_effort.default_effort = ninfer::RenderedReasoningEffort::XHigh;
     return capabilities;
 }
 
@@ -215,6 +215,29 @@ int test_reasoning_effort() {
                                                           effort_capabilities());
                       }) == "reasoning_effort_not_supported",
                       "Responses high effort bypassed template capability validation");
+
+    using Rendered = ninfer::RenderedReasoningEffort;
+    const ninfer::PromptCapabilities qwen4{true, {true, false, true, Rendered::High, true}};
+    for (const auto& [wire, expected] :
+         std::array{std::pair{"", Rendered::High}, std::pair{"none", Rendered::Off},
+                    std::pair{"low", Rendered::Low}, std::pair{"xhigh", Rendered::XHigh}}) {
+        auto body = base;
+        if (*wire) body["reasoning"] = {{"effort", wire}};
+        const auto semantics = resolve_request_semantics(
+            parse_responses_request(body, limits()).generation, ServeOptions{}, qwen4);
+        failures += check(semantics.rendered_effort(qwen4.reasoning_effort) == expected,
+                          "Qwen4 Responses rendered the wrong effort");
+    }
+    for (const char* wire : {"high", "medium"}) {
+        auto body         = base;
+        body["reasoning"] = {{"effort", wire}};
+        failures += check(api_code([&] {
+                              (void)resolve_request_semantics(
+                                  parse_responses_request(body, limits()).generation,
+                                  ServeOptions{}, qwen4);
+                          }) == "reasoning_effort_not_supported",
+                          "Qwen4 Responses accepted an unsupported effort");
+    }
 
     Json invalid         = base;
     invalid["reasoning"] = Json{{"effort", "ultra"}};

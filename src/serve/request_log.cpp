@@ -39,6 +39,22 @@ const char* reasoning_effort_name(ninfer::ReasoningEffort effort) {
     return "unknown";
 }
 
+const char* reasoning_effort_name(ninfer::RenderedReasoningEffort effort) {
+    switch (effort) {
+    case RenderedReasoningEffort::Off:
+        return "off";
+    case RenderedReasoningEffort::Low:
+        return "low";
+    case RenderedReasoningEffort::Medium:
+        return "medium";
+    case RenderedReasoningEffort::High:
+        return "high";
+    case RenderedReasoningEffort::XHigh:
+        return "xhigh";
+    }
+    return "unknown";
+}
+
 std::uint64_t unix_time_ms() {
     const auto now = std::chrono::system_clock::now().time_since_epoch();
     return static_cast<std::uint64_t>(
@@ -661,7 +677,7 @@ std::string format_server_start_json(
                                                    ? Json(*options.default_thinking_token_budget)
                                                    : Json(nullptr)},
              {"default_preserve_thinking", options.preserve_thinking}};
-    record["artifact"] = Json{{"path", options.artifact_path},
+    record["artifact"] = Json{{"path", options.artifact_path.string()},
                               {"size_bytes", std::move(artifact_size)},
                               {"target", load.target},
                               {"weights_id", load.weights_id},
@@ -701,17 +717,32 @@ std::string format_server_start_json(
         {"speculative_backend", product::speculative_backend_name(options.speculative.backend)},
         {"speculative_draft_window", options.speculative.draft_tokens},
         {"proposal_head", proposal_head_name(options.speculative.proposal_head)}};
+    if (load.target == "qwen4_35b_a3b") {
+        auto& engine                       = record["engine"];
+        engine["xattention_qualification"] = false;
+        engine["ngram_table"]              = options.qwen4.ngram_table.string();
+        engine["expert_route_profile"]     = options.qwen4.expert_route_profile.string();
+        engine["ngram_ram_capacity_mib"]   = options.qwen4.ngram_ram_capacity_mib.value_or(0);
+        engine["qsa_select_budget"]        = options.qwen4.qsa_select_budget.value_or(512);
+        engine["expert_prefill_activation"] =
+            options.qwen4.expert_prefill_activation == ExpertPrefillActivation::A8 ? "a8" : "a16";
+        engine["adaptive_draft"]          = options.speculative.adaptive_draft;
+        engine["kv_idle_timeout_seconds"] = options.qwen4.idle_lane_timeout_seconds.value_or(
+            options.kv_ram_capacity_bytes ? 30 : 0);
+        engine["kv_idle_headroom_tokens"] = options.qwen4.idle_kv_headroom_tokens.value_or(200000);
+    } else {
 #if defined(NINFER_R9700_XATTENTION_QUALIFICATION)
-    record["engine"]["xattention_qualification"] = true;
-    record["engine"]["xattention_profile"] =
-        "b128-s" + std::to_string(NINFER_R9700_XATTENTION_STRIDE) + "-tau" +
-        std::to_string(NINFER_R9700_XATTENTION_TAU_PERMILLE);
-    record["engine"]["xattention_find_block"]   = 128;
-    record["engine"]["xattention_stride"]       = NINFER_R9700_XATTENTION_STRIDE;
-    record["engine"]["xattention_tau_permille"] = NINFER_R9700_XATTENTION_TAU_PERMILLE;
+        record["engine"]["xattention_qualification"] = true;
+        record["engine"]["xattention_profile"] =
+            "b128-s" + std::to_string(NINFER_R9700_XATTENTION_STRIDE) + "-tau" +
+            std::to_string(NINFER_R9700_XATTENTION_TAU_PERMILLE);
+        record["engine"]["xattention_find_block"]   = 128;
+        record["engine"]["xattention_stride"]       = NINFER_R9700_XATTENTION_STRIDE;
+        record["engine"]["xattention_tau_permille"] = NINFER_R9700_XATTENTION_TAU_PERMILLE;
 #else
-    record["engine"]["xattention_qualification"] = false;
+        record["engine"]["xattention_qualification"] = false;
 #endif
+    }
     record["sampling_defaults"] =
         Json{{"thinking", preset_json(sampling_defaults.thinking)},
              {"non_thinking", preset_json(sampling_defaults.non_thinking)},
@@ -739,6 +770,11 @@ std::string format_server_start_json(
              {"kv_disk_capacity_bytes", memory.kv_disk_capacity_bytes},
              {"kv_disk_used_bytes", memory.kv_disk_used_bytes},
              {"kv_disk_entry_count", memory.kv_disk_entry_count}};
+    if (load.target == "qwen4_35b_a3b") {
+        record["memory"]["full_context_lanes"]       = memory.full_context_lanes;
+        record["memory"]["resident_expert_bytes"]    = memory.resident_expert_bytes;
+        record["memory"]["mapped_host_expert_bytes"] = memory.mapped_host_expert_bytes;
+    }
     record["environment"] =
         Json{{"device", environment.device},
              {"gpu_name", environment.gpu_name},

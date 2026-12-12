@@ -123,7 +123,7 @@ struct RequestLogContext {
     bool has_tool_history = false;
     std::optional<RequestedReasoningEffort> reasoning_effort;
     std::string reasoning_effort_param;
-    std::optional<ninfer::ReasoningEffort> effective_reasoning_effort;
+    std::optional<ninfer::RenderedReasoningEffort> effective_reasoning_effort;
     std::optional<std::uint32_t> thinking_token_budget;
     std::string thinking_token_budget_param;
     bool enable_thinking                   = true;

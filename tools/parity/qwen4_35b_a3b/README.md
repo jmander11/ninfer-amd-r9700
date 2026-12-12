@@ -1,4 +1,76 @@
-# Qwen4 private Program qualification
+# Qwen4 parity and qualification
+
+## Public Engine lanes benchmark
+
+Build `ninfer-qwen4-parity` and run under the GPU lock with explicit local inputs:
+
+```bash
+build-r9700/apps/ninfer-qwen4-parity lanes-bench \
+  --artifact "$QWEN4_ARTIFACT" --ngram-table "$QWEN4_NGRAM_TABLE" \
+  --tokens profiles/qwen4/s8a-full/input/bench.i32 --prompt-tokens 128 \
+  --decode-tokens 74 --lanes 1,2 --kv-cache nvfp4 --spec auto \
+  --out profiles/qwen4/lanes-c1-c2
+```
+
+Each lane takes its own consecutive slice of little-endian I32 token IDs. The tool disables
+prefix reuse and model stop tokens. Greedy is the default; `--sampler p-less --temperature T
+--seed N` selects sampled measurement (default sampled temperature 1.5). An explicit pool
+sets lane context by dividing rounded pages across C and rounding up to a page, unless
+`--max-context` is supplied; the resulting context must hold the test lifetime. Each `cN/`
+gets `tokens.i32` (lane-major), `run.json` and, with `--speculation-log`, `speculation.jsonl`.
+`lanes_bench.json` summarizes all C cells. Whole-run rate includes submission, prefill and decode,
+not startup. The post-prefill interval records committed tokens, rounds and sampled row-rounds.
+Mean occupancy is exact over the whole run, using the settled counters. The whole-run count of
+missing rows bounds how many interval rounds could be partial even if the initial sample races
+publication. This lower bound on full-width rounds distinguishes `c-wide` from
+`overlap-and-drain`, `pressure-or-drain` and `empty`. A run that cannot prove any full-width
+work fails qualification unless `--allow-drain` expressly requests a pressure diagnostic.
+The reported post-prefill rate is not a steady full-C rate unless the interval is `c-wide`.
+Match activation, chunks, pool/codec, QSA budget and sampling for comparisons.
+
+`python -m tools.parity.qwen4_35b_a3b.serve_smoke` starts a temporary localhost server and
+checks representative complete Chat, Responses and Anthropic JSON/SSE transcripts. Pass
+`--serve-bin`, `--artifact` (base or bundle), `--ngram-table`, `--kv-cache`, `--expect-spec
+none|dflash`, an unused `--port`, and a fresh `--out`. `--niah-fixture FILE` first runs an exact
+8192-token needle gate against a fresh server log. Use the Qwen4 Python interpreter under the
+GPU lock. Transcripts and server logs stay in the named evidence directory.
+
+## Expert routes and DFlash traces
+
+`--expert-route-profile STEM` (CLI/serve) creates `STEM.<session>/routes.jsonl`. Startup,
+periodic (every 128 completed compute rounds or at the next round after 15 seconds), and
+shutdown v1 records carry cumulative `[40][256]` counts, VRAM hit / mapped-tail miss counts,
+and mapped-tail logical record bytes. Startup also lists the mapped expert IDs by layer.
+Each `round` gives the distinct expert IDs per layer,
+compact lanes/width and jobs/placement totals; padded columns introduce no additional jobs.
+The profile counts evaluated target decode/verify forwards, not just accepted tokens. Prefill
+and the shared expert are excluded. Bytes are jobs times packed record bytes, not PCIe traffic.
+No collection, readback or extra graph nodes are present when disabled.
+
+`--speculation-log FILE` appends AMD v1 sessions to a new or existing v1 log (`session_start` / `session_end`); the session
+identifier separates process runs even when request and batch IDs restart. One `timing` record per
+batch includes compact concurrency, physical K, prior append width, maximum context, device verify
+milliseconds and host decode/commit milliseconds, copy overlap, exploration, and adaptive candidates
+`[K, expected published tokens, predicted ms, optimistic ms, source]`. A `row` carries Engine
+request ID (not the HTTP handler's ID), batch ID, funded `extent`, raw verifier acceptance, actual
+accepted drafts and published tokens, sampler name (`greedy`, `p-less`, `sampled`), selected draft
+temperature, full-walk status, and pre-round local hazard exposure/failures. `top1_q` has K entries;
+columns past `extent` are diagnostic only and cannot be accepted. `request_outcome` describes
+actual terminal publication; `drops` counts dropped batches/outcomes. The diagnostic reader
+refuses incomplete sessions, dropped records or mismatched membership:
+
+```bash
+"$PY" -m tools.parity.qwen4_35b_a3b.speculation_diagnostics "$TRACE"
+```
+
+`python -m tools.parity.qwen4_35b_a3b.serve_panel speed|tap|memory|fixed` runs the matching AMD
+server diagnostics. Supply `--serve-bin`, `--artifact` (bundle), `--ngram-table`, first unused `--port` (one per cell),
+new `--out`, and a named `--prompts` JSON array for generation. Panels partition the AMD trace
+by request wave, preserving acceptance/device/host timings, HTTP outputs, and before/after AMD
+metrics. `fixed --fixed-k 0 3 7` defaults to C1 and C4; `speed` defaults to adaptive. `tap` observes
+native next-mixer taps at fixed K3 with thinking on by default; use the private `tap-gate` below for the stream-mean negative
+control. `memory` can run without prompts to sample idle resident usage. No CUDA schedules,
+helper clocks or platform memory cutoffs are inferred.
 
 ## 40-layer prefill and score parity
 
@@ -118,12 +190,33 @@ test "$rc" -eq 3 && grep -F \
   'Qwen4 automatic KV capacity cannot fit one complete 262144-token context' "$RESULT/size-required.log"
 ```
 
-The 4K benchmark times 48 settled compact rounds after four warmup rounds for both warm-PLE
-forced decode (prefix IDs) and cold-demand forced decode (held-out code/chat IDs). It reports
-row-cache/RAM hits, physical 4 KiB O_DIRECT page requests and host gather time. The wall rate
-includes lookup, projection and publication, not sampling, prefill or Engine scheduling. C1
-also prints one settled eager round's HIP event intervals; the instrumentation and eager
-launch overhead make this attribution diagnostic, not a decomposition of graph wall time.
+`bench` uses a 4K prompt. `bench-sweep ARTIFACT TABLE PREFIX.i32 HELD_OUT.i32 LANES LENGTHS_CSV`
+uses the requested prefix lengths and a separate suffix of 52 IDs per lane and length. Both time
+48 settled compact rounds after four warmup rounds: matched warm-PLE graph/eager runs, and a
+separate cold-demand graph run. Reports include prefill time, wall decode, host gather time,
+row-cache/RAM hits, physical 4 KiB O_DIRECT pages, and eager HIP event attribution. Instrumented
+eager events are not a decomposition of graph time. `compact` also interleaves actual prefill
+quanta of a different request with B2 decode and checks the committed state against an isolated
+prefill with the same chunk cuts.
+
+Additional commands on the same private `ninfer_qwen4_decode_qual` driver:
+
+- `retrieval ARTIFACT TABLE TOKENS.i32 OUT PREFILL_TOKENS`: prefill the named prefix through the
+  requested context (up to the native limit if it physically fits), force the answer's prefix,
+  and record target/argmax IDs and FP64-normalized logprobs at every answer position.
+- `decode-forced ARTIFACT TABLE TOKENS.i32 OUT SEQUENCES`: split the named stream into equal rows,
+  prefill the first token then force each prefix through ordinary decode. Write full-domain
+  FP32 log-softmax rows `logprobs.f32` and JSON shape/expected/argmax metadata. The existing
+  `teacher` mode remains the faster focused graph/eager/prefill correctness comparison.
+- `lanes-trace ARTIFACT TABLE TOKENS.i32 STEM C PROMPT ROUNDS RESIDENT_EXPERT_MiB`: force the
+  cold tail via a private residency cap and record ordinary target routes through the same
+  profiler. Inputs are C consecutive prompts, then C consecutive forced-anchor runs.
+- `lanes-time BUNDLE TABLE TOKENS.i32 OUT C PROMPT ROUNDS WARMUP K fixed|published TEMPERATURE SEED`:
+  run settled fixed-K batches with one commit and teacher-forced anchors (`fixed`) or publish
+  every licensed token and continue from its output (`published`). Inputs are C consecutive
+  prompts plus the C forced-anchor runs in fixed mode. Report wall/verify milliseconds per round,
+  PLE attribution, steady publication and FNV-1a digests over defined packet slots/lengths and
+  each device token-count column. Validate those columns against actual publication.
 
 Sizing reports availability around graph upload, expert placement, and first use. Auto keeps
 all routed experts in VRAM and probes the adjacent physical page boundary. Explicit capacity

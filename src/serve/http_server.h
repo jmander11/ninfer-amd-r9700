@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -36,6 +37,8 @@ public:
     // Reserves the configured address before model loading. The service is attached only after its
     // Engine is ready, then listen() enters the blocking accept loop on the already-bound socket.
     bool bind();
+    // Resolves log/artifact path aliases only once bind has succeeded and startup is watched.
+    void open_request_log();
     void attach(GenerationService& service);
     bool listen();
     void stop();
@@ -91,7 +94,7 @@ private:
     ServeOptions options_;
     std::string public_model_id_;
     ResponseStore response_store_;
-    JsonlRequestLog request_jsonl_;
+    std::optional<JsonlRequestLog> request_jsonl_;
     httplib::Server server_;
     std::atomic<std::uint64_t> request_seq_{0};
     std::mutex stats_mutex_;

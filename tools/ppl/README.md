@@ -2,6 +2,31 @@
 
 Source private host settings from `.ninfer-local.env` before GPU work, and hold `flock --exclusive "$NINFER_GPU_LOCK"` through all children. Checkpoint and Python paths are explicit CLI inputs. The historical selective-source runners require `--weights /path/to/bf16` and use the Python interpreter running the command. `compare_nvfp4 prepare` additionally requires `--nvidia-repo` and `--nvidia-model`; later stages use the model recorded in its manifest. See `../../docs/maintainer/local-development.md`.
 
+## Qwen4 paired prefill gate
+
+Use the separate [BF16 Qwen4 reference](../reference/qwen4_35b_a3b/README.md) and its named
+`hf_forward` dump. The 27B corpus, value-group matrix, and terminal-selection fixtures below
+are not Qwen4 inputs. Under the GPU lock, run:
+
+```bash
+"$PY" -m tools.ppl.qwen4 --ppl-bin build-r9700/apps/ninfer-ppl \
+  --artifact "$QWEN4_ARTIFACT" --ngram-table "$QWEN4_NGRAM_TABLE" \
+  --reference "$BF16_DUMP" --sequence prose --kv-cache nvfp4 \
+  --max-mean-delta "$MEAN_NLL_MARGIN" --max-new-severe "$NEW_SEVERE_BUDGET" \
+  --out profiles/qwen4/ppl/prose-nvfp4
+```
+
+Use the Qwen4 Python 3.11 interpreter. Select both gate margins before scoring. The gate writes the
+reference IDs to the scorer, uses the reference QSA budget, and compares finite next-token NLL
+on the same rows. `--tokens N` selects a prefix and `--skip N` excludes warmup rows.
+`--kv-cache tq-k4-v3` and `--expert-prefill-activation a8` define separate candidate cells.
+A new severe position is one with reference NLL below 10 and candidate NLL at least 10.
+The gate keeps the scorer report and NLL sidecar and exits nonzero if either limit is exceeded.
+There is no Qwen4 decode scoring schedule and no upstream Qwen4-specific `tools/ppl` campaign;
+this is the AMD paired reference gate. For custom raw corpus text, `ninfer-ppl --encode --weights
+ARTIFACT --text FILE --ids OUT [--tokens N]` uses the selected artifact's exact frontend, including
+Qwen4 merge exceptions. It is host-only, requires no row table, and does not accept scoring flags.
+
 ## Exploratory dense/XAttention context comparison
 
 `tools/bench/context_ladder.py run --kind ppl` runs serial, matched-token prefill PPL at explicit context lengths, retaining aligned NLL/argmax sidecars. Its `compare` command rejects mismatched inputs, score windows, artifacts and activation/cache profiles and reports PPL/NLL changes and new severe positions. Reusable speed, PPL and trace commands are in `tools/bench/context_ladder.md`. This exploratory measurement setup does not replace the fixed BF16-source admission campaign below; never use cycled timing IDs as natural long-context quality evidence or extrapolate the retained 4K 5090 scores to longer inputs.

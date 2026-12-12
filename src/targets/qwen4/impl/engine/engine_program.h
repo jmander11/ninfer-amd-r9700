@@ -16,6 +16,7 @@ struct RequestBasePlan {
     runtime::RequestPlanSummary resources;
     runtime::ResolvedExecutionOptions execution;
     std::shared_ptr<const std::vector<std::uint64_t>> hashes;
+
     [[nodiscard]] const auto& summary() const noexcept { return resources; }
 };
 
@@ -25,7 +26,7 @@ struct RequestPlan : RequestBasePlan {
 
     [[nodiscard]] bool captures_rollback() const noexcept {
         return hashes && execution.cache_write && resources.reusable_prompt_tokens != 0 &&
-            resources.reusable_prompt_tokens < resources.prompt_tokens;
+               resources.reusable_prompt_tokens < resources.prompt_tokens;
     }
 };
 
@@ -39,20 +40,22 @@ public:
     static constexpr bool exact_continuation_admission = true;
     EngineProgram(DeviceContext&, const ModelView&, const ExpertRecordSource&,
                   const NgramHashConstants&, const std::filesystem::path&, ProgramOptions,
-                  std::size_t dense_device_bytes, const artifact::LoadProgress*, DiskArtifactIdentity);
+                  std::size_t dense_device_bytes, const artifact::LoadProgress*,
+                  DiskArtifactIdentity);
     ~EngineProgram();
 
     [[nodiscard]] RequestBasePlan plan_request_base(const qwen3::PreparedPrompt&,
-                                      const runtime::ResolvedExecutionOptions&) const;
+                                                    const runtime::ResolvedExecutionOptions&) const;
     [[nodiscard]] RequestPlan plan_request_for_lane(std::uint32_t, const qwen3::PreparedPrompt&,
-                                                     const RequestBasePlan&) const;
+                                                    const RequestBasePlan&) const;
     [[nodiscard]] runtime::AdmissionResources admission_capacity() const;
     [[nodiscard]] bool can_admit_lane(std::uint32_t, const RequestPlan&) const;
-    [[nodiscard]] bool can_admit_lane_after_retained_eviction(std::uint32_t, const RequestPlan&) const;
+    [[nodiscard]] bool can_admit_lane_after_retained_eviction(std::uint32_t,
+                                                              const RequestPlan&) const;
     [[nodiscard]] bool can_admit_lane_after_releasing(std::uint32_t, const RequestPlan&,
                                                       std::span<const std::uint32_t>) const;
     [[nodiscard]] bool kv_fits_after_releasing(std::uint32_t, const runtime::AdmissionResources&,
-                                                std::span<const std::uint32_t>) const;
+                                               std::span<const std::uint32_t>) const;
     [[nodiscard]] bool has_retained_lane(std::uint32_t) const noexcept;
     [[nodiscard]] bool retained_lane_cache_writable(std::uint32_t) const noexcept;
     [[nodiscard]] bool retained_lane_precedes(std::uint32_t, std::uint32_t) const noexcept;
@@ -62,14 +65,17 @@ public:
     void evict_retained_lane(std::uint32_t);
     void retire_lane(std::uint32_t);
     void mark_turn_closed(std::uint32_t);
-    bool copy_reusable_prompt(std::uint32_t, std::uint32_t, std::vector<TokenId>&, std::uint32_t&) const;
+    bool copy_reusable_prompt(std::uint32_t, std::uint32_t, std::vector<TokenId>&,
+                              std::uint32_t&) const;
     void fork_retained_lane(std::uint32_t destination, std::uint32_t source, const RequestPlan&);
 
-    [[nodiscard]] RequestPlan plan_ram_reuse(const qwen3::PreparedPrompt&, const RequestBasePlan&) const;
+    [[nodiscard]] RequestPlan plan_ram_reuse(const qwen3::PreparedPrompt&,
+                                             const RequestBasePlan&) const;
     [[nodiscard]] std::uint64_t kv_ram_index_version() const noexcept;
     [[nodiscard]] qwen3::detail::KvRamSnapshot kv_ram_snapshot() const noexcept;
     [[nodiscard]] qwen3::detail::KvRamCopySeconds harvest_kv_ram_copy_seconds();
-    bool capture_retained_lane(std::uint32_t, std::uint64_t*, bool, bool*, std::span<const std::uint64_t>);
+    bool capture_retained_lane(std::uint32_t, std::uint64_t*, bool, bool*,
+                               std::span<const std::uint64_t>);
     bool preserve_retained_lane(std::uint32_t, std::uint64_t&, bool, bool&);
     void retarget_plan_to_ram(RequestPlan&, std::uint64_t);
     void claim_ram_entry(std::uint64_t);
@@ -82,12 +88,13 @@ public:
     [[nodiscard]] bool kv_copies_ready() const;
     [[nodiscard]] bool kv_ram_reclaim_pending() const;
     [[nodiscard]] bool direct_spill_holds_lane(std::uint32_t) const;
-    [[nodiscard]] RequestPlan plan_disk_reuse(const qwen3::PreparedPrompt&, const RequestBasePlan&) const;
+    [[nodiscard]] RequestPlan plan_disk_reuse(const qwen3::PreparedPrompt&,
+                                              const RequestBasePlan&) const;
     [[nodiscard]] std::uint64_t kv_disk_index_version() const;
     [[nodiscard]] std::optional<qwen3::detail::KvDiskSnapshot> try_kv_disk_snapshot() const;
     [[nodiscard]] qwen3::detail::KvDiskCopySeconds harvest_kv_disk_copy_seconds();
-    bool claim_disk_entry(std::uint64_t, std::uint32_t, std::uint64_t, std::uint64_t,
-                          std::uint32_t, PrefixReusePath, std::uint64_t);
+    bool claim_disk_entry(std::uint64_t, std::uint32_t, std::uint64_t, std::uint64_t, std::uint32_t,
+                          PrefixReusePath, std::uint64_t);
     void release_disk_entry(std::uint64_t);
     void consume_disk_entry(std::uint64_t);
     void invalidate_disk_entry(std::uint64_t);
@@ -108,11 +115,16 @@ public:
     void synchronize_all();
     void shutdown_kv_tiers(const LoadProgress&);
     [[nodiscard]] bool copy_hold_cancel_settled() const;
+
     [[nodiscard]] static constexpr std::uint32_t mixed_forward() noexcept { return 0; }
+
     [[nodiscard]] bool chunked_execution_enabled() const noexcept;
-    [[nodiscard]] runtime::AdmissionResources completion_resources(const RequestBasePlan&, std::uint32_t prompt_bound) const;
-    [[nodiscard]] runtime::ExecutionWindow plan_window(std::uint32_t lane, std::uint32_t output_tokens) const;
-    [[nodiscard]] runtime::ExecutionWindow plan_suspended_window(std::uint64_t owner, std::uint32_t output_tokens) const;
+    [[nodiscard]] runtime::AdmissionResources
+    completion_resources(const RequestBasePlan&, std::uint32_t prompt_bound) const;
+    [[nodiscard]] runtime::ExecutionWindow plan_window(std::uint32_t lane,
+                                                       std::uint32_t output_tokens) const;
+    [[nodiscard]] runtime::ExecutionWindow plan_suspended_window(std::uint64_t owner,
+                                                                 std::uint32_t output_tokens) const;
     bool shrink_window(std::uint32_t lane, const runtime::ExecutionWindow&);
     bool grant_window(std::uint32_t lane, const runtime::ExecutionWindow&);
     bool reserve_suspension_credit(std::uint64_t owner, std::size_t bytes);
@@ -126,16 +138,23 @@ public:
     void discard_suspended(std::uint64_t owner);
 
     runtime::PrefillStepResult start_prefill_lane(std::uint32_t, qwen3::PreparedPrompt&&,
-        RequestPlan&&, runtime::TransientRegion, qwen3::OutputSession*, bool);
+                                                  RequestPlan&&, runtime::TransientRegion,
+                                                  qwen3::OutputSession*, bool,
+                                                  std::uint64_t request_id = 0);
+    void trace_request_outcome(std::uint64_t request, std::optional<FinishReason>,
+                               std::size_t generated) noexcept;
     runtime::PrefillStepResult advance_prefill_lane(std::uint32_t, bool);
     void resolve_prefill_lane(std::uint32_t, bool terminal);
     runtime::BatchedGeneratedRound decode_batch(std::span<const std::uint32_t>,
                                                 std::span<const runtime::RoundBudget>);
     void resolve_pending_batch(std::span<const std::uint32_t>, std::span<const std::uint32_t>,
-        std::span<const std::uint8_t>, std::span<const std::uint8_t>, std::span<const std::uint8_t>);
+                               std::span<const std::uint8_t>, std::span<const std::uint8_t>,
+                               std::span<const std::uint8_t>);
     void abort_lane(std::uint32_t) noexcept;
     void set_suppressed_tokens_lane(std::uint32_t, std::span<const TokenId>);
+
     void clear_suppressed_tokens_lane(std::uint32_t lane) { set_suppressed_tokens_lane(lane, {}); }
+
     void set_typical_cycle_reasoning_lane(std::uint32_t, bool);
     [[nodiscard]] GenerationTimings generation_timings_lane(std::uint32_t) const;
     [[nodiscard]] SpeculativeStats speculative_stats_lane(std::uint32_t) const;
@@ -147,6 +166,7 @@ public:
     [[nodiscard]] MemorySummary memory_summary() const;
     [[nodiscard]] runtime::KvCapacityResolution capacity_resolution(KvCapacityMode) const;
     [[nodiscard]] runtime::KvGpuSnapshot kv_gpu_snapshot() const;
+
     void reset_memory_peaks() noexcept {}
 
 private:

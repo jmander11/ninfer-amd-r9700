@@ -96,6 +96,23 @@ Each row is one session-sized implementation unit (aim **≤3k changed lines**, 
 | **S14 product and tools:** `src/product/startup_options.*`, `apps/{cli,serve,ppl}`, `src/serve`, `tools/reference/qwen4_35b_a3b` and `tools/parity/qwen4`; split CLI/serve switch from scorer/reference/bench tools. | `--help`, base/companion auto vs explicit fixed/disabled, negative target/codec/flag cases, scored tokens and CLI/serve real requests; OpenAI Chat/Responses and Anthropic schema + streaming tools/JSON constraints/reasoning budgets/logprobs where supported. Parity tool modes and Engine lanes-bench with named local inputs; adapt `tools/bench/run_niah_check.py` / `tools/ppl` gates, not 27B-specific fixture assumptions. | Host options/schemas no; smoke yes |
 | **S15 final quality, perf, docs:** README, CLI/serve/performance and maintainer artifact/layout/KV/architecture/ownership authorities, qualification reports under `profiles/`. Split qualification and each evidence-led optimization as needed. | Gates below; publish only measured AMD capacity/speed/quality. Record Qwen4 source dispositions in `upstream-sync.md`; don't advance baseline for a partial sync. Update active instructions to allow the second identity only after gates; retire this temporary plan after delivery. | Yes for gates; docs no |
 
+### S14 upstream option dispositions
+
+- AMD profile defaults are **A16** expert prefill, **2048**-token chunks, and an **explicit** CLI
+  pool covering one context and at least a page per lane. Upstream defaults to A8, 4096, and an
+  automatic CLI pool. These are not missing routes: match activation, chunk, codec, pool, QSA
+  budget and sampling explicitly for parity. Serve defaults to automatic pool sizing.
+- Use `--kv-cache nvfp4` in place of `--kv-dtype nvfp4`; exclude BF16 growing KV. HIP graph
+  controls replace CUDA graph controls where supported; Qwen4 product decode requires graphs.
+- No `--sage`, `--keep-frac`, `--xattn-tau`, scorer `--s3-tma`, serve
+  `--mixed-forward-min-tokens`, `--expert-helper-pci`, or `--expert-residency` with its `gate`,
+  `gen5-rate`, `half-life`, `hysteresis`, and `x4-rate` knobs. No helper or expert-cache policy
+  instrumentation. The AMD diagnostics measure residency, routing, decode/verify and
+  publication directly; no NVIDIA memory constants or CUDA profiler hooks.
+- Upstream `tools/ppl` has no Qwen4 campaign. AMD scores the named BF16-source Qwen4 panels.
+  Anthropic caller stop strings are honored but the matched string is not echoed (`stop_sequence`
+  remains null), as in upstream and on 27B.
+
 ### Final admission evidence
 
 - **Quality:** independent BF16 checkpoint reference (HF layer-streamed `hf_forward.py`, FP32/natural BF16 as appropriate), matching tokens, layer residual and final logit panels; paired NLL/PPL, KL/top-1 and severe outliers on fixed prose/code/chat panels with predeclared margins vs BF16 and the same upstream RTN artifact when a frozen comparison is available. Upstream §9.16 reports mean KL ~0.047 and ~90% top-1 for its panels; reproduce comparable panels, not those values by fiat. Separate weight vs K/V error where material (independent reference executable only). Qualify NIAH at spread positions through 32K/128K/262K and largest advertised feasible context (include long block-selection and multi-needle cases); several QSA budgets on both codecs. Check exact known tokens on decisive fixtures and greedy equivalence where the same represented path is supposed to be exact (K0/fixed/adaptive, tier/cold, graph/eager, cancelled reuse); FP arithmetic across profiles gets tolerance and behavioral gates, not blanket bitwise BF16-source equality.

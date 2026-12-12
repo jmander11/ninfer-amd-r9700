@@ -1,4 +1,6 @@
 #include "product/load_progress/load_progress.h"
+#include "product/startup_options.h"
+#include "targets/startup.h"
 #include "serve/console_log.h"
 #include "serve/generation_service.h"
 #include "serve/http_server.h"
@@ -14,6 +16,7 @@
 #include <iomanip>
 #include <iostream>
 #include <sstream>
+#include <string_view>
 #include <utility>
 
 namespace {
@@ -42,7 +45,8 @@ std::string format_bytes(std::size_t bytes) {
 
 int main(int argc, char** argv) {
     try {
-        const ninfer::serve::ServeOptions options = ninfer::serve::parse_serve_options(argc, argv);
+        auto parsed         = ninfer::serve::parse_serve_options(argc, argv);
+        const auto& options = parsed.options;
         if (options.help_requested) {
             std::cout << ninfer::serve::serve_usage_text(argv[0]);
             return 0;
@@ -76,13 +80,23 @@ int main(int argc, char** argv) {
                                                             std::move(load_progress_options));
         const auto load_start = Clock::now();
         ninfer::serve::StartupWatchdog startup;
+        startup.progress("request log", 0);
+        server.open_request_log();
+        startup.progress("artifact inspection", 0);
+        ninfer::targets::TargetStartup artifact(options.artifact_path);
+        const auto target = artifact.kind();
+        parsed.resolve(target, artifact.has_qwen4_dflash_companion());
+        ninfer::product::validate_startup_artifact(artifact, options);
         const auto rendered_progress = load_progress.callback();
         ninfer::LoadProgress guarded_progress{
             .callback = [&](std::string_view phase, std::uint64_t done, std::uint64_t total) {
                 startup.progress(phase, done);
                 rendered_progress.callback(phase, done, total);
             }};
-        ninfer::serve::GenerationService service(options, std::move(guarded_progress));
+        ninfer::EngineOptions engine_options = options;
+        engine_options.load_progress         = std::move(guarded_progress);
+        ninfer::serve::GenerationService service(
+            options, std::move(artifact).start(std::move(engine_options)));
         server.attach(service);
         std::ostringstream loaded;
         loaded << "model loaded in "
@@ -108,13 +122,21 @@ int main(int argc, char** argv) {
                  << " ckpt-heads=" << memory.checkpoint_image_pool_heads
                  << " kv-ram=" << ninfer::serve::format_kv_ram_occupancy(memory)
                  << " kv-disk=" << ninfer::serve::format_kv_disk_occupancy(memory);
+        if (target == ninfer::targets::TargetKind::Qwen4_35B_A3B) {
+            capacity << " full-context-lanes=" << memory.full_context_lanes
+                     << " resident-experts=" << format_bytes(memory.resident_expert_bytes)
+                     << " mapped-host-experts=" << format_bytes(memory.mapped_host_expert_bytes);
+        }
         ninfer::serve::write_console_log(ninfer::serve::ConsoleLogLevel::Info, capacity.str());
-        const std::uint32_t forward = service.options().mixed_forward.value_or(0);
-        ninfer::serve::write_console_log(ninfer::serve::ConsoleLogLevel::Info,
-                                         "Mixed forward " +
-                                             (forward == 0 ? std::string("off (prefill-first)")
-                                                           : std::to_string(forward) + " columns") +
-                                             (options.mixed_forward ? " (explicit)" : " (auto)"));
+        if (target == ninfer::targets::TargetKind::Qwen3_8_27B) {
+            const std::uint32_t forward = service.options().mixed_forward.value_or(0);
+            ninfer::serve::write_console_log(
+                ninfer::serve::ConsoleLogLevel::Info,
+                "Mixed forward " +
+                    (forward == 0 ? std::string("off (prefill-first)")
+                                  : std::to_string(forward) + " columns") +
+                    (options.mixed_forward ? " (explicit)" : " (auto)"));
+        }
 
         ninfer::serve::write_console_log(ninfer::serve::ConsoleLogLevel::Info, "warming up...");
         startup.begin_warmup();

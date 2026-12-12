@@ -231,9 +231,13 @@ void validate_registered_tokenizer(const fi::Tokenizer& tokenizer, bool qwen4) {
     }
     if (qwen4) {
         constexpr std::array<std::pair<std::string_view, TokenId>, 7> controls{{
-            {"<|endoftext|>", 248044}, {"<|im_start|>", 248045}, {"<|im_end|>", 248046},
-            {"<tool_call>", fi::kQwen4ToolOpenId}, {"</tool_call>", fi::kQwen4ToolCloseId},
-            {"<think>", fi::kQwen4ThinkOpenId}, {"</think>", fi::kQwen4ThinkCloseId},
+            {"<|endoftext|>", 248044},
+            {"<|im_start|>", 248045},
+            {"<|im_end|>", 248046},
+            {"<tool_call>", fi::kQwen4ToolOpenId},
+            {"</tool_call>", fi::kQwen4ToolCloseId},
+            {"<think>", fi::kQwen4ThinkOpenId},
+            {"</think>", fi::kQwen4ThinkCloseId},
         }};
         for (const auto& [text, id] : controls) {
             if (tokenizer.encode(text) != std::vector<int>{id} || !tokenizer.is_special_token(id)) {
@@ -764,9 +768,10 @@ void feed_channel(DecoderState& state, OutputChannel channel, std::string_view t
             if (!stop_match_precedes(committed_tokens, byte_cut, order, *best_match)) { continue; }
 
             PublishedOutput candidate = emitted;
-            const auto visible_end = found + (stop.include_in_output ? stop.text.size() : 0);
-            append_stop_checked_bytes(candidate, channel, std::string_view(combined).substr(0, visible_end),
-                                       combined_start, byte_cut, state);
+            const auto visible_end    = found + (stop.include_in_output ? stop.text.size() : 0);
+            append_stop_checked_bytes(candidate, channel,
+                                      std::string_view(combined).substr(0, visible_end),
+                                      combined_start, byte_cut, state);
             *best_match = StopMatch{.found             = true,
                                     .committed_tokens  = committed_tokens,
                                     .byte_cut          = byte_cut,
@@ -776,9 +781,9 @@ void feed_channel(DecoderState& state, OutputChannel channel, std::string_view t
     }
 
     const std::size_t hold = stop_hold_size(combined, channel, policy);
-    const auto safe = combined.size() - hold;
+    const auto safe        = combined.size() - hold;
     append_stop_checked_bytes(emitted, channel, std::string_view(combined).substr(0, safe),
-                               combined_start, combined_start + safe, state);
+                              combined_start, combined_start + safe, state);
     retire_tool_boundaries(state, channel, combined_start + safe);
     state.stop_pending[channel_index(channel)] = combined.substr(safe);
     state.decoded_bytes += text.size();
@@ -788,7 +793,7 @@ void close_channel(DecoderState& state, OutputChannel channel, PublishedOutput& 
     std::string& pending = state.stop_pending[channel_index(channel)];
     if (channel == OutputChannel::Content && !state.pending_tool_boundaries.empty()) {
         append_stop_checked_bytes(emitted, channel, pending, state.decoded_bytes - pending.size(),
-                                   state.decoded_bytes, state);
+                                  state.decoded_bytes, state);
         state.pending_tool_boundaries.clear();
     } else {
         append_delta(emitted, channel, std::move(pending));
@@ -854,8 +859,8 @@ void feed_token_bytes(DecoderState& state, TokenId token, std::string_view bytes
                       const StopPolicy& policy, PublishedOutput& emitted,
                       std::uint32_t committed_tokens, StopMatch* best_match,
                       bool tool_output_enabled) {
-    const bool think_close = state.native_framing && state.in_reasoning &&
-                             token == fi::kQwen4ThinkCloseId;
+    const bool think_close =
+        state.native_framing && state.in_reasoning && token == fi::kQwen4ThinkCloseId;
     const bool tool_boundary = state.native_tools && !state.in_reasoning &&
                                (token == fi::kQwen4ToolOpenId || token == fi::kQwen4ToolCloseId);
     if (think_close || tool_boundary) {
@@ -868,13 +873,13 @@ void feed_token_bytes(DecoderState& state, TokenId token, std::string_view bytes
             close_channel(state, OutputChannel::Reasoning, emitted);
             state.in_reasoning = false;
         } else {
-            state.in_tool_call = token == fi::kQwen4ToolOpenId;
+            state.in_tool_call               = token == fi::kQwen4ToolOpenId;
             state.has_non_whitespace_content = true;
-            state.strip_content_leading = false;
-            const auto delimiter = state.in_tool_call ? kToolOpen : kToolClose;
-            state.pending_tool_boundaries.push_back({
-                state.decoded_bytes, state.decoded_bytes + delimiter.size(),
-                state.in_tool_call ? ToolCallDeltaKind::Start : ToolCallDeltaKind::Completed});
+            state.strip_content_leading      = false;
+            const auto delimiter             = state.in_tool_call ? kToolOpen : kToolClose;
+            state.pending_tool_boundaries.push_back(
+                {state.decoded_bytes, state.decoded_bytes + delimiter.size(),
+                 state.in_tool_call ? ToolCallDeltaKind::Start : ToolCallDeltaKind::Completed});
             feed_channel(state, OutputChannel::Content, delimiter, policy, emitted,
                          committed_tokens, best_match);
         }
@@ -976,7 +981,9 @@ public:
           token_grammar(tokenizer, qwen4),
           processor(qwen4 ? fi::ProcessorOptions{} : processor_options(resources)),
           vision_enabled(vision_enabled_) {
-        if (qwen4 && vision_enabled) { throw std::invalid_argument("Qwen4 does not support Vision"); }
+        if (qwen4 && vision_enabled) {
+            throw std::invalid_argument("Qwen4 does not support Vision");
+        }
         if (registered_checkpoint) { validate_registered_tokenizer(*tokenizer, qwen4); }
         const auto closing = tokenizer->encode(kThinkClose);
         if (closing.size() != 1 || tokenizer->decode_token_bytes(closing.front()) != kThinkClose) {
@@ -1101,7 +1108,8 @@ public:
             raw_frozen         = found != std::string_view::npos;
         }
 
-        void filter_native(PublishedOutput& output, const TokenGrammarData& grammar, bool terminal) {
+        void filter_native(PublishedOutput& output, const TokenGrammarData& grammar,
+                           bool terminal) {
             PublishedOutput visible;
             for (auto& delta : output) {
                 if (!delta.tool_call) {
@@ -1114,10 +1122,11 @@ public:
                 }
                 if (delta.tool_call->kind == ToolCallDeltaKind::Start) {
                     selected_tool = true;
-                    pending = kToolOpen;
+                    pending       = kToolOpen;
                 } else {
                     if (pending.empty()) {
-                        throw std::logic_error("Qwen4 grammar accepted a tool close without an opener");
+                        throw std::logic_error(
+                            "Qwen4 grammar accepted a tool close without an opener");
                     }
                     pending += kToolClose;
                     auto call = grammar.decode_call(pending);
@@ -1138,7 +1147,10 @@ public:
         }
 
         void filter(PublishedOutput& output, const TokenGrammarData& grammar, bool terminal) {
-            if (grammar.qwen4) { filter_native(output, grammar, terminal); return; }
+            if (grammar.qwen4) {
+                filter_native(output, grammar, terminal);
+                return;
+            }
             PublishedOutput visible;
             for (auto& delta : output) {
                 if (delta.channel == OutputChannel::Reasoning) {
@@ -1249,7 +1261,7 @@ public:
           tool_output_enabled(tool_output_enabled_), reasoning_end_token(reasoning_end_token_) {
         state.reasoning_limit.budget_tokens = output.thinking_token_budget.value_or(0);
         state.in_reasoning                  = starts_in_reasoning && !output.raw;
-        state.native_framing = qwen4 && !output.raw;
+        state.native_framing                = qwen4 && !output.raw;
         state.native_tools = state.native_framing && grammar && !grammar->definitions.empty();
         state.require_initial_content = !output.raw && (state.in_reasoning || tool_output_enabled);
         grammar_data                  = std::move(grammar);
@@ -1487,8 +1499,8 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
         }
         charge_reasoning_token(impl_->preview_state, bytes, token == impl_->reasoning_end_token,
                                stop_token);
-        feed_token_bytes(impl_->preview_state, token, bytes, impl_->policy, impl_->preview_output, count,
-                         &match, impl_->tool_output_enabled);
+        feed_token_bytes(impl_->preview_state, token, bytes, impl_->policy, impl_->preview_output,
+                         count, &match, impl_->tool_output_enabled);
         // A budget replacement needs semantic answer evidence, not diagnostic EOS bytes.
         if (model_stop && stop_token && impl_->preview_state.reasoning_limit.budget_tokens != 0) {
             impl_->preview_state.has_non_whitespace_content = had_content;
@@ -2058,6 +2070,10 @@ PreparedPrompt Frontend::prepare(PromptInput input) const {
         impl_->chat_template.render(messages, render_options(options));
     fi::EncodedChat encoded = fi::encode_rendered_chat(*impl_->tokenizer, rendered);
     return finish(make_text_prompt_data(std::move(encoded), options, tool_output_enabled, start));
+}
+
+std::vector<TokenId> Frontend::encode_text(std::string_view text) const {
+    return impl_->tokenizer->encode(text);
 }
 
 std::uint32_t Frontend::count_tokens(PromptInput input) const {

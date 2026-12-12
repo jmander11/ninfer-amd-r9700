@@ -1,4 +1,5 @@
 #include "targets/qwen4/impl/runtime/program.h"
+#include "targets/qwen4/impl/runtime/expert_route_profile.h"
 
 #include "core/device.h"
 #include "core/startup_phase.h"
@@ -24,11 +25,11 @@ int verify_width(const ProgramOptions& o) {
 }
 
 int chunk_limit(const ProgramOptions& o) {
-    if (o.context_tokens < 1 || o.context_tokens > kMaxContext ||
-        o.prefill_chunk < 1 || o.prefill_chunk > kMaxPrefillChunk ||
-        o.lanes < 1 || o.lanes > kMaxLanes ||
+    if (o.context_tokens < 1 || o.context_tokens > kMaxContext || o.prefill_chunk < 1 ||
+        o.prefill_chunk > kMaxPrefillChunk || o.lanes < 1 || o.lanes > kMaxLanes ||
         (o.codec != KvCacheFormat::Nvfp4 && o.codec != KvCacheFormat::TqK4V3))
-        throw std::invalid_argument("Qwen4: invalid context, prefill chunk, concurrency or KV codec");
+        throw std::invalid_argument(
+            "Qwen4: invalid context, prefill chunk, concurrency or KV codec");
     if (o.prefill_activation != ops::MoeActivationProfile::A16 &&
         o.prefill_activation != ops::MoeActivationProfile::A8)
         throw std::invalid_argument("Qwen4: invalid expert prefill activation");
@@ -36,12 +37,13 @@ int chunk_limit(const ProgramOptions& o) {
         throw std::invalid_argument("Qwen4: an expert cap requires explicit KV capacity");
     if (o.kv_capacity_tokens) {
         const auto max_pages = pages_for_tokens(o.context_tokens) * o.lanes;
-        const auto min_pages = std::max(pages_for_tokens(o.context_tokens),
-                                        static_cast<std::uint32_t>(o.lanes));
+        const auto min_pages =
+            std::max(pages_for_tokens(o.context_tokens), static_cast<std::uint32_t>(o.lanes));
         if (*o.kv_capacity_tokens < o.context_tokens ||
             *o.kv_capacity_tokens > static_cast<int>(max_pages * kPagedKVPageSize) ||
             pages_for_tokens(*o.kv_capacity_tokens) < min_pages)
-            throw std::invalid_argument("Qwen4: explicit KV pool must cover one context and one page per lane, up to C x rounded context");
+            throw std::invalid_argument("Qwen4: explicit KV pool must cover one context and one "
+                                        "page per lane, up to C x rounded context");
     }
     return std::min(o.prefill_chunk, o.context_tokens);
 }
@@ -52,16 +54,19 @@ std::uint32_t fit_pages(const ProgramOptions& o, std::size_t budget) {
     auto lo = one, hi = one * o.lanes + 1;
     while (hi - lo > 1) {
         const auto mid = lo + (hi - lo) / 2;
-        if (qsa_pool_bytes(o.context_tokens, o.codec, o.lanes, mid) <= budget) lo = mid;
-        else hi = mid;
+        if (qsa_pool_bytes(o.context_tokens, o.codec, o.lanes, mid) <= budget)
+            lo = mid;
+        else
+            hi = mid;
     }
     return lo;
 }
 
 std::size_t subtract_floor(std::size_t lhs, std::size_t rhs) { return lhs > rhs ? lhs - rhs : 0; }
 
-constexpr std::size_t kMiB = 1U << 20;
+constexpr std::size_t kMiB            = 1U << 20;
 constexpr std::size_t kAllocationUnit = 2 * kMiB;
+
 std::size_t round_allocation(std::size_t bytes) {
     return (bytes + kAllocationUnit - 1) / kAllocationUnit * kAllocationUnit;
 }
@@ -72,30 +77,33 @@ StartupMemoryPlan plan_startup(const ProgramOptions& o, std::size_t continuation
     p.driver_allowance_bytes = 16 * kMiB;
     if (o.sampler_enabled) {
         const auto per_lane = kTokenDomain * sizeof(std::int32_t) +
-            (kTokenDomain + 31) / 32 * sizeof(std::uint32_t) + sizeof(ops::SamplingConfig) +
-            4 * sizeof(std::int32_t); // positions, output, status and alignment
-        p.sampler_bytes = round_allocation(o.lanes * per_lane +
-            ops::sampling_workspace_capacity_bytes(kTokenDomain, 1, o.lanes));
+                              (kTokenDomain + 31) / 32 * sizeof(std::uint32_t) +
+                              sizeof(ops::SamplingConfig) +
+                              4 * sizeof(std::int32_t); // positions, output, status and alignment
+        p.sampler_bytes     = round_allocation(
+            o.lanes * per_lane + ops::sampling_workspace_capacity_bytes(kTokenDomain, 1, o.lanes));
     }
     if (o.reserve_kv_ram_bytes) {
         // Budget one region's GPU page tables (4 KiB base pages, 8-byte PTEs) and mapping overhead.
         // Pinned RAM is allocated by the Engine after this budgeted Program startup.
-        p.ram_registration_bytes = round_allocation((o.reserve_kv_ram_bytes / 4096 + 1) * 8) + 4 * kMiB;
+        p.ram_registration_bytes =
+            round_allocation((o.reserve_kv_ram_bytes / 4096 + 1) * 8) + 4 * kMiB;
         p.tier_host_bytes = o.reserve_kv_ram_bytes;
     }
     if (o.disk_capacity) {
         LayoutBuilder layout;
-        const auto qsa = plan_qsa_cache(layout, o.codec, kPagedKVPageSize, 1, 1);
-        const auto page_bytes = qsa.storage.payload_bytes();
+        const auto qsa              = plan_qsa_cache(layout, o.codec, kPagedKVPageSize, 1, 1);
+        const auto page_bytes       = qsa.storage.payload_bytes();
         constexpr std::size_t slots = 2 * 16; // two pages per reader, as in 27B
         p.disk_staging_bytes = round_allocation(slots * page_bytes) + kAllocationUnit +
                                round_allocation(continuation_bytes); // immutable direct-spill state
-        const auto align_io = [](std::size_t n) { return (n + 4095) / 4096 * 4096; };
+        const auto align_io  = [](std::size_t n) { return (n + 4095) / 4096 * 4096; };
         // Restore window, four-page direct spill, and two restore/three spill state images.
         const auto io_bytes = slots * align_io(page_bytes + 16) + 4 * page_bytes +
                               5 * align_io(continuation_bytes + ContinuationHeader::kStorageBytes);
         p.ram_registration_bytes += round_allocation((io_bytes / 4096 + 1) * 8) + 4 * kMiB;
-        if (p.tier_host_bytes > SIZE_MAX - io_bytes) throw std::overflow_error("Qwen4 tier byte budget");
+        if (p.tier_host_bytes > SIZE_MAX - io_bytes)
+            throw std::overflow_error("Qwen4 tier byte budget");
         p.tier_host_bytes += io_bytes;
         p.driver_allowance_bytes += kAllocationUnit; // disk scatter residency
     }
@@ -105,8 +113,7 @@ StartupMemoryPlan plan_startup(const ProgramOptions& o, std::size_t continuation
 } // namespace
 
 std::size_t StartupMemoryPlan::device_reservation_bytes() const {
-    return sampler_bytes +
-           ram_registration_bytes + disk_staging_bytes + driver_allowance_bytes;
+    return sampler_bytes + ram_registration_bytes + disk_staging_bytes + driver_allowance_bytes;
 }
 
 Program::Program(DeviceContext& device, const ModelView& model, const ExpertRecordSource& records,
@@ -119,38 +126,46 @@ Program::Program(DeviceContext& device, const ModelView& model, const ExpertReco
 
 Program::Program(DeviceContext& device, const ModelView& model, const ExpertRecordSource& records,
                  const NgramHashConstants& ngram, const std::filesystem::path& ngram_path,
-                 ProgramOptions o, const artifact::LoadProgress* progress,
-                 StateLayout state_layout, ForwardLayout forward_layout)
+                 ProgramOptions o, const artifact::LoadProgress* progress, StateLayout state_layout,
+                 ForwardLayout forward_layout)
     : chunk_(chunk_limit(o)), experts_(device), table_({.path = ngram_path}, ngram),
-      feeder_(table_, chunk_, o.lanes, verify_width(o)), state_(o.context_tokens, o.lanes, device.stream, state_layout),
+      feeder_(table_, chunk_, o.lanes, verify_width(o)),
+      state_(o.context_tokens, o.lanes, device.stream, state_layout),
       forward_(model, experts_, state_, feeder_, chunk_, o.prefill_activation, o.select_budget,
                forward_layout, o.draft_tokens, !o.speculation_log.empty(), !o.draft_temperature,
                o.adaptive_draft),
       continuation_(state_.gdn_.conv_host_image_bytes(), state_.gdn_.recurrent_host_image_bytes(),
                     o.draft_tokens.value_or(0) > 0),
       continuation_binding_(next_continuation_binding()),
-      checkpoints_(o.retain_prefixes ? DeviceBuffer(2 * o.lanes * continuation_.bytes) : DeviceBuffer{}),
+      checkpoints_(o.retain_prefixes ? DeviceBuffer(2 * o.lanes * continuation_.bytes)
+                                     : DeviceBuffer{}),
       draft_ceiling_(o.draft_tokens.value_or(0)), adaptive_draft_(o.adaptive_draft) {
-    if (adaptive_draft_ || !o.speculation_log.empty()) round_timer_.emplace(device);
+    if (!o.expert_route_profile.empty()) {
+        forward_.route_profile_ = std::make_unique<ExpertRouteProfile>(o.expert_route_profile);
+    }
+    if (adaptive_draft_ || o.measure_round_device || !o.speculation_log.empty())
+        round_timer_.emplace(device);
     if (o.headroom_bytes >= device.total_vram())
         throw std::invalid_argument("Qwen4: requested device headroom exceeds VRAM");
-    memory_.startup = plan_startup(o, continuation_.bytes);
-    memory_.startup.dflash_state_bytes = forward_.dflash_state_bytes();
+    memory_.startup                        = plan_startup(o, continuation_.bytes);
+    memory_.startup.dflash_state_bytes     = forward_.dflash_state_bytes();
     memory_.startup.dflash_workspace_bytes = forward_.dflash_workspace_bytes();
-    const auto reserve = o.headroom_bytes + memory_.startup.device_reservation_bytes();
+    const auto reserve    = o.headroom_bytes + memory_.startup.device_reservation_bytes();
     const auto ngram_peak = o.ngram_ram_bytes ? table_.resident_peak_bytes(o.ngram_ram_bytes) : 0;
     if (ngram_peak > SIZE_MAX - memory_.startup.tier_host_bytes)
         throw std::overflow_error("Qwen4 joint host byte budget");
     ResidentExpertOptions expert_options{.reserved_vram_bytes = reserve,
-        .future_host_bytes = ngram_peak + memory_.startup.tier_host_bytes,
-        .future_pinned_bytes = memory_.startup.tier_host_bytes};
+                                         .future_host_bytes =
+                                             ngram_peak + memory_.startup.tier_host_bytes,
+                                         .future_pinned_bytes = memory_.startup.tier_host_bytes};
     memory_.context_tokens = o.context_tokens;
     memory_.headroom_bytes = o.headroom_bytes;
-    memory_.state_bytes = state_layout.bytes + memory_.startup.dflash_state_bytes + checkpoints_.size();
+    memory_.state_bytes =
+        state_layout.bytes + memory_.startup.dflash_state_bytes + checkpoints_.size();
     memory_.forward_bytes = forward_layout.bytes + memory_.startup.dflash_workspace_bytes;
     const auto lane_pages = pages_for_tokens(o.context_tokens);
-    const auto min_pages = std::max(lane_pages, static_cast<std::uint32_t>(o.lanes));
-    const auto max_pages = lane_pages * o.lanes;
+    const auto min_pages  = std::max(lane_pages, static_cast<std::uint32_t>(o.lanes));
+    const auto max_pages  = lane_pages * o.lanes;
     const auto pool_bytes = [&](std::uint32_t pages) {
         return qsa_pool_bytes(o.context_tokens, o.codec, o.lanes, pages);
     };
@@ -179,27 +194,28 @@ Program::Program(DeviceContext& device, const ModelView& model, const ExpertReco
     };
     const auto fail_context = [&] {
         throw AutomaticCapacityError("Qwen4 automatic KV capacity cannot fit one complete " +
-                                 std::to_string(o.context_tokens) + "-token context with " +
-                                 std::to_string(o.headroom_bytes) + " bytes of headroom and all "
-                                 "routed experts resident; lower context/concurrency/chunk or "
-                                 "set explicit KV capacity");
+                                     std::to_string(o.context_tokens) + "-token context with " +
+                                     std::to_string(o.headroom_bytes) +
+                                     " bytes of headroom and all "
+                                     "routed experts resident; lower context/concurrency/chunk or "
+                                     "set explicit KV capacity");
     };
     ResidentExpertPlan placement;
     if (o.kv_capacity_tokens) {
         memory_.pages = pages_for_tokens(*o.kv_capacity_tokens);
         capture(memory_.pages);
-        expert_options.policy = ExpertTailPolicy::AllowMappedTail;
+        expert_options.policy               = ExpertTailPolicy::AllowMappedTail;
         expert_options.diagnostic_cap_bytes = o.diagnostic_expert_cap_bytes;
-        placement = experts_.place(records, expert_options, progress);
+        placement                           = experts_.place(records, expert_options, progress);
     } else {
         // All nonpool allocations, including the full expert slab, precede the actual solve.
         // Expert upload slots are transient; do not subtract them from the steady KV budget.
         if (subtract_floor(device.available_vram(), reserve) < kExpertBankBytes) fail_context();
-        placement = experts_.place(records, expert_options, progress);
+        placement         = experts_.place(records, expert_options, progress);
         std::uint32_t fit = min_pages - 1, over = max_pages + 1;
-        auto before_pool = device.available_vram();
+        auto before_pool    = device.available_vram();
         const auto estimate = fit_pages(o, subtract_floor(before_pool, reserve));
-        auto pages = estimate == max_pages ? max_pages : min_pages;
+        auto pages          = estimate == max_pages ? max_pages : min_pages;
         for (;;) {
             bool uploaded = false;
             try {
@@ -210,34 +226,42 @@ Program::Program(DeviceContext& device, const ModelView& model, const ExpertReco
             }
             const auto free = uploaded ? memory_.free_after_graphs : 0;
             const bool fits = uploaded && free >= reserve;
-            if (fits) fit = pages;
-            else over = pages;
+            if (fits)
+                fit = pages;
+            else
+                over = pages;
             if (over == min_pages) fail_context();
             if (fits && over == fit + 1) break;
 
             // Logical byte arithmetic is only a probe hint. In particular, try the adjacent
             // page even with less than one logical page free (HIP slabs are rounded).
             std::uint32_t next;
-            if (over == fit + 1) next = fit; // restore the last fit after the adjacent failure
+            if (over == fit + 1)
+                next = fit; // restore the last fit after the adjacent failure
             else if (fits && over == max_pages + 1) {
-                next = std::clamp(fit_pages(o, pool_bytes(fit) + free - reserve), fit + 1, over - 1);
-            } else if (fit < min_pages) next = min_pages;
-            else next = fit + (over - fit) / 2;
+                next =
+                    std::clamp(fit_pages(o, pool_bytes(fit) + free - reserve), fit + 1, over - 1);
+            } else if (fit < min_pages)
+                next = min_pages;
+            else
+                next = fit + (over - fit) / 2;
             discard(before_pool);
             before_pool = device.available_vram();
-            pages = next;
+            pages       = next;
         }
         memory_.pages = fit;
         if (over <= max_pages) memory_.first_over_pages = over;
     }
     if (o.ngram_ram_bytes != 0) static_cast<void>(table_.load_resident(o.ngram_ram_bytes));
-    memory_.pool_bytes = pool_bytes(memory_.pages);
-    memory_.full_context_lanes = static_cast<int>(memory_.pages / lane_pages);
+    if (forward_.route_profile_) forward_.route_profile_->start(placement);
+    memory_.pool_bytes            = pool_bytes(memory_.pages);
+    memory_.full_context_lanes    = static_cast<int>(memory_.pages / lane_pages);
     memory_.resident_expert_bytes = placement.resident_bytes;
-    memory_.host_expert_bytes = placement.tail_bytes;
-    memory_.free_at_ready = device.available_vram();
+    memory_.host_expert_bytes     = placement.tail_bytes;
+    memory_.free_at_ready         = device.available_vram();
     if (memory_.free_at_ready < reserve)
-        throw std::runtime_error("Qwen4 Program: graph upload and expert placement exhausted VRAM headroom");
+        throw std::runtime_error(
+            "Qwen4 Program: graph upload and expert placement exhausted VRAM headroom");
 }
 
 void Program::open(int lane, int reserve_tokens) {
@@ -245,6 +269,7 @@ void Program::open(int lane, int reserve_tokens) {
     feeder_.reset(lane);
     draft_evidence_[lane] = {};
 }
+
 void Program::close(int lane) {
     forward_.abandon_speculation();
     pending_draft_.reset();
@@ -255,17 +280,21 @@ Tensor Program::prefill_chunk(int lane, std::span<const std::int32_t> tokens, bo
     forward_.prefill_chunk(lane, tokens, retain_tail);
     return retain_tail ? tail(lane) : Tensor{};
 }
+
 std::vector<float> Program::score(int lane, std::span<const std::int32_t> tokens,
                                   const PrefillTrace* trace, std::span<TokenId> argmax) {
     return forward_.score(lane, tokens, trace, argmax);
 }
+
 runtime::KvGpuPoolSnapshot Program::pool_snapshot() const {
     const auto& pool = state_.qsa_->pool_;
     return {pool.page_group_count(), pool.entitled_pages(), pool.mapped_pages(), pool.free_pages()};
 }
+
 DecodeResult Program::decode(std::span<const DecodeRow> rows, const DecodeEpilogue& epilogue) {
     return forward_.decode(rows, DecodeExecution::Graph, nullptr, -1, epilogue);
 }
+
 DecodeResult Program::decode_eager_diagnostic(std::span<const DecodeRow> rows) {
     return forward_.decode(rows, DecodeExecution::EagerDiagnostic);
 }
@@ -279,37 +308,39 @@ SpecResult Program::speculate(std::span<const SpecRow> rows,
     std::array<runtime::AdaptiveDraftState*, kMaxLanes> states{};
     std::array<std::uint32_t, kMaxLanes> caps{};
     std::uint32_t context = 0;
-    bool any_drafts = false;
+    bool any_drafts       = false;
     for (std::size_t i = 0; i < rows.size(); ++i) {
         const auto& row = rows[i];
         state_.check_append(row.lane, 1);
         const int position = state_.position(row.lane);
         caps[i] = draft_cap(row.output_room, state_.members_[row.lane].reserve_tokens - position,
                             row.sampling.allowed_token_words &&
-                            (!row.output || !row.output->has_token_masks()));
+                                (!row.output || !row.output->has_token_masks()));
         any_drafts |= caps[i] > 0;
         if (adaptive_draft_) {
             auto& evidence = draft_evidence_[row.lane];
             const auto law = draft_law(row.sampling.temperature, row.sampling.p_less != 0);
             if (law != evidence.law) evidence = {.law = law};
             candidates[i] = {&evidence, caps[i]};
-            states[i] = &evidence;
-            context = std::max(context, static_cast<std::uint32_t>(position));
+            states[i]     = &evidence;
+            context       = std::max(context, static_cast<std::uint32_t>(position));
         }
     }
     // One physical arm for the compact batch. Rows with less room keep their funded prefix
     // without widening the reservation; a completely root-only batch uses the K0 graph.
-    runtime::AdaptiveDraftChoice choice{.arm = any_drafts ? static_cast<std::uint32_t>(draft_ceiling_) : 0};
+    runtime::AdaptiveDraftChoice choice{
+        .arm = any_drafts ? static_cast<std::uint32_t>(draft_ceiling_) : 0};
     if (adaptive_draft_) {
         if (trace) *trace = {};
-        choice = runtime::adaptive_pick_draft(draft_rates_, draft_time_, std::span(arms).first(draft_ceiling_ + 1),
-                                             std::span(candidates).first(rows.size()), context,
-                                             trace ? std::span<runtime::AdaptiveDraftCandidate>(*trace)
-                                                   : std::span<runtime::AdaptiveDraftCandidate>{});
+        choice = runtime::adaptive_pick_draft(
+            draft_rates_, draft_time_, std::span(arms).first(draft_ceiling_ + 1),
+            std::span(candidates).first(rows.size()), context,
+            trace ? std::span<runtime::AdaptiveDraftCandidate>(*trace)
+                  : std::span<runtime::AdaptiveDraftCandidate>{});
     }
-    auto packet = forward_.speculate(rows, static_cast<int>(choice.arm) + 1,
-                                     std::span(caps).first(rows.size()),
-                                     round_timer_ ? &*round_timer_ : nullptr);
+    auto packet   = forward_.speculate(rows, static_cast<int>(choice.arm) + 1,
+                                       std::span(caps).first(rows.size()),
+                                       round_timer_ ? &*round_timer_ : nullptr);
     packet.choice = choice;
     if (adaptive_draft_) pending_draft_ = PendingDraft{packet, states, context, timing_sample};
     return packet;
@@ -326,9 +357,10 @@ void Program::resolve_speculation(std::span<const std::uint32_t> counts) {
                              draft_walk(counts[row], packet.raw_counts[row])};
     }
     runtime::adaptive_observe_draft_round(draft_rates_, packet.choice,
-                                         std::span(observations).first(counts.size()));
+                                          std::span(observations).first(counts.size()));
     runtime::adaptive_observe_round_time(draft_time_, static_cast<std::uint32_t>(counts.size()),
-        packet.choice.arm, 0.001F * packet.replay_ms, context, timing_sample);
+                                         packet.choice.arm, 0.001F * packet.replay_ms, context,
+                                         timing_sample);
     pending_draft_.reset();
 }
 

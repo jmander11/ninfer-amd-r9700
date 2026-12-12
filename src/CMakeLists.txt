@@ -323,6 +323,10 @@ add_library(ninfer::engine ALIAS ninfer_engine)
 target_link_libraries(ninfer_r9700_core PUBLIC PkgConfig::NINFER_ZSTD)
 
 if(NINFER_BUILD_APPS)
+  add_library(ninfer_product_startup STATIC product/startup_options.cpp)
+  ninfer_r9700_internal_includes(ninfer_product_startup)
+  target_link_libraries(ninfer_product_startup PUBLIC ninfer_engine)
+
   # HTTP protocol/product adapter. It depends on the one public Engine and owns no model
   # mathematics, target state, or device backend selection.
   add_library(ninfer_serve STATIC
@@ -347,7 +351,7 @@ if(NINFER_BUILD_APPS)
     ${PROJECT_SOURCE_DIR}/third_party/cpp-httplib)
   target_link_libraries(ninfer_serve
     PUBLIC ninfer_engine Threads::Threads
-    PRIVATE ninfer_media_acquire hip::host)
+    PRIVATE ninfer_product_startup ninfer_media_acquire hip::host)
 endif()
 
 # Force the complete public Engine archive through the native HIP link. The observable checks use

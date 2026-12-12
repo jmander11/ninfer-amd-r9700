@@ -161,9 +161,11 @@ class NiahEvidenceTest(unittest.TestCase):
         self.selection.write_text(json.dumps(authority) + "\n", encoding="utf-8")
         self.log = self.root / "server.jsonl"
         self.start = {
-            "artifact_type": niah.SERVER_LOG_ARTIFACT_TYPE,
-            "schema_version": niah.SERVER_LOG_SCHEMA_VERSION,
+            # Schema emitted by format_server_start_json / format_request_done_json.
+            "artifact_type": "ninfer_serve_request_log",
+            "schema_version": 29,
             "event": "server_start",
+            "timestamp_unix_ms": 1797066120100,
             "server_instance_id": "instance-1",
             "server": {"public_model_id": "coding"},
             "artifact": {
@@ -223,9 +225,10 @@ class NiahEvidenceTest(unittest.TestCase):
         reuse_source: str = "none",
     ) -> None:
         event = {
-            "artifact_type": niah.SERVER_LOG_ARTIFACT_TYPE,
-            "schema_version": niah.SERVER_LOG_SCHEMA_VERSION,
+            "artifact_type": "ninfer_serve_request_log",
+            "schema_version": 29,
             "event": "request_done",
+            "timestamp_unix_ms": 1797066120229,
             "server_instance_id": "instance-1",
             "request": {
                 "request_id": 7,
@@ -235,6 +238,7 @@ class NiahEvidenceTest(unittest.TestCase):
                 "enable_thinking": False,
             },
             "result": {
+                "finish_reason": "stop_token",
                 "prompt_tokens": 1024,
                 "completion_tokens": 3,
                 "computed_prefill_tokens": computed,
@@ -268,6 +272,55 @@ class NiahEvidenceTest(unittest.TestCase):
         self.assertTrue(result["pass"])
         self.assertEqual(result["requests"][0]["computed_prefill_tokens"], 1024)
         self.assertEqual(binding["artifact"]["sha256"], niah.file_identity(self.artifact)["sha256"])
+
+    def test_qwen4_binding_accepts_named_profile_without_27b_authority(self) -> None:
+        table = self.root / "rows.int8.bin"
+        table.write_bytes(b"ngram rows")
+        self.start["artifact"].update(target=niah.QWEN4_TARGET, weights_id="nvfp4-fp8")
+        self.start["engine"] = {
+            "max_context": 8448,
+            "max_concurrency": 1,
+            "prefix_reuse": False,
+            "kv_cache_format": "tq-k4-v3",
+            "kv_value_group": 16,
+            "qsa_select_budget": 1024,
+            "expert_prefill_activation": "a16",
+            "ngram_table": str(table),
+        }
+        self.log.write_text(json.dumps(self.start) + "\n", encoding="utf-8")
+        binding, offset = niah.prepare_server_log_binding(
+            self.log, self.artifact, self.serve, None, qwen4=True
+        )
+        self.assertNotIn("static_profile_selection", binding)
+        self.assertEqual(binding["ngram_table"], niah.file_identity(table))
+        self.append_done()
+        self.assertTrue(
+            niah.validate_fresh_prefill_log(self.log, offset, binding, self.expected)["pass"]
+        )
+        table.write_bytes(b"replaced ngram rows")
+        with self.assertRaisesRegex(ValueError, "ngram_table bytes changed"):
+            niah.validate_fresh_prefill_log(self.log, offset, binding, self.expected)
+
+    def test_explicit_qwen4_fixture_does_not_use_repository_fallback(self) -> None:
+        ref = self.root.name + "-fallback.json"
+        fallback = self.root / "tools" / "bench" / "fixtures" / ref
+        fallback.parent.mkdir(parents=True)
+        fallback.write_text('[{"role":"user","content":"wrong catalog"}]')
+        with mock.patch.object(niah, "ROOT", self.root):
+            self.assertEqual(niah.resolve_fixture(ref), fallback)
+            with self.assertRaises(FileNotFoundError):
+                niah.load_fixture(ref, explicit=True)
+
+    def test_rejects_noncompletion_terminal_event(self) -> None:
+        binding, offset = niah.prepare_server_log_binding(
+            self.log, self.artifact, self.serve, self.selection
+        )
+        self.append_done()
+        self.log.write_text(
+            self.log.read_text().replace('"event": "request_done"', '"event": "request_error"')
+        )
+        with self.assertRaisesRegex(ValueError, "unexpected server log identity"):
+            niah.validate_fresh_prefill_log(self.log, offset, binding, self.expected)
 
     def test_64k_admission_ladder_expands_to_exact_five_positions(self) -> None:
         cases = niah.matrix_cases(["64k"], list(niah.NIAH_POSITIONS))
