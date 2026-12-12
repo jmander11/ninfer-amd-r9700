@@ -21,6 +21,9 @@ qwen4::ProgramOptions program_options(const EngineOptions& o) {
     p.prefill_activation = o.qwen4.expert_prefill_activation == ExpertPrefillActivation::A8
         ? ops::MoeActivationProfile::A8 : ops::MoeActivationProfile::A16;
     p.headroom_bytes = o.kv_capacity.automatic_headroom_bytes;
+    p.retain_prefixes = true;
+    p.reserve_kv_ram_bytes = o.kv_ram_capacity_bytes;
+    p.system_prompt_limit = o.kv_ram_system_prompts;
     if (o.speculative.backend == SpeculativeBackend::DFlash) {
         p.draft_tokens = static_cast<int>(o.speculative.draft_tokens);
         p.adaptive_draft = o.speculative.adaptive_draft;
@@ -72,9 +75,9 @@ void Package::validate_options(const EngineOptions& o) {
         throw std::invalid_argument("Qwen4 requires device graphs and does not support Vision, "
                                     "mixed forward or context checkpoints");
     }
-    if (o.kv_ram_capacity_bytes || o.kv_disk_capacity_bytes || o.kv_ram_system_prompts ||
-        !o.kv_disk_location.empty() || o.kv_disk_compress != KvDiskCompress::Off) {
-        throw std::invalid_argument("Qwen4 retained KV RAM/disk tiers are not enabled");
+    validate_kv_system_prompt_options(o.kv_ram_capacity_bytes, o.kv_ram_system_prompts);
+    if (o.kv_disk_capacity_bytes || !o.kv_disk_location.empty() || o.kv_disk_compress != KvDiskCompress::Off) {
+        throw std::invalid_argument("Qwen4 does not support the KV disk tier");
     }
     const auto one = pages_for_tokens(o.max_context);
     if (o.kv_capacity.mode == KvCapacityMode::Explicit) {

@@ -38,7 +38,7 @@ std::size_t State::lane_index(int lane) const {
     return static_cast<std::size_t>(lane);
 }
 
-void State::open(int lane, int reserve_tokens) {
+void State::open(int lane, int reserve_tokens, bool reset_state) {
     auto& member = members_[lane_index(lane)];
     if (member.qsa || !qsa_) throw std::logic_error("Qwen4: lane not available");
     if (reserve_tokens < 1 || reserve_tokens > context_)
@@ -46,9 +46,11 @@ void State::open(int lane, int reserve_tokens) {
     member.qsa.emplace(*qsa_, pages_for_tokens(reserve_tokens));
     try {
         member.qsa->bind_row(lane);
-        gdn_.zero_slot(lane, stream_);
-        auto history = ple_history_.slice(2, lane * (ple_history_.ne[2] / lanes_), 1);
-        check_hip(hipMemsetAsync(history.data, 0, history.bytes(), stream_), "reset PLE lane");
+        if (reset_state) {
+            gdn_.zero_slot(lane, stream_);
+            auto history = ple_history_.slice(2, lane * (ple_history_.ne[2] / lanes_), 1);
+            check_hip(hipMemsetAsync(history.data, 0, history.bytes(), stream_), "reset PLE lane");
+        }
     } catch (...) {
         drain_or_abort(stream_);
         member.qsa.reset();

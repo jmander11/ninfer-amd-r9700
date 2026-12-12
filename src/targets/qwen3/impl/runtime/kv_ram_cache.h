@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -195,6 +196,38 @@ struct RamCaptureResult {
     std::uint64_t entry_id = 0;
 };
 
+// A closed alternate record for exact text-only continuations (Qwen4). The
+// target owns image schemas and validation; the arena only owns byte extents,
+// input identity, claims and fences. These entries never enter the Qwen3 disk path.
+struct ExactRamImage {
+    PrefixReusePath path = PrefixReusePath::FullReset;
+    std::uint32_t frontier = 0;
+    std::uint64_t hash = 0;
+};
+struct ExactRamRecord {
+    std::array<ExactRamImage, 3> images{}; // current, rewrite, occupy rollback
+    std::size_t page_bytes = 0;
+    std::size_t image_bytes = 0;
+    std::size_t page_offset = 0;
+
+    [[nodiscard]] std::size_t image_count(std::size_t end = 3) const noexcept {
+        std::size_t count = 0;
+        for (std::size_t i = 0; i < end; ++i) count += images[i].frontier != 0;
+        return count;
+    }
+};
+struct ExactRamView {
+    const ExactRamRecord& record;
+    std::span<const TokenId> ledger;
+    std::span<const std::byte> pages;
+    std::span<const std::byte> images;
+    bool system;
+
+    [[nodiscard]] auto image(std::size_t i) const {
+        return images.subspan(record.image_count(i) * record.image_bytes, record.image_bytes);
+    }
+};
+
 class KVRamCache {
 public:
     explicit KVRamCache(std::size_t capacity_bytes, std::uint32_t system_prompt_limit = 0);
@@ -240,6 +273,15 @@ public:
                       std::size_t recurrent_bytes, std::size_t hidden_bytes,
                       std::size_t cyclic_bytes, std::size_t checkpoint_count);
     [[nodiscard]] RamCaptureResult capture(const RamCaptureSource& source);
+    [[nodiscard]] std::optional<RamMatch> plan_exact(std::span<const TokenId> prompt,
+        std::span<const std::uint64_t> hashes,
+        const std::function<bool(std::span<const std::byte>, std::uint32_t frontier)>& ready,
+        std::optional<std::uint32_t> system = {}) const;
+    [[nodiscard]] RamCaptureResult capture_exact(bool system, std::span<const TokenId> ledger,
+        ExactRamRecord, hipStream_t stream, std::span<const std::uint64_t> keep,
+        const std::function<void(std::span<std::byte> pages, std::span<std::byte> images)>& enqueue);
+    void restore_exact(std::uint64_t id, hipStream_t stream,
+                       const std::function<void(const ExactRamView&)>& enqueue);
     [[nodiscard]] bool is_system_prompt(std::uint64_t entry_id) const;
     [[nodiscard]] bool has_system_prompt(const PreparedPromptData& prompt,
                                          PrefixHash128 hash) const;
@@ -413,6 +455,7 @@ private:
         bool checkpoint_valid             = false;
         PrefixReusePath checkpoint_path   = PrefixReusePath::RestoreTurnCheckpoint;
         std::vector<RamLadderIndex> ladders;
+        std::optional<ExactRamRecord> exact;
         void* block       = nullptr;
         std::size_t bytes = 0;
         bool pinned       = false;
@@ -429,6 +472,8 @@ private:
         // heads); only the block's lifetime does.
         hipEvent_t block_done = nullptr;
     };
+
+    [[nodiscard]] static ExactRamView exact_view(const Record&);
 
     struct Layout {
         std::size_t header_bytes = 0;

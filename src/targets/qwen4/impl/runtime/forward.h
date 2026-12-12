@@ -98,6 +98,8 @@ public:
 
 private:
     friend class ProgramParityAccess;
+    friend class Program;
+    void flush_prefill_taps(int lane);
     struct Speculation;
     void capture_spec_graphs();
     void enqueue_proposal(int width, int rows);

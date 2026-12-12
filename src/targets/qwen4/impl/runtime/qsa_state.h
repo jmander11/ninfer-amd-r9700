@@ -48,6 +48,7 @@ public:
     [[nodiscard]] std::uint64_t mapping_generation() const noexcept { return allocation_.mapping_generation(); }
     [[nodiscard]] std::uint32_t frontier() const noexcept { return frontier_; }
     [[nodiscard]] bool healthy() const noexcept { return healthy_; }
+    [[nodiscard]] std::uint32_t entitlement() const noexcept { return allocation_.page_entitlement(); }
     void bind_row(int row);
     void unbind_row();
     void materialize_pages(std::uint32_t pages);
@@ -66,7 +67,10 @@ private:
     friend class QsaLayerRead;
     friend class QsaPendingLayerRead;
     friend class QsaAppendBatch;
+    friend class Program;
     void require_settled() const;
+    // The caller has installed every corresponding state component on the ordered stream.
+    void install_frontier(std::uint32_t frontier);
 
     const QsaCache* cache_;
     PagedKVAllocation allocation_;

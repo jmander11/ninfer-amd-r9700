@@ -79,7 +79,7 @@ StartupMemoryPlan plan_startup(const ProgramOptions& o) {
     }
     if (o.reserve_kv_ram_bytes) {
         // Budget one region's GPU page tables (4 KiB base pages, 8-byte PTEs) and mapping overhead.
-        // S13 measures the actual registration before making its tier available.
+        // Pinned RAM is allocated by the Engine after this budgeted Program startup.
         p.ram_registration_bytes = round_allocation((o.reserve_kv_ram_bytes / 4096 + 1) * 8) + 4 * kMiB;
         p.tier_host_bytes = o.reserve_kv_ram_bytes;
     }
@@ -122,6 +122,10 @@ Program::Program(DeviceContext& device, const ModelView& model, const ExpertReco
       forward_(model, experts_, state_, feeder_, chunk_, o.prefill_activation, o.select_budget,
                forward_layout, o.draft_tokens, !o.speculation_log.empty(), !o.draft_temperature,
                o.adaptive_draft),
+      continuation_(state_.gdn_.conv_host_image_bytes(), state_.gdn_.recurrent_host_image_bytes(),
+                    o.draft_tokens.value_or(0) > 0),
+      continuation_binding_(next_continuation_binding()),
+      checkpoints_(o.retain_prefixes ? DeviceBuffer(2 * o.lanes * continuation_.bytes) : DeviceBuffer{}),
       draft_ceiling_(o.draft_tokens.value_or(0)), adaptive_draft_(o.adaptive_draft) {
     if (adaptive_draft_ || !o.speculation_log.empty()) round_timer_.emplace(device);
     if (o.headroom_bytes >= device.total_vram())
@@ -138,7 +142,7 @@ Program::Program(DeviceContext& device, const ModelView& model, const ExpertReco
         .future_pinned_bytes = memory_.startup.tier_host_bytes};
     memory_.context_tokens = o.context_tokens;
     memory_.headroom_bytes = o.headroom_bytes;
-    memory_.state_bytes = state_layout.bytes + memory_.startup.dflash_state_bytes;
+    memory_.state_bytes = state_layout.bytes + memory_.startup.dflash_state_bytes + checkpoints_.size();
     memory_.forward_bytes = forward_layout.bytes + memory_.startup.dflash_workspace_bytes;
     const auto lane_pages = pages_for_tokens(o.context_tokens);
     const auto min_pages = std::max(lane_pages, static_cast<std::uint32_t>(o.lanes));

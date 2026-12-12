@@ -169,6 +169,16 @@ void QsaLane::truncate(std::uint32_t retained) {
     frontier_ = retained;
 }
 
+void QsaLane::install_frontier(std::uint32_t frontier) {
+    require_settled();
+    if (frontier == 0 || frontier > cache_->max_context_ || allocation_.bound_row() < 0 ||
+        frontier > allocation_.mapped_token_capacity())
+        throw std::logic_error("QSA continuation exceeds its destination mapping");
+    check_generation(generation_);
+    ++generation_;
+    frontier_ = frontier;
+}
+
 QsaLayerRead::QsaLayerRead(const ops::QsaPagedLayer& layer, const QsaLane& lane)
     : layer_(&layer), lane_(&lane), generation_(lane.generation_),
       mapping_(lane.allocation_.mapping_generation()), row_(lane.allocation_.bound_row()),

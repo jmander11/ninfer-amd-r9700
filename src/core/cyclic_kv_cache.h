@@ -73,6 +73,8 @@ public:
     void copy_lane_from(const CyclicKVCache& source, std::int32_t lane, hipStream_t stream);
     void copy_lane_from(const CyclicKVCache& source, std::int32_t source_lane,
                         std::int32_t dest_lane, hipStream_t stream);
+    void pack_lane(std::int32_t lane, void* dst, hipMemcpyKind kind, hipStream_t stream) const;
+    void unpack_lane(const void* src, std::int32_t lane, hipMemcpyKind kind, hipStream_t stream);
     void copy_lane_to_host(std::int32_t lane, void* dst, hipStream_t stream) const;
     void copy_lane_from_host(const void* src, std::int32_t lane, hipStream_t stream);
 

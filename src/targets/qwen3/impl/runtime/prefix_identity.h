@@ -12,6 +12,12 @@
 
 namespace ninfer::targets::qwen3::detail {
 
+// Canonical text-only prefixes derive positions and types from token offsets.
+// This rolling hash is a shortlist, never an authorization to reuse.
+[[nodiscard]] inline std::uint64_t extend_text_prefix_hash(std::uint64_t hash, TokenId token) noexcept {
+    return (hash ^ (static_cast<std::uint64_t>(token) + 1)) * 0x9e3779b185ebca87ULL;
+}
+
 struct PrefixHash128 {
     std::uint64_t lo = 0;
     std::uint64_t hi = 0;

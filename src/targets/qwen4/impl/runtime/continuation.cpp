@@ -1,0 +1,219 @@
+#include "targets/qwen4/impl/runtime/program.h"
+
+#include "ninfer/ops/ple.h"
+#include "targets/qwen4/impl/runtime/speculation.h"
+#include "targets/qwen4/impl/runtime/stream_safety.h"
+
+#include <atomic>
+
+namespace ninfer::targets::qwen4 {
+namespace {
+constexpr std::size_t kTapBytes = kDflashFeatures * sizeof(std::uint16_t);
+constexpr std::size_t kRingBytes = kDflashLayers * 2 * kDflashHeadDim * kDflashWindow *
+                                   kDflashKvHeads * sizeof(std::uint16_t);
+}
+
+std::uint64_t next_continuation_binding() noexcept {
+    static std::atomic<std::uint64_t> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
+}
+
+ContinuationLayout::ContinuationLayout(std::size_t conv_bytes, std::size_t recurrence_bytes,
+                                       bool ring_active)
+    : recurrence(conv_bytes), ple(recurrence + recurrence_bytes),
+      logits(ple + ops::kPleHistory * kPleChannels * sizeof(std::uint16_t)),
+      ring(logits + kVocabRows * sizeof(std::uint16_t)),
+      taps(ring + (ring_active ? kRingBytes : 0)),
+      bytes(taps + (ring_active ? kDflashWidth * kTapBytes : 0)) {}
+
+bool Program::continuation_ready(int lane) const {
+    const auto& slot = state_.members_.at(state_.lane_index(lane));
+    return state_.healthy(lane) && slot.tail_ready && !state_.qsa_->busy_ &&
+           slot.qsa->frontier() > 0 && feeder_.pending_lane() != lane;
+}
+
+std::uint32_t Program::entitlement(int lane) const { return state_.active(lane).entitlement(); }
+
+void Program::resize(int lane, int reserve_tokens) {
+    auto& member = state_.members_.at(state_.lane_index(lane));
+    if (reserve_tokens < state_.position(lane) || reserve_tokens > state_.context_)
+        throw std::logic_error("Qwen4 continuation reservation excludes its frontier");
+    state_.active(lane).resize_entitlement(pages_for_tokens(reserve_tokens));
+    member.reserve_tokens = reserve_tokens;
+}
+
+ContinuationHeader Program::continuation_header(int lane) const {
+    if (!continuation_ready(lane)) throw std::logic_error("Qwen4 continuation is not ready");
+    return {.binding = continuation_binding_, .frontier = state_.active(lane).frontier(),
+            .draft_pending = static_cast<std::uint32_t>(state_.members_[lane].draft_pending)};
+}
+
+bool Program::matches_continuation(const ContinuationHeader& header, std::size_t bytes,
+                                   std::size_t ledger_tokens) const noexcept {
+    const auto width = draft_ceiling_ ? static_cast<std::uint32_t>(draft_ceiling_ + 1) : 0U;
+    return header.version == ContinuationHeader::kVersion && header.binding == continuation_binding_ &&
+        bytes == continuation_.bytes && header.frontier == ledger_tokens && header.frontier != 0 &&
+        header.frontier <= static_cast<std::uint32_t>(state_.context_) &&
+        header.draft_pending <= std::min(width, header.frontier);
+}
+
+void Program::validate_continuation(const ContinuationHeader& header, std::size_t bytes,
+                                     std::size_t ledger_tokens) const {
+    if (!matches_continuation(header, bytes, ledger_tokens)) {
+        throw runtime::CacheRestoreFailure("Qwen4 continuation fingerprint, frontier or shape differs");
+    }
+}
+
+std::span<std::byte> Program::checkpoint_storage(int lane, int index) {
+    if (index < 0 || index >= 2 || !checkpoints_.size())
+        throw std::logic_error("Qwen4 continuation checkpoint storage is unavailable");
+    auto* base = static_cast<std::byte*>(checkpoints_.data());
+    return {base + (2 * state_.lane_index(lane) + index) * continuation_.bytes, continuation_.bytes};
+}
+
+void Program::pack_continuation(int lane, std::span<std::byte> dst, hipMemcpyKind kind,
+                                hipStream_t stream) const {
+    const auto header = continuation_header(lane);
+    validate_continuation(header, dst.size(), header.frontier);
+    auto* base = dst.data();
+    const auto& l = continuation_;
+    state_.gdn_.pack_slot(lane, base, base + l.recurrence, kind, stream);
+    const auto ple = state_.ple_history_.slice(2, forward_.spec_ ? feeder_.committed_conv_slot(lane) : lane, 1);
+    const auto logits = state_.tail_logits_.slice(1, lane, 1);
+    HIP_CHECK(hipMemcpyAsync(base + l.ple, ple.data, ple.bytes(), kind, stream));
+    HIP_CHECK(hipMemcpyAsync(base + l.logits, logits.data, logits.bytes(), kind, stream));
+    if (draft_ceiling_) {
+        const auto& s = *forward_.spec_;
+        s.drafter->ring_.pack_lane(lane, base + l.ring, kind, stream);
+        if (header.draft_pending) {
+            const auto taps = s.layout.saved_taps.bind(s.storage()).slice(2, lane, 1);
+            HIP_CHECK(hipMemcpyAsync(base + l.taps, taps.data, kTapBytes * header.draft_pending,
+                                     kind, stream));
+        }
+    }
+}
+
+void Program::unpack_continuation(int lane, const ContinuationHeader& header,
+                                  std::span<const std::byte> src, hipMemcpyKind kind,
+                                  hipStream_t stream) {
+    const auto* base = src.data();
+    const auto& l = continuation_;
+    state_.gdn_.unpack_slot(lane, base, base + l.recurrence, kind, stream);
+    const auto reset_slot = lane * (state_.ple_history_.ne[2] / state_.lanes_);
+    const auto ple = state_.ple_history_.slice(2, reset_slot, 1);
+    const auto logits = state_.tail_logits_.slice(1, lane, 1);
+    HIP_CHECK(hipMemcpyAsync(ple.data, base + l.ple, ple.bytes(), kind, stream));
+    HIP_CHECK(hipMemcpyAsync(logits.data, base + l.logits, logits.bytes(), kind, stream));
+    if (draft_ceiling_) {
+        auto& s = *forward_.spec_;
+        s.drafter->ring_.unpack_lane(base + l.ring, lane, kind, stream);
+        if (header.draft_pending) {
+            const auto taps = s.layout.saved_taps.bind(s.storage()).slice(2, lane, 1);
+            HIP_CHECK(hipMemcpyAsync(taps.data, base + l.taps, kTapBytes * header.draft_pending,
+                                     kind, stream));
+        }
+    }
+}
+
+std::size_t Program::page_image_bytes(std::uint32_t frontier) const {
+    return paged_kv_host_image_bytes(state_.qsa_->pool_, pages_for_tokens(frontier));
+}
+
+void Program::pack_pages(int lane, std::uint32_t frontier, std::span<std::byte> dst,
+                         hipStream_t stream) const {
+    const auto& qsa = state_.active(lane);
+    qsa.require_settled();
+    if (frontier > qsa.frontier() || dst.size() != page_image_bytes(frontier))
+        throw std::logic_error("Qwen4 page capture exceeds its settled frontier");
+    pack_paged_kv_allocation_to_host(qsa.allocation_, state_.qsa_->pool_, dst.data(),
+                                     pages_for_tokens(frontier), stream);
+}
+
+void Program::publish_continuation(int lane, const ContinuationHeader& header,
+                                    std::span<const TokenId> ledger) {
+    validate_continuation(header, continuation_.bytes, ledger.size());
+    feeder_.restore_history(lane, ledger);
+    auto& member = state_.members_[lane];
+    member.qsa->install_frontier(header.frontier);
+    member.draft_pending = header.draft_pending;
+    member.tail_ready = true;
+    draft_evidence_[lane] = {};
+}
+
+void Program::restore_resident(int lane, int reserve_tokens, std::span<const TokenId> ledger,
+                                 const ContinuationHeader& header, std::span<const std::byte> image) {
+    validate_continuation(header, image.empty() ? continuation_.bytes : image.size(), ledger.size());
+    auto& qsa = state_.active(lane);
+    if (header.frontier > qsa.frontier() || header.frontier > static_cast<std::uint32_t>(reserve_tokens))
+        throw std::logic_error("Qwen4 checkpoint is outside its resident mapping");
+    if (image.empty()) {
+        if (header.frontier != qsa.frontier() || !continuation_ready(lane))
+            throw std::logic_error("Qwen4 resident frontier lost its tail");
+        draft_evidence_[lane] = {};
+    } else {
+        unpack_continuation(lane, header, image, hipMemcpyDeviceToDevice, state_.stream_);
+        drain_or_abort(state_.stream_);
+        publish_continuation(lane, header, ledger);
+    }
+    resize(lane, reserve_tokens);
+}
+
+void Program::open_image(int lane, int reserve_tokens, std::uint32_t frontier) {
+    if (reserve_tokens < static_cast<int>(frontier))
+        throw runtime::CacheRestoreFailure("Qwen4 continuation exceeds its reservation",
+                                          runtime::CacheRestoreFailureKind::DestinationUnavailable);
+    state_.open(lane, reserve_tokens, false);
+    state_.active(lane).materialize_pages(pages_for_tokens(frontier));
+}
+
+void Program::fork_resident(int to, int from, int reserve_tokens, std::span<const TokenId> ledger,
+                            const ContinuationHeader& header, std::span<const std::byte> image) {
+    validate_continuation(header, image.empty() ? continuation_.bytes : image.size(), ledger.size());
+    const auto& source = state_.active(from);
+    if (header.frontier > source.frontier() || (image.empty() && header.frontier != source.frontier()))
+        throw std::logic_error("Qwen4 fork exceeds its source frontier");
+    open_image(to, reserve_tokens, header.frontier);
+    const auto stream = state_.stream_;
+    copy_paged_kv_allocation(source.allocation_, state_.active(to).allocation_, state_.qsa_->pool_,
+                              pages_for_tokens(header.frontier), stream);
+    if (image.empty()) {
+        state_.gdn_.copy_slot(from, to, stream);
+        const auto src = state_.ple_history_.slice(2, forward_.spec_ ? feeder_.committed_conv_slot(from) : from, 1);
+        const auto dst = state_.ple_history_.slice(2, to * (state_.ple_history_.ne[2] / state_.lanes_), 1);
+        HIP_CHECK(hipMemcpyAsync(dst.data, src.data, src.bytes(), hipMemcpyDeviceToDevice, stream));
+        const auto logits = state_.tail_logits_.slice(1, from, 1);
+        HIP_CHECK(hipMemcpyAsync(state_.tail_logits_.slice(1, to, 1).data, logits.data, logits.bytes(),
+                                 hipMemcpyDeviceToDevice, stream));
+        if (draft_ceiling_) {
+            auto& s = *forward_.spec_;
+            s.drafter->ring_.copy_lane_from(s.drafter->ring_, from, to, stream);
+            if (header.draft_pending) {
+                const auto taps = s.layout.saved_taps.bind(s.storage());
+                HIP_CHECK(hipMemcpyAsync(taps.slice(2, to, 1).data, taps.slice(2, from, 1).data,
+                    kTapBytes * header.draft_pending, hipMemcpyDeviceToDevice, stream));
+            }
+        }
+    } else {
+        unpack_continuation(to, header, image, hipMemcpyDeviceToDevice, stream);
+    }
+    drain_or_abort(stream);
+    publish_continuation(to, header, ledger);
+}
+
+void Program::stage_ram_restore(int lane, int reserve_tokens, std::size_t ledger_tokens,
+                                 const ContinuationHeader& header, std::span<const std::byte> image,
+                                 std::span<const std::byte> pages, const DeviceContext& device) {
+    validate_continuation(header, image.size(), ledger_tokens);
+    const auto one_page = page_image_bytes(1);
+    if (pages.size() % one_page || pages.size() < page_image_bytes(header.frontier) ||
+        pages.size() / one_page > state_.qsa_->pool_.logical_page_capacity())
+        throw runtime::CacheRestoreFailure("Qwen4 RAM continuation has an invalid page extent");
+    open_image(lane, reserve_tokens, header.frontier);
+    device.order_copy_after_compute();
+    unpack_paged_kv_allocation_from_host(state_.active(lane).allocation_, state_.qsa_->pool_,
+        pages.data(), static_cast<std::uint32_t>(pages.size() / one_page),
+        pages_for_tokens(header.frontier), device.copy_stream);
+    unpack_continuation(lane, header, image, hipMemcpyHostToDevice, device.copy_stream);
+}
+
+} // namespace ninfer::targets::qwen4

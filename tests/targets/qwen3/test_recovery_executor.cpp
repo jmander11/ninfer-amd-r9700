@@ -3356,7 +3356,7 @@ public:
     }
 
     bool require_peer                        = false;
-    bool wait_for_queue                      = false;
+    bool gate_first_prefill                  = false;
     std::uint32_t physical_concurrency       = 2;
     std::uint32_t physical_pages             = 8;
     std::uint32_t initial_window             = 3;
@@ -3442,6 +3442,17 @@ public:
     [[nodiscard]] PrefillStepResult start_prefill_lane(std::uint32_t lane, PreparedPrompt prompt,
                                                        ProbePlan plan, TransientRegion,
                                                        const OutputSession* output, bool) override {
+        // Establish the fixture's queue before the worker can publish any sample
+        // or advance a decode round. A gate during decode can observe a stale batch.
+        if ((require_peer || gate_first_prefill) && starts == 0) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!peer_submitted.load()) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    throw std::runtime_error("chunked probe queue was not submitted");
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
         ++starts;
         if (starts == 3) {
             for (std::size_t at = 0; at < pages_.size(); ++at)
@@ -3674,15 +3685,6 @@ public:
     [[nodiscard]] BatchedGeneratedRound
     decode_batch(std::span<const std::uint32_t> lanes,
                  std::span<const RoundBudget> budgets) override {
-        if ((require_peer || wait_for_queue) && starts == 1) {
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-            while (!peer_submitted.load()) {
-                if (std::chrono::steady_clock::now() >= deadline) {
-                    throw std::runtime_error("chunked probe peer was not submitted");
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            }
-        }
         if (lanes.size() == 2) { ++paired_rounds; }
         if (require_peer && starts == 2 && lanes.size() == 1 && suspensions == 0) {
             ++blocked_single_rounds;
@@ -3848,7 +3850,7 @@ public:
     enum class Eviction { All, Longest, FailedReservation };
 
     explicit AdmissionEvictionProgram(Eviction eviction) : eviction_(eviction) {
-        wait_for_queue = true;
+        gate_first_prefill = true;
     }
 
     std::uint32_t replans          = 0;
@@ -4598,11 +4600,15 @@ int run_chunked_reasoning_boundary(Frontend& frontend) {
                                   result->content_logprobs.front().token == 15,
                               "joint chunk/cap: framing leaked into channel logprob records");
         }
-        failures +=
-            check(program.starts == 2 && program.suspensions == 1 && program.resumes == 1 &&
+        if (check(program.starts == 2 && program.suspensions == 1 && program.resumes == 1 &&
                       program.resumed_on_different_lane && program.blocked_single_rounds != 0,
-                  "joint chunk/cap: did not preserve live continuation through a different "
-                  "physical lane");
+                  "joint chunk/cap: did not preserve live continuation through a different physical lane")) {
+            std::cerr << "cap=" << cap << " starts=" << program.starts
+                      << " suspended=" << program.suspensions << " resumed=" << program.resumes
+                      << " moved=" << program.resumed_on_different_lane
+                      << " blocked=" << program.blocked_single_rounds << '\n';
+            ++failures;
+        }
     }
     return failures;
 }
@@ -4693,6 +4699,7 @@ int run_chunked_finite_ram_and_queued(Frontend& frontend) {
         ChunkedProgram program;
         program.require_peer       = !no_credit_fits;
         program.ram_credit_ceiling = no_credit_fits ? 1 : 0;
+        program.gate_first_prefill = true;
         ProbeLoaded loaded{frontend};
         ChunkedProbe instance{.program = &program, .loaded = &loaded};
         auto engine                = engine_options();
@@ -4747,7 +4754,7 @@ int run_chunked_finite_ram_and_queued(Frontend& frontend) {
 
 int run_cohort_admission_without_spare_ram(Frontend& frontend) {
     ChunkedProgram program;
-    program.wait_for_queue           = true;
+    program.gate_first_prefill      = true;
     program.physical_pages           = 10;
     program.total_ram_credit_ceiling = 2;
     program.single_token_window_seed = 2;
@@ -4865,7 +4872,7 @@ int run_completion_cohort(Frontend& frontend) {
         program.physical_concurrency = 4;
         program.physical_pages       = backed_peer ? 25 : 28;
         program.ram_credit_ceiling   = backed_peer ? 4 : 1;
-        program.wait_for_queue       = true;
+        program.gate_first_prefill   = true;
         ProbeLoaded loaded{frontend};
         ChunkedProbe instance{.program = &program, .loaded = &loaded};
         auto engine                = engine_options();
@@ -4921,7 +4928,7 @@ int run_completion_recovery_envelope_gates(Frontend& frontend) {
         program.physical_pages       = 14;
         program.ram_credit_ceiling   = 1;
         program.recovery_extra_pages = 1;
-        program.wait_for_queue       = true;
+        program.gate_first_prefill   = true;
         ProbeLoaded loaded{frontend};
         ChunkedProbe instance{.program = &program, .loaded = &loaded};
         auto engine                = engine_options();
@@ -4972,7 +4979,7 @@ int run_unused_window_reclamation(Frontend& frontend) {
     program.physical_pages = 10;
     program.initial_window = 5;
     program.allow_shrink   = true;
-    program.wait_for_queue = true;
+    program.gate_first_prefill = true;
     ProbeLoaded loaded{frontend};
     ChunkedProbe instance{.program = &program, .loaded = &loaded};
     auto engine                = engine_options();

@@ -118,6 +118,33 @@ void Forward::append_prefill_taps(int first, int count) {
     s.drafter->append(s.feature_panel(count).view({kDflashFeatures, count, 1}), pos, n, state_slots(1));
 }
 
+void Forward::flush_prefill_taps(int lane) {
+    auto& member = state_.members_[lane];
+    const int count = member.draft_pending;
+    if (!count) return;
+    auto& s = *spec_;
+    auto& host = *static_cast<Speculation::Ingress*>(s.host_in.data());
+    host.pending[0] = count;
+    host.lanes[0] = lane;
+    std::iota(host.pending_pos.begin(), host.pending_pos.begin() + count, state_.position(lane) - count);
+    const auto pos = s.in(offsetof(Speculation::Ingress, pending_pos), {count, 1});
+    const auto n = s.in(offsetof(Speculation::Ingress, pending), {1});
+    const auto lanes = s.in(offsetof(Speculation::Ingress, lanes), {1});
+    try {
+        HIP_CHECK(hipMemcpyAsync(pos.data, host.pending_pos.data(), pos.bytes(), hipMemcpyHostToDevice, stream_));
+        HIP_CHECK(hipMemcpyAsync(n.data, host.pending.data(), n.bytes(), hipMemcpyHostToDevice, stream_));
+        HIP_CHECK(hipMemcpyAsync(lanes.data, host.lanes.data(), lanes.bytes(), hipMemcpyHostToDevice, stream_));
+        const auto taps = s.layout.saved_taps.bind(s.storage()).slice(2, lane, 1).slice(1, 0, count);
+        s.drafter->append(taps, pos, n, lanes);
+        // The owning prefill chunk drains the stream on both success and failure.
+        // Its separate prefill ingress does not overwrite this pinned input.
+        member.draft_pending = 0;
+    } catch (...) {
+        member.healthy = false;
+        throw;
+    }
+}
+
 void Forward::enqueue_proposal(int w, int b) {
     using S = Speculation;
     auto& s = *spec_;

@@ -19,6 +19,8 @@ public:
                  const Tensor& lanes, const ops::SamplingConfig* configs, Tensor& drafts,
                  Tensor& selector_ids, Tensor& selector_q);
 private:
+    friend class Program;
+    friend class Forward;
     const ModelView& model_;
     const DflashWeights& weights_;
     hipStream_t stream_;

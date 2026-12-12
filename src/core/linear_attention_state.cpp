@@ -253,7 +253,12 @@ std::size_t LinearAttentionStatePool::recurrent_host_image_bytes() const noexcep
 // and run a shader or line-staged path that reaches only a fraction of it.
 void LinearAttentionStatePool::pack_slot_to_host(std::int32_t slot, void* conv_dst,
                                                  void* recurrent_dst, hipStream_t stream) const {
-    validate_layer_slot(*this, 0, slot, "LinearAttentionStatePool pack_slot_to_host");
+    pack_slot(slot, conv_dst, recurrent_dst, hipMemcpyDeviceToHost, stream);
+}
+
+void LinearAttentionStatePool::pack_slot(std::int32_t slot, void* conv_dst, void* recurrent_dst,
+                                        hipMemcpyKind kind, hipStream_t stream) const {
+    validate_layer_slot(*this, 0, slot, "LinearAttentionStatePool pack_slot");
     if ((conv_dst == nullptr && conv_host_image_bytes() != 0) ||
         (recurrent_dst == nullptr && recurrent_host_image_bytes() != 0)) {
         throw std::invalid_argument("LinearAttentionStatePool host pack destination is null");
@@ -264,18 +269,22 @@ void LinearAttentionStatePool::pack_slot_to_host(std::int32_t slot, void* conv_d
     auto* rec_out                = static_cast<unsigned char*>(recurrent_dst);
     for (std::uint32_t layer = 0; layer < layer_count(); ++layer) {
         HIP_CHECK(hipMemcpyAsync(rec_out + static_cast<std::size_t>(layer) * rec_bytes,
-                                 recurrent_slot(layer, slot).data, rec_bytes, hipMemcpyDeviceToHost,
-                                 stream));
+                                 recurrent_slot(layer, slot).data, rec_bytes, kind, stream));
         HIP_CHECK(hipMemcpyAsync(conv_out + static_cast<std::size_t>(layer) * conv_bytes,
-                                 conv_slot(layer, slot).data, conv_bytes, hipMemcpyDeviceToHost,
-                                 stream));
+                                 conv_slot(layer, slot).data, conv_bytes, kind, stream));
     }
 }
 
 void LinearAttentionStatePool::unpack_slot_from_host(std::int32_t slot, const void* conv_src,
                                                      const void* recurrent_src,
                                                      hipStream_t stream) {
-    validate_layer_slot(*this, 0, slot, "LinearAttentionStatePool unpack_slot_from_host");
+    unpack_slot(slot, conv_src, recurrent_src, hipMemcpyHostToDevice, stream);
+}
+
+void LinearAttentionStatePool::unpack_slot(std::int32_t slot, const void* conv_src,
+                                          const void* recurrent_src, hipMemcpyKind kind,
+                                          hipStream_t stream) {
+    validate_layer_slot(*this, 0, slot, "LinearAttentionStatePool unpack_slot");
     if ((conv_src == nullptr && conv_host_image_bytes() != 0) ||
         (recurrent_src == nullptr && recurrent_host_image_bytes() != 0)) {
         throw std::invalid_argument("LinearAttentionStatePool host unpack source is null");
@@ -286,11 +295,9 @@ void LinearAttentionStatePool::unpack_slot_from_host(std::int32_t slot, const vo
     const auto* rec_in           = static_cast<const unsigned char*>(recurrent_src);
     for (std::uint32_t layer = 0; layer < layer_count(); ++layer) {
         HIP_CHECK(hipMemcpyAsync(recurrent_slot(layer, slot).data,
-                                 rec_in + static_cast<std::size_t>(layer) * rec_bytes, rec_bytes,
-                                 hipMemcpyHostToDevice, stream));
+                                 rec_in + static_cast<std::size_t>(layer) * rec_bytes, rec_bytes, kind, stream));
         HIP_CHECK(hipMemcpyAsync(conv_slot(layer, slot).data,
-                                 conv_in + static_cast<std::size_t>(layer) * conv_bytes, conv_bytes,
-                                 hipMemcpyHostToDevice, stream));
+                                 conv_in + static_cast<std::size_t>(layer) * conv_bytes, conv_bytes, kind, stream));
     }
 }
 

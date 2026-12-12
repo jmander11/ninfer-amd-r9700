@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "runtime/contract/types.h"
+#include "targets/qwen4/impl/runtime/continuation.h"
 #include "targets/qwen4/impl/runtime/forward.h"
 #include "targets/qwen4/impl/runtime/resident_experts.h"
 
@@ -23,8 +24,10 @@ struct ProgramOptions {
     bool adaptive_draft = false;
     std::optional<float> draft_temperature;
     std::filesystem::path speculation_log;
-    // Reservation selectors for S13.
+    bool retain_prefixes = false;
     std::size_t reserve_kv_ram_bytes = 0;
+    std::uint32_t system_prompt_limit = 0;
+    // S13 disk reservation selector.
     bool reserve_kv_disk = false;
 };
 
@@ -70,6 +73,28 @@ public:
     [[nodiscard]] bool healthy(int lane) const { return state_.healthy(lane); }
     [[nodiscard]] Tensor tail(int lane) const { return state_.tail(lane); }
     [[nodiscard]] const ProgramMemory& memory() const { return memory_; }
+
+    [[nodiscard]] bool continuation_ready(int lane) const;
+    [[nodiscard]] std::uint32_t entitlement(int lane) const;
+    void resize(int lane, int reserve_tokens);
+    [[nodiscard]] const ContinuationLayout& continuation_layout() const { return continuation_; }
+    [[nodiscard]] ContinuationHeader continuation_header(int lane) const;
+    [[nodiscard]] bool matches_continuation(const ContinuationHeader&, std::size_t payload_bytes,
+                                            std::size_t ledger_tokens) const noexcept;
+    void validate_continuation(const ContinuationHeader&, std::size_t payload_bytes,
+                               std::size_t ledger_tokens) const;
+    void pack_continuation(int lane, std::span<std::byte>, hipMemcpyKind, hipStream_t) const;
+    [[nodiscard]] std::size_t page_image_bytes(std::uint32_t frontier) const;
+    void pack_pages(int lane, std::uint32_t frontier, std::span<std::byte>, hipStream_t) const;
+    void restore_resident(int lane, int reserve_tokens, std::span<const TokenId> ledger,
+                          const ContinuationHeader&, std::span<const std::byte> image);
+    void fork_resident(int to, int from, int reserve_tokens, std::span<const TokenId> ledger,
+                       const ContinuationHeader&, std::span<const std::byte> checkpoint);
+    void stage_ram_restore(int lane, int reserve_tokens, std::size_t ledger_tokens,
+                           const ContinuationHeader&, std::span<const std::byte> image,
+                           std::span<const std::byte> pages, const DeviceContext&);
+    void publish_continuation(int lane, const ContinuationHeader&, std::span<const TokenId> ledger);
+    [[nodiscard]] std::span<std::byte> checkpoint_storage(int lane, int index);
     [[nodiscard]] int prefill_chunk_limit() const { return chunk_; }
 
     // Intermediate chunks can omit the head; the old tail then becomes unavailable.
@@ -94,6 +119,10 @@ private:
             ProgramOptions options, const artifact::LoadProgress* progress,
             StateLayout state_layout, ForwardLayout forward_layout);
 
+    void unpack_continuation(int lane, const ContinuationHeader&, std::span<const std::byte>,
+                             hipMemcpyKind, hipStream_t);
+    void open_image(int lane, int reserve_tokens, std::uint32_t frontier);
+
     int chunk_;
     ProgramMemory memory_;
     ResidentExperts experts_;
@@ -101,6 +130,9 @@ private:
     PleRowFeeder feeder_;
     State state_;
     Forward forward_; // destroyed before every captured operand
+    const ContinuationLayout continuation_;
+    const std::uint64_t continuation_binding_;
+    DeviceBuffer checkpoints_; // two fixed images per lane, no second page allocation
     std::optional<DeviceEventTimer> round_timer_;
     const int draft_ceiling_;
     const bool adaptive_draft_;

@@ -623,9 +623,40 @@ False requests suppress future-reuse captures while retaining required execution
 
 Restore failure disposition distinguishes invalid source, stale plan, and destination resource failure. Only invalid source discards/quarantines the entry. Stale disk generation/claim races release pins and replan; destination resource failures keep a healthy source and can cold-prefill. Device-integrity failures remain Engine-wide. Request logs carry the write flag; saving an original is billed to its triggering request, without counting it as a disposable checkpoint capture.
 
+#### Qwen4 exact continuations
+
+Qwen4 uses the same slot chooser and copy-hold, but only its current settled frontier, one typed
+rewrite, and one occupied-turn rollback can match. The prompt's canonical text positions and
+rolling token hashes shortlist candidates; exact committed input tokens and a ready image decide
+the hit. The ledger length equals the published QSA frontier: ordinary decode records its forwarded
+anchor even when sampling is rejected, and DFlash records only the input columns actually folded
+and committed. Recovery and new turns recreate output control, penalties, RNG and request-local
+adaptive evidence rather than copying them from a cached turn.
+
+The target keeps rewrite and rollback images in a startup-sized device slab, separate from the
+fixed-address live lane slots and shared QSA mapping. A rewind restores the selected image before
+prefill resumes. A writable exact hit may capture a missing rewrite at the published frontier
+before sampling or starting suffix work. A disposable destination uses independent pages or a
+claimed, full-original RAM image if the source's lane must be occupied. Its healthy terminal
+frontier can remain resident, but is evicted before writable retention and has no auxiliary
+checkpoints or RAM image. Cancelled writable suffix prefill can roll back to the previous
+occupied frontier. Cancelling a copy hold leaves an unmodified resident source or a fenced full
+copy in RAM; cancellation after the preservation save skips an unsubmitted restore, and a
+submitted restore is fenced before the lane is recycled. A reserved slot reports no target work
+until its prefill starts; cancellation keeps its own work recorded before any rollback or abort.
+Idle scoring prefers a free lane and otherwise reclaims retained state before opening a scoring
+mapping. Scoring's captures count toward lifetime copy totals, not a following generation.
+
 ### 6.5 Host RAM second tier
 
-`--kv-ram-capacity` enables a startup-fixed pinned-host budget shared by optional completed-prefix caching and the secured live continuation images/credits of §5.8. The default is `off`. It changes active admission to bounded output windows but does not enlarge GPU pools or move Device Graph addresses. The remaining completed-prefix policy below concerns optional cache entries, not live images.
+On Qwen4, `--kv-ram-capacity` funds only optional completed and opt-in system-prefix images.
+`--kv-ram-system-prompts` enables deduplicated exact system anchors in the same arena. They are
+captured at the renderer's boundary, with an event before suffix prefill can mutate state, and
+released rather than consumed after a hit. RAM uses Qwen4's own continuation representation with
+the shared allocator, claims, FIFO/LRU and copy fences; see [paged KV](paged-kv-cache.md#qwen4-continuation-images).
+Qwen4 keeps full-lifetime reservations, whole-chunk scheduling and no disk/idle-expiry tier.
+
+On Qwen3.8-27B, `--kv-ram-capacity` enables a startup-fixed pinned-host budget shared by optional completed-prefix caching and the secured live continuation images/credits of §5.8. The default is `off`. It changes active admission to bounded output windows but does not enlarge GPU pools or move Device Graph addresses. The remaining completed-prefix policy below concerns optional cache entries, not live images.
 
 When the ladder is enabled (`--context-checkpoints on|a,b,c`; off by default), MTP or DFlash prefill may freeze current GDN into an Engine-wide staging slot during an in-flight prefill (after the Program prefill step compute-syncs that chunk). That freeze borrows slot `C` from the turn-rollback occupant: `occupied=false` before the clobber D2D, pack the ladder head, then H2D rollback GDN and hidden back. DFlash also D2Ds that lane's cyclic local into a 1-lane Engine-wide staging window before the same `d2d_done` fence; host-pack D2H reads that frozen window, not live local. The freeze is not a RAM capture; D2H of staging GDN and cyclic onto the live-lane host log may overlap the next chunk on the same lane. KV pages of the in-flight unit stay off `copy_stream`. `--no-prefix-reuse` disables ladder capture, turn-rollback pin, and restore.
 
@@ -651,7 +682,7 @@ Window growth and live resume release only as many retained lanes as their entit
 
 Window grants made while an admission's copies are in flight can spend the free pages it counted on. Admit-complete therefore re-checks the fit right before `start_prefill_lane` reserves its pages: it releases more retained lanes the same way and waits for their copies, or requeues the admission when they cannot cover it. A requeued admission that reused a retained lane in place, with nothing yet restored into or started on it, leaves that lane's conversation retained. A KV or transient reservation that fails after this check is an accounting fault and stays Engine-fatal.
 
-Capture queues D2H on `copy_stream` and **holds the source pages mapped** until `copies_ready`. Admit is two-phase: bind records the request in its lane and the retained victims awaiting release as copy-hold (including victims whose optional capture was dropped); other decode-ready lanes may run a DecodeRound while that D2H (and later restore H2D) is in flight. Admit-complete waits with `hipEventQuery` (and `hipEventSynchronize` on copy only when membership is empty), then `evict_retained_lane` / `kv.reset()`, optional restore H2D (a RAM restore starts only once its entry's own capture copies are ready, polled while others decode), `wait_kv_ram_copies_on_compute` immediately before this lane's `start_prefill_lane`, and harvest. Harvest of D2H/H2D elapsed happens after that wait, not on an overlapping DecodeRound launch.
+Capture queues D2H on `copy_stream` and **holds the source pages mapped** until `copies_ready`. Admit is two-phase: bind records the request in its lane and the retained victims awaiting release as copy-hold (including victims whose optional capture was dropped); other decode-ready lanes may run a DecodeRound while that D2H (and later restore H2D) is in flight. Admit-complete waits with `hipEventQuery` (and `hipEventSynchronize` on copy only when membership is empty), then `evict_retained_lane` / `kv.reset()`, optional restore H2D (a RAM restore starts only once its entry's own capture copies are ready, polled while others decode), `wait_kv_ram_copies_on_compute` immediately before this lane's `start_prefill_lane`, and harvest. Harvest of D2H/H2D elapsed happens after that wait, not on an overlapping DecodeRound launch. A full-original preservation save is billed to the held request as soon as it settles, before the restore reuses the RAM record's timing events.
 
 A cancellation while other lanes decode does not drain at once: `begin_copy_hold_cancel` stops further disk restore work and records a fence on the copy stream behind the copies already queued, the hold stays parked while DecodeRounds continue, and the drain below runs once `copy_hold_cancel_settled` (or membership is empty), so it no longer waits on in-flight SSD reads. A shutdown with such a hold parked finishes it as cancelled. A `CacheRestoreFailure` before prefill consumes the prompt parks the hold the same way. Once it settles, cleanup releases the claims.
 
@@ -717,7 +748,7 @@ When the current GPU unit completes, or when a control event arrives while the G
 6. choose, prepare and launch one next GPU unit
 ```
 
-A parked copy-hold that was cancelled or whose restore failed is checked first: until its fenced copies settle, as long as the membership is non-empty, only that membership's DecodeRound runs, and generation recovery, admission, and prefill do not advance; only after they settle (or if the membership is empty) is the lane cancelled, or the failed entry dropped and the cold fallback taken. The remaining copy-holds are checked before the admission-turn gate: if the membership is non-empty and the copies are not ready, the DecodeRound of the other lanes runs first (no harvest, no `EventSynchronize` on the copy); if the membership is empty, the copy is `EventSynchronize`d and completed. Harvest happens only after that request's `start_prefill_lane` wait.
+A parked copy-hold that was cancelled or whose restore failed is checked first: until its fenced copies settle, as long as the membership is non-empty, only that membership's DecodeRound runs, and generation recovery, admission, and prefill do not advance; only after they settle (or if the membership is empty) is the lane cancelled, or the failed entry dropped and the cold fallback taken. The remaining copy-holds are checked before the admission-turn gate: if the membership is non-empty and the copies are not ready, the DecodeRound of the other lanes runs first (no harvest, no `EventSynchronize` on the copy); if the membership is empty, the copy is `EventSynchronize`d and completed. Apart from the preservation-save boundary above, harvest happens after that request's `start_prefill_lane` wait.
 
 An event that arrives after the boundary begins is left for the next boundary. This guarantees that a membership update is finite and that continuous arrivals cannot delay the next launch indefinitely. The admission-turn gate, the frozen pending snapshot, and the protection state are defined in §5.6; a boundary that does not satisfy the gate only updates control/resource state. Cleaning up multiple invalid entries does not count as multiple admissions, but one boundary publishes at most one newly admitted request.
 
@@ -1113,7 +1144,7 @@ widths beyond the largest funded row, then scores the sum of per-row expected pu
 replay interval spans the prior committed-tap append through target verification and selection,
 including the PLE handoff; it excludes Engine resolution. The existing result fence settles the
 event without another wait. Timing is fitted at the original B, K and maximum committed context.
-KV-copy overlap is ineligible; current Qwen4 does not admit KV tiers. Startup brackets with K1
+Timing during retained-prefix RAM transfers is ineligible. Startup brackets with K1
 and the ceiling. Unknown arm costs can borrow from the width fit at the same or nearest B.
 There is no switch penalty or minimum K.
 

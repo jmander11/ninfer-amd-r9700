@@ -1119,7 +1119,7 @@ std::optional<RamMatch> KVRamCache::plan_match(const PreparedPromptData& prompt,
     std::optional<RamMatch> best;
     for (std::uint64_t id : fifo_) {
         const Record& record = require(id);
-        if (record.pinned) { continue; }
+        if (record.pinned || record.exact) { continue; }
         const auto hash_hits = [&](std::uint32_t frontier, PrefixHash128 hash) {
             return frontier > 0 && frontier < hash_chain.size() && hash_chain[frontier] == hash;
         };
@@ -1170,6 +1170,140 @@ std::optional<RamMatch> KVRamCache::plan_match(const PreparedPromptData& prompt,
         if (!best || candidate.reuse_base > best->reuse_base) { best = candidate; }
     }
     return best;
+}
+
+ExactRamView KVRamCache::exact_view(const Record& entry) {
+    const auto& exact = entry.exact.value();
+    const auto* block = static_cast<const std::byte*>(entry.block);
+    return {exact, {reinterpret_cast<const TokenId*>(block), entry.execution_frontier},
+            {block + exact.page_offset, exact.page_bytes},
+            {block + exact.page_offset + exact.page_bytes, exact.image_count() * exact.image_bytes},
+            entry.system_prompt};
+}
+
+std::optional<RamMatch> KVRamCache::plan_exact(std::span<const TokenId> prompt,
+    std::span<const std::uint64_t> hashes,
+    const std::function<bool(std::span<const std::byte>, std::uint32_t)>& ready,
+    std::optional<std::uint32_t> system) const {
+    std::lock_guard lock(io_mutex_);
+    std::optional<RamMatch> best;
+    for (auto id : fifo_) {
+        const auto& entry = require(id);
+        if (!entry.exact || (system ? !entry.system_prompt || entry.execution_frontier != *system
+                                     : entry.pinned)) continue;
+        const auto view = exact_view(entry);
+        for (std::size_t slot = 0; slot < view.record.images.size(); ++slot) {
+            const auto& head = view.record.images[slot];
+            if (!head.frontier || head.frontier > prompt.size() || head.frontier >= hashes.size() ||
+                (best && best->reuse_base >= head.frontier) || head.hash != hashes[head.frontier] ||
+                !ready(view.image(slot), head.frontier)) continue;
+            if (std::ranges::equal(view.ledger.first(head.frontier), prompt.first(head.frontier))) {
+                best = RamMatch{id, head.path, head.frontier};
+            }
+        }
+    }
+    return best;
+}
+
+RamCaptureResult KVRamCache::capture_exact(bool system, std::span<const TokenId> ledger,
+    ExactRamRecord exact, hipStream_t stream, std::span<const std::uint64_t> keep,
+    const std::function<void(std::span<std::byte>, std::span<std::byte>)>& enqueue) try {
+    if (ledger.empty() || ledger.size() != exact.images[0].frontier || !exact.page_bytes ||
+        !exact.image_bytes || std::ranges::any_of(exact.images, [&](const auto& image) {
+            return image.frontier > ledger.size();
+        })) throw std::logic_error("exact RAM capture has inconsistent extents");
+    exact.page_offset = align_up(ledger.size_bytes(), kDeviceAlign);
+    const auto image_offset = exact.page_offset + exact.page_bytes;
+    const auto bytes = align_up(image_offset + exact.image_count() * exact.image_bytes, kDeviceAlign);
+    std::lock_guard lock(io_mutex_);
+    const auto drop = [&] { ++drops_; return RamCaptureResult{RamCaptureStatus::Dropped}; };
+    if (bytes > arena_.capacity() || (system && !system_prompt_limit_) ||
+        std::exchange(fail_next_capture_, false)) return drop();
+    reap_retired_locked();
+    auto evict = [&](bool system_victim) {
+        std::uint64_t victim = 0;
+        for (auto id : fifo_) {
+            const auto& entry = require(id);
+            if (entry.system_prompt != system_victim || entry.pinned || entry.io_pins ||
+                std::ranges::find(keep, id) != keep.end() || !copies_ready_locked(id)) continue;
+            if (!system_victim) { victim = id; break; }
+            if (!victim || entry.last_used < require(victim).last_used) victim = id;
+        }
+        if (!victim) return false;
+        ++evictions_;
+        system_evictions_ += system_victim;
+        retire_locked(victim);
+        return true;
+    };
+    if (system && std::ranges::count_if(fifo_, [&](auto id) { return require(id).system_prompt; }) >=
+                      system_prompt_limit_ && !evict(true)) return drop();
+    auto* block = static_cast<std::byte*>(arena_.try_alloc(bytes, kDeviceAlign));
+    while (!block && (evict(false) || (system && evict(true)))) {
+        block = static_cast<std::byte*>(arena_.try_alloc(bytes, kDeviceAlign));
+    }
+    if (!block) return drop();
+    const auto id = next_id_++;
+    bool launched = false;
+    try {
+        auto& entry = records_.try_emplace(id).first->second;
+        entry.id = id;
+        entry.block = block;
+        entry.bytes = bytes;
+        entry.system_prompt = system;
+        entry.last_used = system ? ++system_clock_ : 0;
+        entry.execution_frontier = exact.images[0].frontier;
+        entry.exact = exact;
+        fifo_.push_back(id);
+        pending_save_ids_.push_back(id);
+        std::memcpy(block, ledger.data(), ledger.size_bytes());
+        begin_copies(entry, stream);
+        launched = true;
+        enqueue({block + exact.page_offset, exact.page_bytes},
+                {block + image_offset, exact.image_count() * exact.image_bytes});
+        record_copies(entry, stream);
+    } catch (...) {
+        if (launched && hipStreamSynchronize(stream) != hipSuccess) std::terminate();
+        const auto it = records_.find(id);
+        if (it != records_.end()) {
+            free_block_locked(it->second);
+            records_.erase(it);
+        } else arena_.free(block);
+        std::erase(fifo_, id);
+        std::erase(pending_save_ids_, id);
+        throw;
+    }
+    ++captures_;
+    bump_version();
+    return {RamCaptureStatus::Captured, id};
+} catch (const std::bad_alloc&) {
+    record_drop();
+    return {RamCaptureStatus::Dropped};
+}
+
+void KVRamCache::restore_exact(std::uint64_t id, hipStream_t stream,
+                              const std::function<void(const ExactRamView&)>& enqueue) {
+    wait_entry_copies(id);
+    std::lock_guard lock(io_mutex_);
+    auto& entry = require(id);
+    if (!entry.exact || !entry.pinned) throw std::logic_error("exact RAM restore requires a claim");
+    // The owner harvests a preservation save before restoring. Account for any
+    // unbilled transfer in the lifetime totals before reusing its timing events.
+    add_unbilled_seconds(entry, harvest_record(entry));
+    std::erase(pending_save_ids_, id);
+    std::erase(pending_load_ids_, id);
+    pending_load_ids_.push_back(id);
+    try {
+        begin_copies(entry, stream);
+        entry.copies_are_load = true;
+        enqueue(exact_view(entry));
+        record_copies(entry, stream);
+    } catch (...) {
+        // Validation errors submit no writes. If a later submit failed, keep the
+        // claimed block and destination alive through any earlier writes.
+        if (hipStreamSynchronize(stream) != hipSuccess) std::terminate();
+        std::erase(pending_load_ids_, id);
+        throw;
+    }
 }
 
 RamRestoredHost KVRamCache::load_host(std::uint64_t entry_id) const {

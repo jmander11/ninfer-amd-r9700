@@ -139,6 +139,11 @@ std::size_t CyclicKVCache::lane_host_bytes() const noexcept {
 }
 
 void CyclicKVCache::copy_lane_to_host(std::int32_t lane, void* dst, hipStream_t stream) const {
+    pack_lane(lane, dst, hipMemcpyDeviceToHost, stream);
+}
+
+void CyclicKVCache::pack_lane(std::int32_t lane, void* dst, hipMemcpyKind kind,
+                             hipStream_t stream) const {
     if (lane < 0 || lane >= lane_capacity_) {
         throw std::out_of_range("Cyclic KV lane is out of range");
     }
@@ -150,15 +155,20 @@ void CyclicKVCache::copy_lane_to_host(std::int32_t lane, void* dst, hipStream_t 
         Tensor source_k = k_[layer].slice(3, lane, 1);
         Tensor source_v = v_[layer].slice(3, lane, 1);
         HIP_CHECK(
-            hipMemcpyAsync(out, source_k.data, source_k.bytes(), hipMemcpyDeviceToHost, stream));
+            hipMemcpyAsync(out, source_k.data, source_k.bytes(), kind, stream));
         out += source_k.bytes();
         HIP_CHECK(
-            hipMemcpyAsync(out, source_v.data, source_v.bytes(), hipMemcpyDeviceToHost, stream));
+            hipMemcpyAsync(out, source_v.data, source_v.bytes(), kind, stream));
         out += source_v.bytes();
     }
 }
 
 void CyclicKVCache::copy_lane_from_host(const void* src, std::int32_t lane, hipStream_t stream) {
+    unpack_lane(src, lane, hipMemcpyHostToDevice, stream);
+}
+
+void CyclicKVCache::unpack_lane(const void* src, std::int32_t lane, hipMemcpyKind kind,
+                               hipStream_t stream) {
     if (lane < 0 || lane >= lane_capacity_) {
         throw std::out_of_range("Cyclic KV lane is out of range");
     }
@@ -169,11 +179,9 @@ void CyclicKVCache::copy_lane_from_host(const void* src, std::int32_t lane, hipS
     for (std::size_t layer = 0; layer < k_.size(); ++layer) {
         Tensor destination_k = k_[layer].slice(3, lane, 1);
         Tensor destination_v = v_[layer].slice(3, lane, 1);
-        HIP_CHECK(hipMemcpyAsync(destination_k.data, in, destination_k.bytes(),
-                                 hipMemcpyHostToDevice, stream));
+        HIP_CHECK(hipMemcpyAsync(destination_k.data, in, destination_k.bytes(), kind, stream));
         in += destination_k.bytes();
-        HIP_CHECK(hipMemcpyAsync(destination_v.data, in, destination_v.bytes(),
-                                 hipMemcpyHostToDevice, stream));
+        HIP_CHECK(hipMemcpyAsync(destination_v.data, in, destination_v.bytes(), kind, stream));
         in += destination_v.bytes();
     }
 }

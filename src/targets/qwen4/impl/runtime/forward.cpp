@@ -139,7 +139,7 @@ void Forward::run_chunk(int lane, std::span<const std::int32_t> tokens, const Pr
         c.writes_possible = &writes_possible;
         const int tap_count = spec_ && spec_->drafter && targets.empty() ? std::min(t, kDflashWindow) : 0;
         if (tap_count) {
-            if (member.draft_pending) throw std::logic_error("Qwen4 prefill cannot overwrite pending DFlash taps");
+            flush_prefill_taps(lane); // ordered before the suffix can advance the ring
             c.taps = spec_->feature_panel(tap_count);
         }
         ops::embedding(staged.slots, staged.table, c.input, stream_);

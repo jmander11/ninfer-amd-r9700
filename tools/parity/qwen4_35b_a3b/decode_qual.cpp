@@ -708,6 +708,124 @@ void fold_state(q::Program& program, hipStream_t stream, Ids ids, const fs::path
     program.close(0);
 }
 
+void continuation_parity(q::Program& p, const ninfer::DeviceContext& device,
+                         const fs::path& input, bool dflash) {
+    const auto ids = load_ids(input);
+    const int limit = dflash ? q::kDflashWindow + 64 : 128;
+    auto bytes = [](ninfer::PinnedHostBuffer& b) {
+        return std::span(static_cast<std::byte*>(b.data()), b.size());
+    };
+    const auto image_size = p.continuation_layout().bytes;
+    ninfer::PinnedHostBuffer source_image(image_size), scratch_image(image_size), suffix_image(image_size);
+    auto save = [&](int lane, ninfer::PinnedHostBuffer& image) {
+        std::memset(image.data(), 0, image.size()); // unused tap columns are not represented
+        p.pack_continuation(lane, bytes(image), hipMemcpyDeviceToHost, device.stream);
+        device.synchronize();
+    };
+    const auto run = [&](int n) {
+        const bool pending = dflash && n > q::kDflashWindow;
+        std::vector<int> ledger(ids.begin(), ids.begin() + n);
+        p.open(0, limit);
+        require(!p.continuation_ready(0), "uncomputed continuation has a readable image");
+        const auto prefill = [&](int lane, std::span<const int> tokens) {
+            while (!tokens.empty()) {
+                const auto part = tokens.first(std::min(tokens.size(), std::size_t(p.prefill_chunk_limit())));
+                static_cast<void>(p.prefill_chunk(lane, part));
+                tokens = tokens.subspan(part.size());
+            }
+        };
+        prefill(0, ledger);
+        int anchor = tail_argmax(p.tail(0), device.stream);
+        if (pending) {
+            const q::SpecRow row{0, anchor, 8, {}};
+            const auto round = p.speculate({&row, 1});
+            const auto kept = static_cast<std::uint32_t>(std::min(round.counts[0], 2));
+            require(kept != 0, "no licensed DFlash input prefix");
+            ledger.insert(ledger.end(), round.verified_inputs.begin(), round.verified_inputs.begin() + kept);
+            anchor = round.tokens[kept - 1];
+            p.resolve_speculation({&kept, 1});
+        }
+        const auto header = p.continuation_header(0);
+        require(header.frontier == ledger.size() && (header.draft_pending != 0) == pending,
+                "image did not describe the committed ledger and pending taps");
+        ninfer::PinnedHostBuffer pages(p.page_image_bytes(header.frontier)), scratch_pages(pages.size());
+        save(0, source_image);
+        const auto checkpoint = p.checkpoint_storage(0, 0);
+        p.pack_continuation(0, checkpoint, hipMemcpyDeviceToDevice, device.stream);
+        p.pack_pages(0, header.frontier, bytes(pages), device.stream);
+        device.synchronize();
+        const auto equal_source = [&](int lane) {
+            const auto restored = p.continuation_header(lane);
+            require(restored.frontier == header.frontier && restored.draft_pending == header.draft_pending,
+                    "image lost logical or DFlash pending extent");
+            save(lane, scratch_image);
+            p.pack_pages(lane, header.frontier, bytes(scratch_pages), device.stream);
+            device.synchronize();
+            require(std::ranges::equal(bytes(source_image), bytes(scratch_image)) &&
+                    std::ranges::equal(bytes(pages), bytes(scratch_pages)),
+                    "transport changed continuation or a typed QSA plane");
+        };
+        p.fork_resident(1, 0, limit, ledger, header, {});
+        equal_source(1);
+        prefill(1, {&anchor, 1});
+        save(1, suffix_image);
+        const auto next = tail_argmax(p.tail(1), device.stream);
+        p.close(1);
+        equal_source(0); // even the unwritten/provisional bytes of the source stay unchanged
+
+        auto mismatch = header;
+        ++mismatch.binding;
+        const auto before = p.pool_snapshot();
+        fail_h2d_bytes = SIZE_MAX; // any destination H2D submission consumes this sentinel
+        bool rejected = false;
+        try {
+            p.stage_ram_restore(1, limit, ledger.size(), mismatch, bytes(source_image), bytes(pages), device);
+        } catch (const ninfer::runtime::CacheRestoreFailure&) { rejected = true; }
+        require(rejected && fail_h2d_bytes == SIZE_MAX && !p.healthy(1) &&
+                p.pool_snapshot().entitled_pages == before.entitled_pages,
+                "fingerprint mismatch touched the destination");
+        fail_h2d_bytes = 0;
+        p.stage_ram_restore(1, limit, ledger.size(), header, bytes(source_image), bytes(pages), device);
+        require(!p.continuation_ready(1), "RAM continuation published before its copy fence");
+        device.synchronize_all();
+        p.publish_continuation(1, header, ledger);
+        equal_source(1);
+        require(tail_argmax(p.tail(1), device.stream) == tail_argmax(p.tail(0), device.stream),
+                "exact empty-suffix tail changed after restore");
+        prefill(1, {&anchor, 1});
+        save(1, scratch_image);
+        require(std::ranges::equal(bytes(suffix_image), bytes(scratch_image)) &&
+                tail_argmax(p.tail(1), device.stream) == next, "strict suffix changed after RAM restore");
+        p.close(1);
+        // Independent cold computation at the same represented split for the ordinary route.
+        // For DFlash the source is the uninterrupted verify path (not a new prefill replay).
+        if (!dflash) {
+            p.close(0);
+            p.open(0, limit);
+            prefill(0, ledger);
+        }
+        prefill(0, {&anchor, 1});
+        save(0, scratch_image);
+        require(std::ranges::equal(bytes(suffix_image), bytes(scratch_image)) &&
+                tail_argmax(p.tail(0), device.stream) == next,
+                "byte state or next token changed vs the original numerical route");
+        p.restore_resident(0, limit, ledger, header, checkpoint);
+        save(0, scratch_image);
+        require(std::ranges::equal(bytes(source_image), bytes(scratch_image)),
+                "rewind did not install the saved fixed state");
+        prefill(0, {&anchor, 1});
+        save(0, scratch_image);
+        require(std::ranges::equal(bytes(suffix_image), bytes(scratch_image)) &&
+                tail_argmax(p.tail(0), device.stream) == next,
+                "rewind exposed an invalid partial index block or changed the suffix");
+        p.close(0);
+        std::cout << "continuation frontier=" << header.frontier << " pending=" << header.draft_pending
+                  << " exact state/page transport and suffix next=" << next << '\n';
+    };
+    for (int n : {3, 4, 5, 63, 64, 65}) run(n);
+    if (dflash) run(q::kDflashWindow + 5);
+}
+
 void ring_wrap(q::Program& program, hipStream_t stream, const fs::path& root) {
     using Access = q::ProgramParityAccess;
     constexpr int w = q::kDflashWidth;
@@ -901,19 +1019,22 @@ int main(int argc, char** argv) {
         const bool sizing = mode == "size" || mode == "size-required" || mode == "size-plan";
         const bool fold = mode == "fold-eager" || mode == "fold-dflash";
         const bool verify = mode == "verify-packed" || mode == "verify-floor";
+        const bool continuation = mode == "continuation" || mode == "continuation-dflash";
         const int expected = mode == "size-plan" ? 9 : mode == "size-required" ? 8 :
             mode == "bench" || sizing || verify ? 7 :
-            mode == "teacher" || mode == "teacher-tq" || mode == "compact" || fold ? 6 :
+            mode == "teacher" || mode == "teacher-tq" || mode == "compact" || fold || continuation ? 6 :
             mode == "tap-gate" || mode == "ring-wrap" ? 5 : 4;
         if (argc < expected || argc > expected + (mode == "size" ? 2 : 0) ||
             (!sizing && mode != "bench" && mode != "teacher" && mode != "teacher-tq" &&
-             mode != "compact" && mode != "generate" && mode != "tap-gate" && mode != "ring-wrap" && !verify && !fold)) {
+             mode != "compact" && mode != "generate" && mode != "tap-gate" && mode != "ring-wrap" &&
+             !verify && !fold && !continuation)) {
             std::cerr << "Usage: ninfer_qwen4_decode_qual MODE ARTIFACT TABLE [args]\n"
                          "  teacher|teacher-tq|compact: TOKENS.i32 OUT_DIR\n"
                          "  bench: PREFIX.i32 HELD_OUT.i32 LANES\n"
                          "  generate: no args\n"
                          "  fold-eager|fold-dflash: TOKENS.i32 OUT_DIR\n"
                          "  tap-gate|ring-wrap: INPUT_DIR\n"
+                         "  continuation|continuation-dflash: TOKENS.i32 nvfp4|tq\n"
                          "  verify-packed|verify-floor: INPUT_DIR OUT_DIR WIDTH\n"
                          "  size: CONTEXT LANES CHUNK [KV_TOKENS [EXPERT_CAP_MiB]]\n"
                          "  size-required: CONTEXT LANES CHUNK HEADROOM_MiB\n"
@@ -929,6 +1050,16 @@ int main(int argc, char** argv) {
             options.prefill_chunk = 256;
             options.lanes = mode == "verify-packed" ? 2 : width;
             if (mode == "verify-packed") options.draft_tokens = width - 1;
+        } else if (continuation) {
+            const bool dflash = mode == "continuation-dflash";
+            const std::string_view codec = argv[5];
+            require(codec == "nvfp4" || codec == "tq", "invalid continuation codec");
+            if (codec == "tq") options.codec = ninfer::KvCacheFormat::TqK4V3;
+            options.context_tokens = dflash ? q::kDflashWindow + 64 : 128;
+            options.prefill_chunk = dflash ? 512 : 128;
+            options.lanes = 2;
+            options.retain_prefixes = true;
+            if (dflash) { options.draft_tokens = 7; options.adaptive_draft = true; }
         } else if (mode == "ring-wrap") {
             options.context_tokens = q::kDflashWindow + 64;
             options.prefill_chunk = 1024;
@@ -995,6 +1126,7 @@ int main(int argc, char** argv) {
         if (mode == "tap-gate") tap_gate(program, device.stream, argv[4]);
         if (fold) fold_state(program, device.stream, load_ids(argv[4]), argv[5], mode == "fold-dflash");
         if (mode == "ring-wrap") ring_wrap(program, device.stream, argv[4]);
+        if (continuation) continuation_parity(program, device, argv[4], mode == "continuation-dflash");
         if (verify) verify_floor(program, device.stream, argv[4], argv[5], width, mode == "verify-packed");
     } catch (const q::AutomaticCapacityError& e) {
         std::cerr << "Qwen4 decode qual: " << e.what() << '\n';

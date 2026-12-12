@@ -8,6 +8,7 @@ add_library(ninfer_qwen4_program STATIC
   impl/runtime/layouts.cpp
   impl/runtime/program.cpp
   impl/runtime/state.cpp
+  impl/runtime/continuation.cpp
   impl/runtime/qsa_state.cpp)
 ninfer_r9700_internal_includes(ninfer_qwen4_program)
 # OutputSession and mask matching live in the shared Qwen frontend, which is currently

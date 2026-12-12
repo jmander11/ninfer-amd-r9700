@@ -1,6 +1,6 @@
 # Paged context store: default NVFP4 and opt-in FP8-K/INT4-V and TQ-K4-V3
 
-This document defines growing key/value storage and publication for Qwen3.8-27B on R9700, including attention access, retained prefixes, host-RAM spill and SSD storage. The attention and Op references define kernel arithmetic; `concurrent-inference-architecture.md` defines scheduling.
+This document defines growing key/value storage and publication for Qwen3.8-27B and Qwen4-35B-A3B on R9700, including attention access and retained prefixes. Live suspension and SSD storage are Qwen3.8-27B-only; Qwen4's QSA and continuation contracts are below. The attention and Op references define kernel arithmetic; `concurrent-inference-architecture.md` defines scheduling.
 
 ## 1. Product contract
 
@@ -187,6 +187,28 @@ pages and their claim. Neither trim nor resize may return a page that intersects
 prefix: truncate the prefix first. Raw mapped-page copies can include provisional bytes and do
 not authorize a consumer to read beyond the published frontier.
 
+#### Qwen4 continuation images
+
+At a reusable frontier `F`, resident execution owns one QSA mapping and a committed I32 ledger of
+exactly `F` input tokens. The typed rewrite and occupied-turn rollback checkpoints share those
+pages but each owns independent GDN, PLE, tail logits, and optional DFlash state. An exact hit
+samples the BF16 tail logits using new request policy; a suffix recomputes the tail. The DFlash
+continuation includes all five cyclic BF16 K/V banks and valid pending feature columns for
+`[F − pending, F)`. Restore PLE's n-gram history from the ledger and install the saved convolution
+history into the destination's committed PLE slot. Flush pending DFlash features before suffix
+prefill. Neither a provisionally sealed index block nor the final sampled token lengthens `F`.
+
+RAM images transfer `ceil(F/64)` complete 70-plane pages (622,080 bytes per NVFP4 page, 545,280
+per TQ page), plus the ledger and current continuation. Only tokens `< F` and `floor(F/4)` sealed
+blocks are visible. Optional rewrite/rollback images add fixed state, not duplicate pages. Each
+fixed image carries 65,033,216 payload bytes without a drafter, or 75,682,816 with the active ring
+and a width-eight tap field; RAM adds a 256-byte versioned metadata area per image. Restore uses
+the destination's own page IDs. Instance-bound metadata checks the immutable execution profile,
+payload size, frontier and pending count before destination writes; it is not a durable disk
+fingerprint. A system anchor saves only the marked frontier and its tail, and retains its RAM LRU
+entry after restore. Capture fences the next mutation, even if it would only change the last
+partial page. The legacy Qwen3.8-27B RAM/disk schemas below do not encode Qwen4 images.
+
 Each sealed index key pools four consecutive raw projections in slot order, with a BF16 cast
 before FP32 norm and RoPE at the first slot. Only a write to the fourth slot seals or re-seals a
 block. Index sealing uses the upstream FP64 angle reduction; core Q/K use FP32 angle formation
@@ -340,7 +362,7 @@ RAM and disk restore read only the state sets retained by the planned reuse path
 
 Resident and RAM reuse candidates must satisfy the selected backend's readiness requirements before longest-prefix ranking; an unusable longer candidate cannot hide a usable shorter one. An exact ordinary hit requires valid tail hidden state. Each staged checkpoint's lifetime event covers both its capture and subsequent H2D readers, so releasing the head waits for its last use, not just its initial D2H capture. Retired RAM storage transfers ownership only after its retirement record is allocated. Pinned-arena allocation failure leaves existing allocations/free space intact; releasing valid blocks requires no metadata allocation.
 
-The RAM image version binds a codec-specific semantic fingerprint containing codec version, page size, physical/logical capacity, layer/head geometry, value group, and all plane orders. A mismatch rejects before any destination byte changes. Text and MTP fingerprints are independent.
+For Qwen3.8-27B, the RAM image version binds a codec-specific semantic fingerprint containing codec version, page size, physical/logical capacity, layer/head geometry, value group, and all plane orders. A mismatch rejects before any destination byte changes. Text and MTP fingerprints are independent.
 
 `--kv-ram-system-prompts N` enables retained snapshots of the exact leading system-prefix frontier inside the same arena. The frontend marks the boundary before any first-user content, and the tokenizer verifies that its encoding is an exact prefix of the full prompt without changing input tokens. Prefill splits at the boundary; capture stores only its leading mapped KV pages and current GDN/backend state, with no stale later checkpoint. Ordinary and DFlash snapshots omit the tail hidden; their strict suffix prefill supplies it. MTP retains the last normalized Text hidden and only MTP validity through F−1: the bridge column at F−1 depends on lookahead token F and is regenerated from the new user token before suffix prefill. The copy stream waits for the producing compute, and subsequent compute waits for that entry's D2H event before mutating its partial page or recurrent/cyclic state. All claims, H2D readers and retired blocks retain the existing event lifetime rules.
 
