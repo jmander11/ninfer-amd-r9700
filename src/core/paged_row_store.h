@@ -156,6 +156,7 @@ public:
 
     PagedRowStore(PagedRowFile file, const Options& options);
     ~PagedRowStore();
+    [[nodiscard]] const PagedRowFile& file() const noexcept { return file_; }
 
     PagedRowStore(const PagedRowStore&)            = delete;
     PagedRowStore& operator=(const PagedRowStore&) = delete;

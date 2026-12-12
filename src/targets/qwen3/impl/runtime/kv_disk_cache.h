@@ -99,6 +99,7 @@ struct DiskMatch {
     std::uint32_t reuse_base           = 0;
     PrefixHash128 hash_f{};
     std::uint32_t execution_frontier = 0;
+    std::uint32_t rewrite_frontier = 0; // exact continuation head, if present
 };
 
 // A caller-owned pinned image set that the restore decodes one saved checkpoint slot (matched
@@ -174,6 +175,30 @@ struct DiskRestoreTarget {
     std::uint64_t committed_generation = 0;
 
     hipStream_t stream = nullptr;
+    // The Qwen4 adapter validates its selected images before enqueuing state H2D.
+    std::function<void(std::span<const std::uint8_t>, std::span<const std::uint8_t>, hipStream_t)> exact_unpack;
+};
+
+struct ExactDiskSource {
+    std::span<const TokenId> ledger;
+    std::array<ExactRamImage, 3> heads;
+    std::array<std::span<const std::byte>, 3> state;
+    std::array<std::span<const std::byte>, 3> headers;
+    const PagedKVAllocation* pages = nullptr;
+    hipStream_t stream = nullptr;
+    std::uint64_t parent = 0;
+    bool branch = false;
+};
+
+struct DiskImageStamp {
+    std::uint64_t entry = 0, generation = 0;
+    std::uint32_t frontier = 0;
+};
+
+struct DeviceSpillResult {
+    enum class Status { Failed, Yielded, Durable };
+    Status status = Status::Failed;
+    DiskImageStamp image;
 };
 
 // Outcome of freeing one host-RAM entry for a new capture.
@@ -213,6 +238,8 @@ enum class DiskFaultPoint : std::uint8_t {
     BeforeMapRollback,
     AfterIndexBaseSync,
     AfterIndexLogSync,
+    AfterFingerprintTmpWrite,
+    AfterFingerprintTmpSync,
 };
 
 // Unlocked disk-I/O windows a test can hold open to show the index mutex stays free there.
@@ -274,7 +301,11 @@ struct DiskOpenConfig {
     std::uint32_t restore_io_threads   = 1;
     std::uint32_t pack_page_batch      = 4;
     DiskFaultPoint test_fault_point    = DiskFaultPoint::None;
+    std::function<bool(std::span<const std::byte>, std::uint32_t)> exact_image_ready;
 };
+
+[[nodiscard]] DiskFingerprint make_qwen4_disk_fingerprint(std::string model, std::string weights,
+    std::string content, Qwen4DiskProfile, const PagedKVPool&);
 
 class KVDiskCache {
 public:
@@ -289,6 +320,16 @@ public:
     [[nodiscard]] std::optional<DiskMatch> plan_match(const PreparedPromptData& prompt,
                                                       std::span<const PrefixHash128> hash_chain,
                                                       const ReuseBackendPolicy& policy = {});
+    [[nodiscard]] std::optional<DiskMatch> plan_exact(std::span<const TokenId>,
+                                                       std::span<const std::uint64_t>) const;
+    // One bounded direct spill. The caller keeps mapped pages and state immutable
+    // until finish_device_spill; no image-sized host KV allocation is made.
+    [[nodiscard]] bool begin_device_spill(const ExactDiskSource&);
+    [[nodiscard]] bool device_spill_pending() const;
+    [[nodiscard]] std::optional<DeviceSpillResult> finish_device_spill(bool wait, bool cancel = false);
+    [[nodiscard]] bool covers_exact_image(DiskImageStamp) const;
+    [[nodiscard]] bool exact_head_ready(std::uint64_t id, std::uint64_t generation,
+                                        PrefixReusePath, std::uint32_t frontier) const;
     // A nonzero `expected_committed_generation` that no longer matches the entry (a claim that
     // landed during an idle rewrite whose rollback failed) throws CacheRestoreFailure.
     [[nodiscard]] std::optional<DiskRestoredHost>
@@ -319,6 +360,7 @@ public:
     [[nodiscard]] bool ram_is_durable(std::uint64_t ram_id) const;
 
     void request_idle_spill();
+    void request_exact_write_behind(std::uint64_t ram_id);
     // Engine idleness, independent of opportunistic write-behind during decoding.
     void set_cache_idle(bool idle);
     void cancel_idle_spill();
@@ -644,6 +686,7 @@ private:
         std::vector<TokenId> ledger;
         ResidentPrefixIdentity identity;
         std::vector<std::uint64_t> uncertainty_ids;
+        std::array<bool, 3> exact_ready{};
         bool pinned      = false;
         bool unavailable = false;
         // Selected by an eviction whose tombstone is being written with the mutex released.
@@ -739,6 +782,11 @@ private:
         std::uint32_t main_pages    = 0;
         std::uint32_t backend_pages = 0;
         KVRamCache::HostKvView image;
+        std::array<std::span<const std::byte>, 3> exact_images{};
+        std::array<ExactRamImage, 3> exact_heads{};
+        const PagedKVAllocation* direct_pages = nullptr;
+        bool direct_branch = false;
+        bool direct_yielded = false;
         RamRestoredHost host;
         std::vector<EncodedStateBlob> encoded_state;
         std::size_t next_encoded_state = 0;
@@ -955,7 +1003,6 @@ private:
     void open_directory();
     void acquire_lock();
     void release_lock() noexcept;
-    void load_or_write_fingerprint();
     void open_pack_store();
     void persist_packset(std::uint64_t generation, std::uint64_t reserved_next_id) const;
     void load_pack_map();
@@ -1069,6 +1116,11 @@ private:
     void maybe_spill_encode_hold(const std::atomic<bool>* cancel) const;
     void maybe_hold_unlocked_io(DiskUnlockedIo window) const;
     bool prepare_spill(std::uint64_t ram_id, bool emergency, std::unique_lock<std::mutex>& lock);
+    bool install_spill(SpillSession, std::unique_lock<std::mutex>&);
+    void start_device_spill(std::unique_lock<std::mutex>&);
+    void reset_spill() noexcept;
+    void set_exact_spill(SpillSession&, std::span<const TokenId>, const std::array<ExactRamImage, 3>&);
+    [[nodiscard]] bool device_spill_startable() const noexcept;
     void spill_one_page(SpillSession& session, std::uint32_t pool, std::uint32_t logical,
                         std::unique_lock<std::mutex>& lock);
     void spill_page_batch(SpillSession& session, std::span<const Job> jobs,
@@ -1238,6 +1290,7 @@ private:
     std::size_t backend_scatter_page_bytes_                = 0;
 
     struct ImmediateStateSlices {
+        std::span<std::uint8_t> exact_current, exact_rewrite;
         std::span<std::uint8_t> gdn_conv;
         std::span<std::uint8_t> gdn_rec;
         std::span<std::uint8_t> hidden;
@@ -1473,6 +1526,18 @@ private:
     std::atomic<bool> force_zstd_fail_{false};
     std::filesystem::path canonical_location_;
     std::vector<std::uint64_t> branch_shared_ids_;
+    struct DirectSpill {
+        enum class Phase { Requested, Preparing, Installed, Settled };
+        Phase phase = Phase::Requested;
+        SpillSession session;
+        std::array<std::span<const std::byte>, 3> state;
+        std::array<std::vector<std::byte>, 3> headers;
+        DeviceSpillResult result;
+    };
+    std::optional<DirectSpill> direct_spill_;
+    std::optional<PinnedHostBuffer> direct_bounce_, direct_states_;
+    hipStream_t direct_stream_ = nullptr;
+    hipEvent_t direct_ready_ = nullptr;
 };
 
 DiskFingerprint

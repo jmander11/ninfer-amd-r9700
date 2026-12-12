@@ -1,6 +1,10 @@
 #include "targets/qwen4/impl/ngram_table.h"
 
 #include <nlohmann/json.hpp>
+#include <openssl/evp.h>
+
+#include <cstdlib>
+#include <memory>
 
 #include "core/host_memory.h"
 
@@ -182,6 +186,33 @@ NgramTable::NgramTable(OpenedFile opened, const Options& options)
       store_(std::move(opened.file), PagedRowStore::Options{.layout     = opened.layout,
                                                             .cache_rows = options.cache_rows,
                                                             .io_threads = options.io_threads}) {}
+
+std::string NgramTable::content_identity() const {
+    constexpr std::size_t chunk = 8U << 20;
+    void* aligned = nullptr;
+    if (::posix_memalign(&aligned, kRowStorePageBytes, chunk)) throw std::bad_alloc();
+    const std::unique_ptr<void, decltype(&std::free)> buffer(aligned, &std::free);
+    const std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> hash(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
+    const auto check = [](int ok) { if (ok != 1) throw std::runtime_error("Qwen4 n-gram SHA-256 failed"); };
+    if (!hash) throw std::bad_alloc();
+    check(EVP_DigestInit_ex(hash.get(), EVP_sha256(), nullptr));
+    const auto& file = store_.file();
+    for (std::int64_t offset = 0; offset < file.bytes();) {
+        const auto bytes = std::min<std::int64_t>(chunk, file.bytes() - offset);
+        file.read(static_cast<std::uint8_t*>(aligned), bytes, offset);
+        check(EVP_DigestUpdate(hash.get(), aligned, bytes));
+        offset += bytes;
+    }
+    std::array<unsigned char, 32> digest{};
+    check(EVP_DigestFinal_ex(hash.get(), digest.data(), nullptr));
+    std::string result;
+    for (const auto byte : digest) {
+        constexpr std::string_view hex = "0123456789abcdef";
+        result += hex[byte >> 4];
+        result += hex[byte & 15];
+    }
+    return result;
+}
 
 std::uint64_t NgramTable::resident_peak_bytes(std::uint64_t capacity_bytes) const {
     static_cast<void>(store_.resident_slots(capacity_bytes));

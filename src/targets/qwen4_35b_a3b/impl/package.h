@@ -34,7 +34,7 @@ struct Instance {
     };
 
     Instance(std::unique_ptr<Loaded> loaded, DeviceContext& device, const EngineOptions& options,
-             const artifact::LoadProgress* progress);
+             const artifact::LoadProgress* progress, const artifact::Reader&);
     ~Instance();
 
     std::unique_ptr<Loaded> loaded;

@@ -202,7 +202,8 @@ struct RamCaptureResult {
 
 // A closed alternate record for exact text-only continuations (Qwen4). The
 // target owns image schemas and validation; the arena only owns byte extents,
-// input identity, claims and fences. These entries never enter the Qwen3 disk path.
+// input identity, claims and fences. Only ordinary retained entries can
+// lend this view to the disk spill worker.
 struct ExactRamImage {
     PrefixReusePath path = PrefixReusePath::FullReset;
     std::uint32_t frontier = 0;
@@ -268,7 +269,8 @@ public:
     // Credits own real contiguous arena blocks; live images borrow them and are never indexed.
     // Returns false when contiguous capacity or host metadata cannot be secured. Existing
     // credits/images remain valid; unclaimed optional prefixes may be evicted while trying.
-    [[nodiscard]] bool reserve_live_credit(std::uint64_t owner, std::size_t bytes);
+    [[nodiscard]] bool reserve_live_credit(std::uint64_t owner, std::size_t bytes,
+                                           std::vector<std::uint64_t>* retired_ordinary = nullptr);
     void release_live_credit(std::uint64_t owner);
     [[nodiscard]] std::pair<void*, std::size_t> live_credit_view(std::uint64_t owner) const;
     void retire_live_image(std::uint64_t id);
@@ -289,7 +291,8 @@ public:
         ExactRamRecord, hipStream_t stream, std::span<const std::uint64_t> keep,
         const std::function<void(std::span<std::byte> pages, std::span<std::byte> images,
                                  std::span<std::byte> live_tail)>& enqueue,
-        std::uint64_t live_owner = 0);
+        std::uint64_t live_owner = 0, bool defer_ordinary_eviction = false,
+        bool allow_system_eviction = true);
     void restore_exact(std::uint64_t id, hipStream_t stream,
                        const std::function<void(const ExactRamView&)>& enqueue);
     [[nodiscard]] bool is_system_prompt(std::uint64_t entry_id) const;
@@ -344,6 +347,7 @@ public:
     };
 
     [[nodiscard]] HostKvView host_kv(std::uint64_t entry_id) const;
+    [[nodiscard]] ExactRamView exact_spill_view(std::uint64_t entry_id) const;
     RamRestoredHost unpack_device(std::uint64_t entry_id, const RamRestoreTarget& target);
     // Copies out of a restored entry's block on the cache's host-copy stream after
     // `image_fences` (the destination images' fences, re-recorded after the copies). No stream

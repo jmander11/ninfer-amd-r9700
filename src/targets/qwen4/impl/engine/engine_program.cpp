@@ -8,7 +8,9 @@
 #include "ninfer/ops/token_logprobs.h"
 #include "runtime/contract/typical_cycle.h"
 #include "targets/qwen3/impl/runtime/score_index.h"
-#include "targets/qwen3/impl/runtime/kv_ram_cache.h"
+#include "targets/qwen3/impl/runtime/kv_disk_cache.h"
+#include "runtime/engine/idle_lane_policy.h"
+#include "targets/qwen4/impl/runtime/idle_extents.h"
 #include "targets/qwen4/impl/runtime/stream_safety.h"
 #include "targets/qwen4/impl/runtime/draft_round.h"
 #include "targets/qwen4/impl/runtime/speculation_log.h"
@@ -108,6 +110,10 @@ struct EngineProgram::Impl {
         std::uint32_t output_limit = 0, window_output = 0;
         bool retain_resident = false, turn_closed = false;
         std::uint64_t recency = 0;
+        std::uint64_t disk_parent = 0;
+        std::uint64_t idle_ram = 0;
+        tier::DiskImageStamp direct_image;
+        bool direct_full = false, direct_branch = false;
         TokenId next_input = -1; // only set when executor commits a generated token
         bool typical_cycle = false;
         GenerationTimings timings;
@@ -135,18 +141,39 @@ struct EngineProgram::Impl {
 
     Impl(DeviceContext& context, const ModelView& model, const ExpertRecordSource& experts,
          const NgramHashConstants& hash, const std::filesystem::path& table, ProgramOptions opts,
-         std::size_t dense_bytes, const artifact::LoadProgress* progress)
+         std::size_t dense_bytes, const artifact::LoadProgress* progress, DiskArtifactIdentity identity)
         : device(context), options(opts), dense_device_bytes(dense_bytes),
           free_after_dense(context.available_vram()), layout(opts.lanes), backing(layout.bytes),
           host_input(sizeof(SampleInput)), host_output(sizeof(SampleOutput)),
           host_masks(sizeof(std::uint32_t) * kWords * opts.lanes),
           workspace(layout.workspace.bind(storage())),
-          program(context, model, experts, hash, table, sampler_already_allocated(opts), progress) {
+          program(context, model, experts, hash, table, sampler_already_allocated(opts), progress),
+          idle(opts.idle_timeout) {
         if (!opts.speculation_log.empty()) numeric.emplace(opts.speculation_log);
         if (opts.reserve_kv_ram_bytes) ram.emplace(opts.reserve_kv_ram_bytes, opts.system_prompt_limit);
+        if (opts.disk_capacity) {
+            auto computation = "qsa-r9700-v1/" + std::to_string(static_cast<int>(opts.codec)) +
+                "/g16/blocks4/" + std::to_string(static_cast<int>(opts.select_budget)) + "/" +
+                std::to_string(static_cast<int>(opts.prefill_activation)) + "/image/taps-next-read-v1/" +
+                std::to_string(ContinuationHeader::kVersion) + "/" +
+                std::to_string(opts.draft_tokens.value_or(-1)) + "/" +
+                program.ngram_content_identity() + "/" + identity.frontend;
+            auto fp = tier::make_qwen4_disk_fingerprint(std::move(identity.model), std::move(identity.weights),
+                std::move(identity.tensors), {image_bytes(), std::move(computation)}, program.kv_pool());
+            disk.emplace(tier::DiskOpenConfig{.location = opts.disk_location, .capacity_bytes = opts.disk_capacity,
+                .compress = opts.disk_compress, .max_context = static_cast<std::uint32_t>(opts.context_tokens),
+                .ram = &*ram, .fingerprint = std::move(fp), .text_pool = &program.kv_pool(),
+                .logical_page_bytes = program.page_image_bytes(1), .restore_io_threads = tier::kKvDiskRestoreIoThreads,
+                .exact_image_ready = [this](auto bytes, auto frontier) { return program.disk_image_ready(bytes, frontier); }});
+            direct_image = DeviceBuffer(program.continuation_layout().bytes);
+        }
     }
 
-    ~Impl() { drain_or_abort(device.copy_stream); drain_or_abort(device.stream); }
+    ~Impl() {
+        if (direct_lane) (void)disk->finish_device_spill(true, true);
+        drain_or_abort(device.copy_stream);
+        drain_or_abort(device.stream);
+    }
 
     void append_ledger(std::uint32_t lane, std::span<const TokenId> tokens) {
         auto& entry = lanes[lane];
@@ -202,8 +229,24 @@ struct EngineProgram::Impl {
         s.suspension_bytes = execution_window(s.prompt_tokens, s.window_output_tokens, 0, 0,
             rewrite + plan.captures_rollback(), tracks_counts(plan.execution.sampling)).suspension_bytes;
     }
+    struct CaptureImage {
+        ContinuationHeader current;
+        tier::ExactRamRecord record;
+        bool cut;
+        [[nodiscard]] std::size_t bytes() const {
+            return tier::ExactRamRecord::packed_bytes(current.frontier, record.page_bytes,
+                record.image_count() * record.image_bytes, record.live_tail_bytes);
+        }
+    };
+    [[nodiscard]] CaptureImage capture_image(std::uint32_t lane, bool system, bool full, std::uint64_t owner);
     [[nodiscard]] std::uint64_t capture(std::uint32_t lane, bool system, bool full,
-                                        std::span<const std::uint64_t> keep, std::uint64_t owner = 0);
+        std::span<const std::uint64_t> keep, std::uint64_t owner = 0, bool may_block = true,
+        bool* deferred = nullptr, bool hold_for_expiry = false);
+    enum class DirectResult { Durable, Pending, Failed };
+    DirectResult spill_direct(std::uint32_t lane, bool full, bool wait);
+    [[nodiscard]] bool direct_covers(std::uint32_t lane, bool full) const;
+    void release_ram_claim(std::uint64_t id);
+    void leave_idle(std::uint32_t lane);
     [[nodiscard]] std::pair<ContinuationHeader, std::span<const std::byte>> read_image(
         const tier::ExactRamView&, std::size_t index) const;
     [[nodiscard]] std::optional<tier::ExactRamMatch> ram_match(std::span<const TokenId> ids,
@@ -410,15 +453,22 @@ struct EngineProgram::Impl {
     std::optional<SpeculationLog> numeric;
     std::uint64_t next_serial = 0, batch_serial = 0, retain_clock = 0;
     std::optional<tier::KVRamCache> ram;
+    DeviceBuffer direct_image;
+    std::optional<tier::KVDiskCache> disk;
+    IdleLanePolicy idle;
+    std::optional<std::uint32_t> direct_lane;
+    bool direct_full = false;
+    std::uint64_t restore_ticket = 0;
     std::unordered_map<std::uint64_t, Suspended> suspended;
 };
 
 EngineProgram::EngineProgram(DeviceContext& device, const ModelView& model,
                              const ExpertRecordSource& experts, const NgramHashConstants& hash,
                              const std::filesystem::path& table, ProgramOptions opts,
-                             std::size_t dense_device_bytes, const artifact::LoadProgress* progress)
+                             std::size_t dense_device_bytes, const artifact::LoadProgress* progress,
+                             DiskArtifactIdentity identity)
     : impl_(std::make_unique<Impl>(device, model, experts, hash, table, opts, dense_device_bytes,
-                                   progress)) {}
+                                   progress, std::move(identity))) {}
 EngineProgram::~EngineProgram() = default;
 
 RequestBasePlan EngineProgram::plan_request_base(const qwen3::PreparedPrompt& prompt,
@@ -558,6 +608,7 @@ PrefillStepResult EngineProgram::start_prefill_lane(std::uint32_t lane, qwen3::P
     auto& self = *impl_;
     auto& entry = self.lanes.at(lane);
     if (!can_admit_lane(lane, plan)) throw std::logic_error("Qwen4 prefill lacks its reservation");
+    self.leave_idle(lane);
     auto data = qwen3::PreparedPromptAccess::take(std::move(prompt));
     if (data.token_ids.size() != plan.summary().prompt_tokens)
         throw std::logic_error("Qwen4 prefill prompt differs from its plan");
@@ -953,6 +1004,7 @@ bool EngineProgram::retain_reusable_lane(std::uint32_t lane) {
     self.program.resize(lane, static_cast<int>(entry.ledger.size()));
     entry.phase = Impl::Phase::Retained;
     entry.recency = ++self.retain_clock;
+    self.idle.idle(lane, Clock::now());
     entry.output = nullptr;
     entry.next_input = -1;
     return true;
@@ -1007,17 +1059,31 @@ void EngineProgram::fork_retained_lane(std::uint32_t to, std::uint32_t from, con
     }
     const auto [header, image] = self.checkpoint(from, plan.summary().disk_reuse_path);
     const auto ledger = std::span(src.ledger).first(reuse);
-    self.program.fork_resident(to, from, reserve_tokens(plan.summary()), ledger, header, image);
+    // This foreground read refreshes recency without taking ownership from an
+    // already-started background capture: both only read the immutable source.
+    auto& source = self.lanes[from];
+    self.idle.activity(from);
+    const auto refresh = [&] {
+        const auto now = Clock::now();
+        source.recency = ++self.retain_clock;
+        self.idle.idle(from, now);
+        if (source.idle_ram || self.direct_lane == from) self.idle.await_capture(from, now);
+    };
+    try {
+        self.program.fork_resident(to, from, reserve_tokens(plan.summary()), ledger, header, image);
+    } catch (...) {
+        refresh();
+        throw;
+    }
+    refresh();
     dst.ledger.assign(ledger.begin(), ledger.end());
     dst.hashes.assign(src.hashes.begin(), src.hashes.begin() + reuse + 1);
     dst.phase = Impl::Phase::Staged;
 }
 
-std::uint64_t EngineProgram::Impl::capture(std::uint32_t lane, bool system, bool full,
-                                           std::span<const std::uint64_t> keep, std::uint64_t owner) {
+EngineProgram::Impl::CaptureImage EngineProgram::Impl::capture_image(
+    std::uint32_t lane, bool system, bool full, std::uint64_t owner) {
     const auto& entry = lanes[lane];
-    if (!ram || (!owner && (!entry.retain_resident || !entry.execution.cache_write)) ||
-        !program.continuation_ready(lane)) return 0;
     check_ledger(lane);
     const bool cut = !full && !system && entry.turn_closed && entry.rewrite_spec &&
         entry.rewrite_spec->kind == qwen3::RewriteCheckpointKind::TurnClosure &&
@@ -1037,27 +1103,59 @@ std::uint64_t EngineProgram::Impl::capture(std::uint32_t lane, bool system, bool
     exact.page_bytes = program.page_image_bytes(mapped);
     exact.image_bytes = image_bytes();
     exact.live_tail_bytes = owner && tracks_counts(entry.execution.sampling) ? kCountBytes : 0;
+    return {current, exact, cut};
+}
+
+std::uint64_t EngineProgram::Impl::capture(std::uint32_t lane, bool system, bool full,
+    std::span<const std::uint64_t> keep, std::uint64_t owner, bool may_block, bool* deferred,
+    bool hold_for_expiry) {
+    const auto& entry = lanes[lane];
+    if (!ram || (!owner && (!entry.retain_resident || !entry.execution.cache_write)) ||
+        !program.continuation_ready(lane)) return 0;
+    const auto [current, exact, cut] = capture_image(lane, system, full, owner);
+    const auto mapped = owner ? program.mapped_pages(lane) : pages_for_tokens(current.frontier);
     device.order_copy_after_compute();
-    return ram->capture_exact(system, std::span(entry.ledger).first(current.frontier), exact,
-        device.copy_stream, keep, [&](auto pages, auto images, auto live_tail) {
-            program.pack_pages(lane, mapped, pages, device.copy_stream);
-            const std::array headers{current, entry.rewrite, entry.rollback};
-            for (std::size_t i = 0; i < headers.size(); ++i) {
-                if (!exact.images[i].frontier) continue;
-                auto image = images.subspan(exact.image_count(i) * exact.image_bytes, exact.image_bytes);
-                std::memset(image.data(), 0, ContinuationHeader::kStorageBytes);
-                std::memcpy(image.data(), &headers[i], sizeof(ContinuationHeader));
-                const auto payload = image.subspan(ContinuationHeader::kStorageBytes);
-                if (i == 0 && !cut) program.pack_continuation(lane, payload, hipMemcpyDeviceToHost,
-                                                              device.copy_stream);
-                else HIP_CHECK(hipMemcpyAsync(payload.data(), program.checkpoint_storage(lane,
-                       i == 2 ? 1 : 0).data(), payload.size(), hipMemcpyDeviceToHost, device.copy_stream));
-            }
-            if (!live_tail.empty()) {
-                HIP_CHECK(hipMemcpyAsync(live_tail.data(), counts(lane).data, live_tail.size(),
-                                         hipMemcpyDeviceToHost, device.copy_stream));
-            }
-        }, owner).entry_id;
+    const auto enqueue = [&](auto pages, auto images, auto live_tail) {
+        program.pack_pages(lane, mapped, pages, device.copy_stream);
+        const std::array headers{current, entry.rewrite, entry.rollback};
+        for (std::size_t i = 0; i < headers.size(); ++i) {
+            if (!exact.images[i].frontier) continue;
+            auto image = images.subspan(exact.image_count(i) * exact.image_bytes, exact.image_bytes);
+            std::memset(image.data(), 0, ContinuationHeader::kStorageBytes);
+            std::memcpy(image.data(), &headers[i], sizeof(ContinuationHeader));
+            const auto payload = image.subspan(ContinuationHeader::kStorageBytes);
+            if (i == 0 && !cut) program.pack_continuation(lane, payload, hipMemcpyDeviceToHost, device.copy_stream);
+            else HIP_CHECK(hipMemcpyAsync(payload.data(), program.checkpoint_storage(lane, i == 2 ? 1 : 0).data(),
+                                          payload.size(), hipMemcpyDeviceToHost, device.copy_stream));
+        }
+        if (!live_tail.empty()) {
+            HIP_CHECK(hipMemcpyAsync(live_tail.data(), counts(lane).data, live_tail.size(),
+                                     hipMemcpyDeviceToHost, device.copy_stream));
+        }
+    };
+    bool allow_system_eviction = !disk;
+    for (;;) {
+        const auto result = ram->capture_exact(system, std::span(entry.ledger).first(current.frontier),
+                                               exact, device.copy_stream, keep, enqueue, owner,
+                                               disk.has_value(), allow_system_eviction);
+        if (result.entry_id) {
+            if (hold_for_expiry) ram->claim(result.entry_id);
+            if (disk && !system && !owner) disk->note_ram_resident(result.entry_id, entry.disk_parent);
+            return result.entry_id;
+        }
+        if (!disk || owner || result.status != tier::RamCaptureStatus::NeedsEviction) return 0;
+        // Disk policy only sees ordinary victims. If those cannot make room, an
+        // anchor may replace a RAM-only system entry in LRU order.
+        const auto reclaimed = disk->reclaim_ram_entry(may_block, keep);
+        if (reclaimed == tier::RamReclaim::Evicted || reclaimed == tier::RamReclaim::Retry) continue;
+        if (reclaimed == tier::RamReclaim::Pending) {
+            if (deferred) *deferred = true;
+        } else if (system) {
+            allow_system_eviction = true;
+            continue;
+        }
+        return 0;
+    }
 }
 
 std::pair<ContinuationHeader, std::span<const std::byte>> EngineProgram::Impl::read_image(
@@ -1073,6 +1171,7 @@ std::pair<ContinuationHeader, std::span<const std::byte>> EngineProgram::Impl::r
 }
 
 #include "targets/qwen4/impl/engine/execution_windows_impl.h"
+#include "targets/qwen4/impl/engine/kv_tiers_impl.h"
 
 RequestPlan EngineProgram::plan_ram_reuse(const qwen3::PreparedPrompt& prompt, const RequestBasePlan& base) const {
     const auto& data = qwen3::PreparedPromptAccess::view(prompt);
@@ -1097,16 +1196,32 @@ tier::KvRamSnapshot EngineProgram::kv_ram_snapshot() const noexcept {
 tier::KvRamCopySeconds EngineProgram::harvest_kv_ram_copy_seconds() {
     return impl_->ram ? impl_->ram->harvest_copy_seconds() : tier::KvRamCopySeconds{};
 }
-bool EngineProgram::capture_retained_lane(std::uint32_t lane, std::uint64_t* id, bool,
+bool EngineProgram::capture_retained_lane(std::uint32_t lane, std::uint64_t* id, bool may_block,
                                           bool* deferred, std::span<const std::uint64_t> keep) {
     if (deferred) *deferred = false;
-    const auto captured = has_retained_lane(lane) ? impl_->capture(lane, false, false, keep) : 0;
+    if (id) *id = 0;
+    auto& s = *impl_;
+    if (!retained_lane_cache_writable(lane)) return false;
+    auto& entry = s.lanes[lane];
+    if (s.direct_covers(lane, false)) return false;
+    if (entry.idle_ram) {
+        if (may_block) s.ram->wait_entry_copies(entry.idle_ram);
+        else if (deferred) *deferred = !s.ram->copies_ready(entry.idle_ram);
+        return false;
+    }
+    const auto image = s.capture_image(lane, false, false, 0);
+    if (s.disk && (s.direct_lane == lane || image.bytes() > s.options.reserve_kv_ram_bytes)) {
+        const auto outcome = s.spill_direct(lane, false, may_block);
+        if (deferred) *deferred = outcome == Impl::DirectResult::Pending;
+        return false;
+    }
+    const auto captured = s.capture(lane, false, false, keep, 0, may_block, deferred);
     if (id) *id = captured;
     return captured != 0;
 }
-bool EngineProgram::preserve_retained_lane(std::uint32_t lane, std::uint64_t& id, bool, bool& deferred) {
+bool EngineProgram::preserve_retained_lane(std::uint32_t lane, std::uint64_t& id, bool may_block, bool& deferred) {
     deferred = false;
-    id = has_retained_lane(lane) ? impl_->capture(lane, false, true, {}) : 0;
+    id = has_retained_lane(lane) ? impl_->capture(lane, false, true, {}, 0, may_block, &deferred) : 0;
     return id != 0;
 }
 void EngineProgram::retarget_plan_to_ram(RequestPlan& plan, std::uint64_t id) {
@@ -1115,12 +1230,16 @@ void EngineProgram::retarget_plan_to_ram(RequestPlan& plan, std::uint64_t id) {
     plan.source_lane.reset();
 }
 void EngineProgram::claim_ram_entry(std::uint64_t id) { impl_->ram->claim(id); }
-void EngineProgram::release_ram_entry(std::uint64_t id) { impl_->ram->release(id); }
-void EngineProgram::discard_ram_capture(std::uint64_t id) { impl_->ram->discard(id); }
+void EngineProgram::release_ram_entry(std::uint64_t id) { impl_->release_ram_claim(id); }
+void EngineProgram::discard_ram_capture(std::uint64_t id) {
+    if (impl_->disk) impl_->disk->abandon_ram_spill(id);
+    impl_->ram->discard(id);
+}
 void EngineProgram::restore_ram_entry(std::uint32_t lane, std::uint64_t id, const RequestPlan& plan) try {
     auto& self = *impl_;
     auto& entry = self.lanes.at(lane);
     if (entry.phase != Impl::Phase::Free) throw std::logic_error("Qwen4 RAM restore requires a free lane");
+    entry.disk_parent = self.ram->disk_entry_id(id);
     self.ram->restore_exact(id, self.device.copy_stream, [&](const tier::ExactRamView& view) {
         const auto reuse = plan.summary().reusable_prompt_tokens;
         const auto& heads = view.record.images;
@@ -1154,8 +1273,13 @@ void EngineProgram::restore_ram_entry(std::uint32_t lane, std::uint64_t id, cons
                               CacheRestoreFailureKind::DestinationUnavailable);
 }
 void EngineProgram::finish_ram_restore(std::uint64_t id, CacheReadIntent intent) {
-    if (intent == CacheReadIntent::Fork) impl_->ram->release_restored(id);
-    else impl_->ram->consume(id); // System entries remain indexed for either intent.
+    if (intent == CacheReadIntent::Fork) {
+        impl_->ram->release_restored(id);
+        if (impl_->disk) impl_->disk->request_exact_write_behind(id);
+    } else {
+        if (impl_->disk && !impl_->ram->is_system_prompt(id)) impl_->disk->forget_ram_resident(id);
+        impl_->ram->consume(id); // System entries remain indexed for either intent.
+    }
 }
 bool EngineProgram::ram_restore_ready(std::uint64_t id) const { return impl_->ram->copies_ready(id); }
 bool EngineProgram::kv_ram_copies_ready() const {
@@ -1172,19 +1296,35 @@ void EngineProgram::wait_kv_ram_copies() {
 }
 void EngineProgram::wait_kv_ram_copies_on_compute() {
     if (impl_->ram) impl_->ram->wait_pending_copies_on_stream(impl_->device.stream);
+    if (impl_->restore_ticket) {
+        impl_->disk->wait_copies_on_stream(impl_->device.stream, impl_->restore_ticket);
+        impl_->disk->release_restore_ticket(std::exchange(impl_->restore_ticket, 0));
+    }
 }
 void EngineProgram::synchronize_all() { impl_->device.synchronize_all(); }
-void EngineProgram::shutdown_kv_tiers(const LoadProgress&) {
+void EngineProgram::shutdown_kv_tiers(const LoadProgress& progress) {
     while (!impl_->suspended.empty()) {
         const auto owner = impl_->suspended.begin()->first;
         discard_suspended(owner);
         release_suspension_credit(owner);
+    }
+    cancel_disk_restore();
+    if (impl_->disk) {
+        if (impl_->direct_lane) (void)impl_->spill_direct(*impl_->direct_lane, true, true);
+        for (std::uint32_t lane = 0; lane < static_cast<std::uint32_t>(impl_->options.lanes); ++lane) {
+            (void)capture_retained_lane(lane, nullptr, true, nullptr, {});
+        }
+        impl_->disk->flush_not_durable_ram([&](auto done, auto total) {
+            if (progress.callback) progress.callback("kv-disk save cache entries", done, total);
+        });
+        impl_->disk->wait_idle_and_fsync();
     }
     wait_kv_ram_copies();
 }
 
 void EngineProgram::abort_lane(std::uint32_t lane) noexcept {
     auto& self = *impl_;
+    self.leave_idle(lane);
     self.program.close(static_cast<int>(lane));
     self.lanes[lane] = {};
 }
@@ -1237,7 +1377,12 @@ ScoreResult EngineProgram::score(qwen3::PreparedPrompt&& prompt, RequestPlan&& p
         const auto pool = self.program.pool_snapshot();
         if (free && pages_for_tokens(n) <= pool.page_group_count - pool.entitled_pages) break;
         if (!oldest) throw std::logic_error("Qwen4 scoring cannot fund a lane on the idle Engine");
-        if (const auto id = self.capture(*oldest, false, true, {})) {
+        if (retained_lane_cache_writable(*oldest) && self.disk &&
+            (self.direct_lane == *oldest ||
+             self.capture_image(*oldest, false, true, 0).bytes() > self.options.reserve_kv_ram_bytes)) {
+            (void)self.spill_direct(*oldest, true, true);
+            (void)self.disk->harvest_copy_seconds();
+        } else if (const auto id = self.capture(*oldest, false, true, {})) {
             self.ram->wait_entry_copies(id);
             // Scoring owns this capture; settle it into lifetime totals, not a generation bill.
             (void)self.ram->harvest_copy_seconds();
@@ -1289,6 +1434,11 @@ MemorySummary EngineProgram::memory_summary() const {
     out.kv_ram_capacity_bytes = ram.capacity_bytes;
     out.kv_ram_used_bytes = ram.used_bytes;
     out.kv_ram_entry_count = ram.entry_count;
+    out.kv_disk_capacity_bytes = self.options.disk_capacity;
+    if (const auto disk = try_kv_disk_snapshot()) {
+        out.kv_disk_used_bytes = disk->used_bytes;
+        out.kv_disk_entry_count = disk->entry_count;
+    }
     out.kv_payload_bytes = plan_qsa_cache(layout, self.options.codec, mem.context_tokens,
                                          mem.pages, self.options.lanes).storage.payload_bytes();
     return out;
@@ -1306,7 +1456,7 @@ KvCapacityResolution EngineProgram::capacity_resolution(KvCapacityMode mode) con
     // of the routed weights to the pre-runtime free budget, then charge every runtime cost.
     const auto after_weights = self.free_after_dense - mem.resident_expert_bytes;
     const auto reservation = fixed + mem.pool_bytes;
-    const auto available_at_ready = self.ram ? self.device.available_vram() : mem.free_at_ready;
+    const auto available_at_ready = self.ram || self.disk ? self.device.available_vram() : mem.free_at_ready;
     if (available_at_ready < mem.headroom_bytes)
         throw std::runtime_error("Qwen4 KV RAM registration exhausted the configured VRAM headroom");
     if (reservation > after_weights || mem.headroom_bytes > after_weights - reservation)

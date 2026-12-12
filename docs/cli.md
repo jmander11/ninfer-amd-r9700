@@ -121,8 +121,12 @@ INT8 table. `--ngram-ram-capacity MiB` optionally puts a scale-ranked subset in 
 512 blocks; `--expert-prefill-activation a16|a8` defaults to `a16` (decode remains A16).
 `--prefill-chunk` accepts 1–16,384 tokens. The G16 build supports `--kv-cache nvfp4`
 (default) or `tq-k4-v3`, not `fp8-int4`. Qwen4 supports exact resident prefix reuse and the
-optional completed-prefix and system-prefix RAM caches. It does not support Vision, graph-off
-decode, the context-checkpoint ladder, live RAM suspension, or the KV disk tier.
+optional RAM and persistent SSD completed-prefix caches. The SSD tier requires KV RAM and a
+separate `--kv-disk-location` for each computation profile; a mismatch is rejected on open.
+System anchors and suspended live requests are RAM-only. With RAM enabled, retained non-newest
+lanes can expire after `--kv-idle-timeout SECONDS` (default 30, 0 disables) if the pool has
+fewer free whole extents than `--kv-idle-headroom TOKENS` (default 200,000, rounded up).
+Qwen4 does not support Vision, graph-off decode or the context-checkpoint ladder.
 
 The CLI enables adaptive DFlash through K7 when the Qwen4 artifact bundles the companion;
 with a base artifact, speculation defaults to off. `--spec none` disables it even on a bundle.
@@ -158,11 +162,11 @@ runtime reservation; free after startup is a separate measurement.
 | `--kv-cache fp8-int4\|nvfp4\|tq-k4-v3` | growing KV codec; both targets accept `nvfp4` and `tq-k4-v3`; only Qwen3.8-27B accepts `fp8-int4` | `nvfp4` |
 | `--kv-capacity N\|auto` | explicit shared Main Text KV capacity, or maximize it from remaining GPU memory; omitted means `--max-context` | `2048` |
 | `--kv-capacity-headroom MiB` | device memory `--kv-capacity auto` leaves free; requires `auto` | `32` |
-| `--kv-ram-capacity off\|N` | pinned host capacity in MiB for completed prefixes; Qwen3.8-27B also enables live suspension and output windows up to 8192 tokens | `off` |
+| `--kv-ram-capacity off\|N` | pinned host capacity in MiB for completed prefixes and live suspension; enables output windows up to 8192 tokens | `off` |
 | `--kv-ram-system-prompts N` | Retain up to N rendered system prefixes in the RAM budget; requires RAM capacity when nonzero | `0` |
 | `--kv-disk-capacity off\|N` | SSD KV prefix-cache capacity in MiB of allocated pack extents; `off` disables the tier | `off` |
 | `--kv-disk-location PATH` | directory for the SSD page store; required iff `--kv-disk-capacity` is enabled | unset |
-| `--kv-disk-compress off\|zstd` | zstd-1 on new GDN/hidden/cyclic writes; KV pages stay uncompressed | `off` |
+| `--kv-disk-compress off\|zstd` | zstd-1 on new continuation-state writes; KV pages stay uncompressed | `off` |
 | `--prefill-chunk N` | text-prefill chunk: Qwen3.8-27B accepts multiples of 128 in [128,8192]; Qwen4 accepts [1,16384] | `2048` |
 | `--max-new N` | requested output-token limit | `128` |
 | `--device N` | HIP device index | `0` |
@@ -262,7 +266,7 @@ Qwen4 keeps two fixed device checkpoint images per lane (rewrite and occupied-tu
 
 `N` must be a positive decimal integer; `0` is rejected. This is not a token capacity and does not enlarge the GPU pool. The RAM tier shares the driver-backed GTT budget with checkpoint slabs, mapped weights, transfer staging and runtime host buffers; host RAM availability alone does not guarantee allocation. Startup reports the requested allocation and remaining GTT budget when insufficient, rather than silently reducing capacity. The engine changes no system-wide compaction setting.
 
-On Qwen3.8-27B only, `--kv-disk-capacity N` is a third-tier SSD budget in MiB of allocated pack extents, including retired extents still read by a restore; freed ranges are punched out of the pack files, so the location's filesystem must support hole punching (ext4, XFS and ZFS do). It requires `--kv-ram-capacity > 0` and `--kv-disk-location PATH`. Location without capacity is an error. `--kv-disk-compress zstd` compresses new GDN/hidden/cyclic blobs only; KV pages are never application-compressed. Disk is inclusive: a VRAM or RAM hit does not delete the committed SSD generation. Equal reuse prefers VRAM, then RAM, then disk.
+On both targets, `--kv-disk-capacity N` is a third-tier SSD budget in MiB of allocated pack extents, including retired extents still read by a restore; freed ranges are punched out of the pack files, so the location's filesystem must support hole punching (ext4, XFS and ZFS do). It requires `--kv-ram-capacity > 0` and `--kv-disk-location PATH`. Location without capacity is an error. `--kv-disk-compress zstd` compresses new continuation-state objects only; KV pages are never application-compressed. Disk is inclusive: a VRAM or RAM hit does not delete the committed SSD generation. Equal reuse prefers VRAM, then RAM, then disk.
 
 Disk format v8 fingerprints canonical logical KV pages and persistent-state dimensions, excluding GPU pool and DFlash cyclic lane capacities. A compatible directory can reopen across `--vision` on/off and automatic capacity changes. Media content remains part of each entry identity. The artifact fingerprint is SHA-256 over selected tensor descriptors and payload ranges: Text state producers and Vision, the complete native MTP block when enabled, and DFlash context feature projection, normalization and K/V rows when enabled. Output/proposal-only weights and file location/inode/timestamps do not affect reuse; copied artifacts with identical selected tensors share a fingerprint. Artifacts remain immutable while an Engine uses them. Pre-v8 locations fail startup: select a fresh directory. Model/weights identity, fixed codec, speculative backend and persistent-state incompatibilities also fail startup.
 

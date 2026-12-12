@@ -38,8 +38,13 @@ foreach(codec fp8-int4 tq-k4-v3)
   set_tests_properties(ninfer_kv_disk_cache_${codec}_test PROPERTIES
     ENVIRONMENT NINFER_QUAL_KV_CACHE=${codec} LABELS "r9700" RESOURCE_LOCK r9700_device TIMEOUT 900)
 endforeach()
+add_test(NAME ninfer_qwen4_disk_transport_test COMMAND ninfer_kv_disk_cache_test --qwen4-transport)
+set_tests_properties(ninfer_qwen4_disk_transport_test PROPERTIES
+  LABELS "r9700" RESOURCE_LOCK r9700_device TIMEOUT 60)
 add_test(NAME ninfer_kv_disk_crc_host_test COMMAND ninfer_kv_disk_cache_test --crc-only)
 set_tests_properties(ninfer_kv_disk_crc_host_test PROPERTIES LABELS "host")
+ninfer_add_r9700_test(ninfer_idle_lane_policy_test SOURCES test_idle_lane_policy.cpp)
+set_tests_properties(ninfer_idle_lane_policy_test PROPERTIES LABELS "host")
 
 ninfer_add_r9700_test(ninfer_media_decode_test
   SOURCES test_media_decode.cpp

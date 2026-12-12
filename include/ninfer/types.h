@@ -177,6 +177,8 @@ struct Qwen4Options {
     std::optional<std::uint64_t> ngram_ram_capacity_mib;
     std::optional<std::uint32_t> qsa_select_budget;
     std::optional<ExpertPrefillActivation> expert_prefill_activation;
+    std::optional<std::uint32_t> idle_lane_timeout_seconds; // default 30 with KV RAM, 0 disables
+    std::optional<std::uint32_t> idle_kv_headroom_tokens; // default 200000, rounded to whole extents
 };
 
 struct EngineOptions {

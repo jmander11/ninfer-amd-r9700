@@ -27,8 +27,11 @@ struct ProgramOptions {
     bool retain_prefixes = false;
     std::size_t reserve_kv_ram_bytes = 0;
     std::uint32_t system_prompt_limit = 0;
-    // S13 disk reservation selector.
-    bool reserve_kv_disk = false;
+    std::size_t disk_capacity = 0;
+    std::filesystem::path disk_location;
+    KvDiskCompress disk_compress = KvDiskCompress::Off;
+    std::chrono::seconds idle_timeout{};
+    std::uint32_t idle_headroom_tokens = 200000;
 };
 
 struct StartupMemoryPlan {
@@ -95,6 +98,14 @@ public:
                            const ContinuationHeader&, std::span<const std::byte> image,
                            std::span<const std::byte> pages, const DeviceContext&,
                            std::uint32_t mapped_pages = 0);
+    [[nodiscard]] const PagedKVPool& kv_pool() const;
+    [[nodiscard]] PagedKVPool& kv_pool();
+    [[nodiscard]] PagedKVAllocation& kv_allocation(int lane);
+    [[nodiscard]] std::string ngram_content_identity() const { return table_.content_identity(); }
+    void prepare_disk_restore(int lane, int reserve_tokens, std::uint32_t frontier);
+    [[nodiscard]] bool disk_image_ready(std::span<const std::byte>, std::uint32_t frontier) const noexcept;
+    [[nodiscard]] ContinuationHeader disk_image_header(std::span<const std::byte>, std::uint32_t frontier) const;
+    void unpack_disk_image(int lane, const ContinuationHeader&, std::span<const std::byte>, hipStream_t);
     void publish_continuation(int lane, const ContinuationHeader&, std::span<const TokenId> ledger,
                               const runtime::AdaptiveDraftState& evidence = {});
     [[nodiscard]] const auto& draft_evidence(int lane) const { return draft_evidence_.at(lane); }

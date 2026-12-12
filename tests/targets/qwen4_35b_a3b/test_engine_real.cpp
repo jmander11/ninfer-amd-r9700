@@ -2,9 +2,12 @@
 #include "core/device.h"
 #include "ninfer/engine.h"
 #include "targets/registry.h"
+#include "targets/qwen3/impl/frontend/encoded_history_cache.h"
+#include "targets/qwen3/impl/runtime/kv_disk_cache.h"
 #include "targets/qwen4/impl/engine/engine_program.h"
 #include "ninfer/ops/qsa.h"
 #include "targets/qwen4/impl/runtime/speculation.h"
+#include "targets/qwen4/impl/runtime/idle_extents.h"
 
 #include <algorithm>
 #include <array>
@@ -62,7 +65,7 @@ struct RamCopyGate {
         while (!gate.released.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 };
-RamCopyGate save_gate, load_gate;
+RamCopyGate save_gate, load_gate, direct_gate;
 std::atomic<std::uint64_t> restore_copies{0};
 constexpr auto kSavedCounts = ninfer::targets::qwen4::kTokenDomain;
 std::atomic<const std::int32_t*> last_saved_counts{nullptr};
@@ -109,6 +112,10 @@ extern "C" hipError_t __real_hipMemcpyAsync(void*, const void*, std::size_t, hip
 extern "C" hipError_t __wrap_hipMemcpyAsync(void* dst, const void* src, std::size_t size,
                                            hipMemcpyKind kind, hipStream_t stream) {
     using Result = ninfer::ops::QsaAppendResult;
+    if (kind == hipMemcpyDeviceToHost && size > 60U * 1024U * 1024U && direct_gate.armed.exchange(false)) {
+        const auto error = hipLaunchHostFunc(stream, RamCopyGate::wait_at_copy, &direct_gate);
+        if (error != hipSuccess) return error;
+    }
     if (kind == hipMemcpyDeviceToHost && size == kSavedCounts * sizeof(std::int32_t)) {
         last_saved_counts = static_cast<const std::int32_t*>(dst);
     }
@@ -1102,6 +1109,386 @@ void reuse_ttft(Engine& engine) {
     std::cout << "C1 system=16384 cold_ttft_s=" << cold.timings.first_token_seconds
               << " hit_ttft_s=" << hit.timings.first_token_seconds << '\n';
 }
+struct TierDirectory {
+    std::filesystem::path path;
+    static std::filesystem::path checked(const std::filesystem::path& dir) {
+        const auto path = std::filesystem::weakly_canonical(std::filesystem::absolute(dir));
+        const auto base = std::filesystem::weakly_canonical("profiles/qwen4");
+        const auto relative = path.lexically_relative(base);
+        check(!relative.empty() && relative != "." && *relative.begin() != "..",
+              "tier scratch must be a subdirectory of profiles/qwen4");
+        return path;
+    }
+    explicit TierDirectory(std::filesystem::path dir) : path(checked(dir)) {
+        check(!std::filesystem::exists(path), "tier test requires a fresh directory");
+    }
+    static void clean(const std::filesystem::path& dir) { std::filesystem::remove_all(checked(dir)); }
+    ~TierDirectory() { std::error_code error; std::filesystem::remove_all(path, error); }
+};
+
+bool wait_for_tier(const auto& predicate, std::chrono::seconds duration = std::chrono::seconds(8)) {
+    const auto deadline = std::chrono::steady_clock::now() + duration;
+    while (!predicate() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    return predicate();
+}
+
+void require_partial_page_branch(const std::filesystem::path& directory) {
+    std::vector<std::array<std::uint64_t, 2>> page_pairs;
+    for (const auto& entry : std::filesystem::directory_iterator(directory / "entries")) {
+        std::ifstream in(entry.path() / "meta.bin", std::ios::binary);
+        std::array<char, 8> magic{};
+        in.read(magic.data(), magic.size());
+        check(in.good() && std::string_view(magic.data(), magic.size()) == "NIQ4MT01", "wrong Qwen4 disk entry format");
+        // Qwen4 metadata begins with id and three frontiers. The page-id array
+        // follows three hashes, the ledger id and three state-object ids.
+        in.seekg(25);
+        std::uint32_t rollback = 0;
+        in.read(reinterpret_cast<char*>(&rollback), sizeof(rollback));
+        if (rollback != 65) continue;
+        in.seekg(85);
+        std::array<std::uint64_t, 2> pages{};
+        in.read(reinterpret_cast<char*>(pages.data()), sizeof(pages));
+        check(in.good() && pages[0] && pages[1], "missing branch page records");
+        page_pairs.push_back(pages);
+    }
+    check(page_pairs.size() == 2 && page_pairs[0][0] == page_pairs[1][0] && page_pairs[0][1] != page_pairs[1][1],
+          "partial-page branch did not share exactly the complete page");
+}
+
+void disk_tiers(EngineOptions o, const std::filesystem::path& root, std::string_view scenario) {
+    const TierDirectory directory(o.kv_disk_location);
+    const auto ids = read_panel<TokenId>(root / "input/prose.i32");
+    std::vector<TokenId> prefix(ids.begin(), ids.begin() + 65), left(prefix), right(prefix);
+    left.insert(left.end(), ids.begin() + 70, ids.begin() + 75);
+    right.insert(right.end(), ids.begin() + 90, ids.begin() + 96);
+    GenerationResult cold_right, cold_cancel, cold_failure;
+    {
+        Engine engine(o);
+        cold_right = engine.generate(engine.prepare_tokens(right), reuse_request(4, false, false));
+        cold_cancel = engine.generate(engine.prepare_tokens({18201, 19}), reuse_request(1, false, false));
+        (void)engine.generate(engine.prepare_tokens({18201, 19}), reuse_request());
+        (void)engine.generate(engine.prepare_tokens(prefix), reuse_request());
+        const auto occupied = engine.generate(engine.prepare_tokens(left), reuse_request(4));
+        check(occupied.reused_prompt_tokens == prefix.size(), "occupy did not save the branch head");
+        cold_failure = engine.generate(engine.prepare_tokens({5701}), reuse_request());
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (engine.runtime_stats().kv_disk_captures < 2 && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        const auto s = engine.runtime_stats();
+        std::cerr << "disk seed ram=" << s.kv_ram_entry_count << " indexed=" << s.kv_disk_entry_count
+                  << " drops=" << s.kv_disk_drops;
+        for (std::size_t i = 0; i < s.kv_disk_drop_reasons.size(); ++i)
+            if (s.kv_disk_drop_reasons[i]) std::cerr << ' ' << kv_disk_drop_reason_name(static_cast<KvDiskDropReason>(i))
+                << '=' << s.kv_disk_drop_reasons[i];
+        std::cerr << '\n';
+        if (scenario == "oversize")
+            check(s.kv_disk_captures >= 2 && s.kv_ram_entry_count == 0, "oversize images not durable before unmap");
+    }
+    {
+        Engine engine(o);
+        const auto before = engine.runtime_stats();
+        const auto branch = engine.generate(engine.prepare_tokens(right), reuse_request(4));
+        const auto after = engine.runtime_stats();
+        if (branch.prefix_reuse_source != PrefixReuseSource::HostDisk) {
+            std::cerr << "disk restart indexed=" << before.kv_disk_entry_count << " drops=" << before.kv_disk_drops
+                      << " -> " << after.kv_disk_drops;
+            for (std::size_t i = 0; i < after.kv_disk_drop_reasons.size(); ++i)
+                if (after.kv_disk_drop_reasons[i]) std::cerr << ' ' << kv_disk_drop_reason_name(static_cast<KvDiskDropReason>(i))
+                    << '=' << after.kv_disk_drop_reasons[i];
+            std::cerr << '\n';
+        }
+        require_hit(branch, cold_right, prefix.size(), PrefixReuseSource::HostDisk, PrefixReusePath::RestoreTurnRollback);
+        (void)engine.generate(engine.prepare_tokens({5702}), reuse_request());
+        check(wait_for_tier([&] { return engine.runtime_stats().kv_disk_captures >= 1; }), "branch was not durable");
+        require_partial_page_branch(directory.path);
+        const auto cancelled = cancel_at_copy(engine, {18201, 19}, reuse_request(), load_gate);
+        require_no_target_work(cancelled);
+        using Disk = ninfer::targets::qwen3::detail::KVDiskCache;
+        Disk::test_fail_next_restore_event_allocation();
+        const auto alloc_fallback = engine.generate(engine.prepare_tokens({18201, 19}), reuse_request(1, true, false));
+        check(!Disk::test_restore_event_allocation_pending() && alloc_fallback.reused_prompt_tokens == 0 &&
+              alloc_fallback.generated_token_ids == cold_cancel.generated_token_ids,
+              "restore event allocation did not fall back cold");
+        (void)engine.generate(engine.prepare_tokens({5703}), reuse_request(1, false, false));
+        const auto survived = engine.generate(engine.prepare_tokens({18201, 19}), reuse_request());
+        require_hit(survived, cold_cancel, 2, PrefixReuseSource::HostDisk);
+        // Change a state object after startup validation: the live read must
+        // fail closed and the scheduler retry the identical request cold.
+        for (const auto& file : std::filesystem::recursive_directory_iterator(directory.path)) {
+            if (!file.is_regular_file() || file.path().extension() != ".pack" ||
+                file.path().parent_path().filename() != "state") continue;
+            std::ofstream stream(file.path(), std::ios::binary | std::ios::trunc);
+            check(stream.good(), "failed to damage the test state pack");
+        }
+        const auto fallback = engine.generate(engine.prepare_tokens({5701}), reuse_request());
+        check(fallback.reused_prompt_tokens == 0 && fallback.generated_token_ids == cold_failure.generated_token_ids &&
+              engine.runtime_stats().kv_disk_drops > 0, "failed restore did not establish a cold continuation");
+    }
+    std::cout << "disk restart, partial-page branch, cancelled restore and damaged-state fallback passed: "
+              << scenario << '\n';
+}
+
+void disk_identity(EngineOptions o) {
+    const TierDirectory directory(o.kv_disk_location);
+    {
+        Engine engine(o);
+        (void)engine.generate(engine.prepare_tokens({1901, 90}), reuse_request());
+    }
+    const auto read = [](const std::filesystem::path& path) {
+        std::ifstream stream(path, std::ios::binary);
+        check(stream.good(), "cannot inspect disk identity fixture");
+        return std::string(std::istreambuf_iterator<char>(stream), {});
+    };
+    const auto fingerprint = directory.path / "FINGERPRINT";
+    const auto manifest = directory.path / "MANIFEST";
+    const auto sentinel = directory.path / "tmp" / "mismatch-must-not-clean";
+    const auto original = read(fingerprint);
+    const auto indexed = read(manifest);
+    std::ofstream(sentinel) << "keep";
+    const auto reject = [&](const EngineOptions& changed, std::string_view mismatch) {
+        const auto before = read(fingerprint);
+        bool refused = false;
+        try { Engine engine(changed); } catch (const std::runtime_error& e) {
+            refused = std::string_view(e.what()).find("KV disk fingerprint mismatch") != std::string_view::npos;
+        }
+        check(refused && read(fingerprint) == before && read(manifest) == indexed && read(sentinel) == "keep",
+              "mismatched disk profile wrote or cleaned the store");
+        std::cout << "fingerprint rejected without writes: " << mismatch << '\n' << std::flush;
+    };
+    auto changed = o;
+    changed.kv_cache_format = o.kv_cache_format == KvCacheFormat::Nvfp4 ? KvCacheFormat::TqK4V3 : KvCacheFormat::Nvfp4;
+    reject(changed, "codec");
+    changed = o; changed.qwen4.qsa_select_budget = 1024;
+    reject(changed, "QSA select budget");
+    changed = o; changed.qwen4.expert_prefill_activation = ExpertPrefillActivation::A8;
+    reject(changed, "A16/A8");
+    changed = o; changed.speculative = {};
+    reject(changed, "active companion/backend");
+    auto foreign = original;
+    const std::string_view field = "frontend/chat_template.jinja:";
+    const auto at = foreign.find(field);
+    check(at != std::string::npos, "template digest missing from durable profile");
+    auto& digit = foreign.at(at + field.size());
+    digit = digit == '0' ? '1' : '0';
+    std::ofstream(fingerprint, std::ios::binary | std::ios::trunc).write(foreign.data(), foreign.size());
+    reject(o, "template resource digest");
+}
+
+void disk_overlap(EngineOptions o) {
+    const TierDirectory directory(o.kv_disk_location);
+    Engine engine(o);
+    (void)engine.generate(engine.prepare_tokens(std::vector<TokenId>(65, 501)), reuse_request());
+    auto long_request = reuse_request(200, false, false);
+    long_request.stop.include_model_defaults = false;
+    long_request.output.raw = true;
+    auto donor = engine.submit(engine.prepare_tokens({441}), long_request, OutputDelivery::TerminalOnly);
+    check(wait_for_tier([&] { return engine.runtime_stats().decode_ready_requests == 1; }), "no decode donor");
+    direct_gate.arm();
+    struct Release { ~Release() { direct_gate.release(); } } release;
+    auto pending = engine.submit(engine.prepare_tokens({442}), reuse_request());
+    check(wait_for_tier([&] { return direct_gate.entered.load(); }), "direct spill never held the immutable source");
+    const auto before = engine.runtime_stats();
+    const bool moved = wait_for_tier([&] {
+        return engine.runtime_stats().committed_decode_tokens > before.committed_decode_tokens + 2;
+    });
+    direct_gate.release();
+    check(moved, "direct spill stalled an unrelated decode lane");
+    check(pending.wait().generated_token_ids.size() == 1 && donor.wait().generated_token_ids.size() == 200,
+          "oversize copy affected a request lifetime");
+    check(engine.runtime_stats().kv_disk_captures == 1, "oversize ticket was not published exactly once");
+    std::cout << "decode progressed while a direct spill D2H was held\n";
+}
+
+void idle_tiers(EngineOptions o) {
+    namespace q4 = ninfer::targets::qwen4;
+    {
+        DeviceContext device(o.device);
+        const auto e = q4::idle_extent_pages(o.kv_cache_format);
+        LayoutBuilder b;
+        const auto spec = plan_paged_kv_pool(b, {2 * e + 3, e + 8, 4, {{DType::BF16, 1, 1}}});
+        DeviceBuffer data(b.finish(256));
+        PagedKVPool pool({data.data(), data.size()}, spec);
+        auto low = pool.reserve(3); low.materialize_pages(3);
+        auto first = pool.reserve(1); first.materialize_pages(1);
+        auto middle = pool.reserve(e - 1); middle.materialize_pages(e - 1);
+        auto second = pool.reserve(1); second.materialize_pages(1);
+        middle.release();
+        check(pool.free_pages() / e == 1 && !q4::free_whole_extents(pool, o.kv_cache_format),
+              "fragmented whole extents counted as lendable");
+        first.release();
+        check(q4::free_whole_extents(pool, o.kv_cache_format) == 1, "released extent not discovered");
+        second.release();
+        check(q4::free_whole_extents(pool, o.kv_cache_format) == 2, "low remainder shifted extent alignment");
+        std::cout << "fragmented extent check passed: " << e << " pages\n";
+    }
+    Engine engine(o);
+    (void)engine.generate(engine.prepare_tokens({221}), reuse_request(1, true, false));
+    const auto original = engine.generate(engine.prepare_tokens(std::vector<TokenId>(65, 222)), reuse_request());
+    check(wait_for_tier([&] { return engine.runtime_stats().gpu_kv_main_mapped_pages == 2; }),
+          "disposable idle lane was not released without ingress");
+    check(engine.runtime_stats().kv_ram_captures == 0, "disposable lane was captured");
+    save_gate.arm();
+    struct Release { ~Release() { save_gate.release(); } } release;
+    (void)engine.generate(engine.prepare_tokens({223}), reuse_request());
+    check(wait_for_tier([&] { return save_gate.entered.load(); }), "retained expiry did not start without ingress");
+    check(engine.runtime_stats().gpu_kv_main_mapped_pages == 3, "idle expiry unmapped before D2H completed");
+    save_gate.release();
+    check(wait_for_tier([&] { return engine.runtime_stats().gpu_kv_main_mapped_pages == 1; }),
+          "fenced expiry did not release oldest lane or released the newest");
+    const auto restored = engine.generate(engine.prepare_tokens(std::vector<TokenId>(65, 222)), reuse_request());
+    require_hit(restored, original, 65, PrefixReuseSource::HostRam);
+    std::cout << "no-ingress idle expiry, newest exemption, disposable release and fenced unmap passed\n";
+}
+
+void disk_safety(EngineOptions o, std::string_view route) {
+    using namespace ninfer::runtime;
+    namespace q4 = ninfer::targets::qwen4_35b_a3b;
+    const TierDirectory directory(o.kv_disk_location);
+    artifact::Reader reader(o.artifact_path);
+    DeviceContext device(o.device);
+    auto loaded = targets::construct_target(o, device, reader, targets::TargetKind::Qwen4_35B_A3B);
+    auto& target = *std::get<std::unique_ptr<q4::Instance>>(loaded.active);
+    auto& program = *target.program;
+    const ResolvedExecutionOptions greedy{.sampling = {.temperature = 0.0F}, .requested_output_tokens = 1};
+    const auto prepare = [&](TokenId token, std::size_t n = 1) {
+        return target.loaded->frontend.prepare_tokens(std::vector<TokenId>(n, token), true);
+    };
+    const auto open = [&](std::uint32_t lane, auto prompt) {
+        const auto base = program.plan_request_base(prompt, greedy);
+        auto plan = program.plan_request_for_lane(lane, prompt, base);
+        auto step = program.start_prefill_lane(lane, std::move(prompt), std::move(plan), {}, nullptr, false);
+        while (!step.complete) step = program.advance_prefill_lane(lane, false);
+        program.resolve_prefill_lane(lane, false);
+        check(program.retain_reusable_lane(lane), "could not retain disk-safety fixture");
+    };
+    const auto match = [&](const auto& prompt) {
+        return program.plan_disk_reuse(prompt, program.plan_request_base(prompt, greedy)).summary().disk_entry_id;
+    };
+    const auto stats = [&] {
+        return program.try_kv_disk_snapshot().value_or(targets::qwen3::detail::KvDiskSnapshot{});
+    };
+    const auto expire = [&](std::uint32_t lane) {
+        check(wait_for_tier([&] {
+            if (const auto expired = program.expire_idle_lane()) check(*expired == lane, "wrong lane expired");
+            return !program.has_retained_lane(lane);
+        }), "idle maintenance failed to settle its victim");
+    };
+    if (route == "oversize") {
+        open(0, prepare(501, 65));
+        const auto original = prepare(501, 65);
+        (void)program.capture_retained_lane(0, nullptr, true, nullptr, {});
+        const auto removed = match(original);
+        check(removed && program.has_retained_lane(0), "direct spill did not persist beside its resident source");
+        program.invalidate_disk_entry(removed);
+        check(wait_for_tier([&] { return stats().entry_count == 0; }), "persisted entry was not evicted");
+
+        // A foreground fork makes the old source the newest idle lane again.
+        open(1, prepare(502));
+        auto disposable = greedy;
+        disposable.cache_write = false;
+        const auto plan = program.plan_request_for_lane(0, original, program.plan_request_base(original, disposable));
+        check(plan.summary().reusable_prompt_tokens == 65, "fixture did not plan a resident fork");
+        program.fork_retained_lane(2, 0, plan);
+        program.abort_lane(2);
+        check(program.retained_lane_precedes(1, 0), "foreground fork did not refresh the source");
+        expire(1);
+        check(program.has_retained_lane(0) && !match(original), "fork source expired at its former deadline");
+        open(1, prepare(503));
+        expire(0);
+        check(match(original) && match(original) != removed,
+              "idle expiry trusted an evicted direct spill instead of preserving its image again");
+        std::cout << "idle re-spill after disk eviction and foreground fork recency: PASS\n";
+        return;
+    }
+
+    open(0, prepare(504));
+    std::uint64_t captured = 0;
+    check(program.capture_retained_lane(0, &captured, false, nullptr, {}) && captured,
+          "ordinary retention did not capture RAM");
+    program.abort_lane(0);
+    if (route == "credit") {
+        check(wait_for_tier([&] { return stats().drops > 0; }) && !match(prepare(504)),
+              "fixture did not leave a non-durable, spill-eligible ordinary RAM entry");
+        check(wait_for_tier([&] { return program.reserve_suspension_credit(5, o.kv_ram_capacity_bytes - 4096); }) &&
+              program.kv_ram_snapshot().entry_count == 0, "credit did not retire the ordinary RAM entry");
+        program.release_suspension_credit(5);
+        bool reported = false;
+        program.shutdown_kv_tiers({.callback = [&](std::string_view phase, auto, auto total) {
+            if (phase != "kv-disk save cache entries") return;
+            reported = true;
+            check(total == 0, "shutdown still planned disk writes for a credit-retired RAM entry");
+        }});
+        check(reported && !stats().entry_count, "suspension credit entered the disk index");
+        std::cout << "credit-retired RAM bookkeeping removed before shutdown: PASS\n";
+        return;
+    }
+    check(wait_for_tier([&] { return match(prepare(504)) != 0; }),
+          "ordinary RAM capture did not write behind with idle permission still off");
+    program.discard_ram_capture(captured);
+    open(0, prepare(505));
+    open(1, prepare(506));
+    program.set_cache_idle(true);
+    save_gate.arm();
+    struct Release { ~Release() { save_gate.release(); } } release;
+    check(wait_for_tier([&] {
+        (void)program.expire_idle_lane();
+        return save_gate.entered.load();
+    }), "idle write-behind capture did not start");
+    check(!match(prepare(505)) && program.has_retained_lane(0), "idle capture published during held D2H");
+    save_gate.release();
+    expire(0);
+    check(wait_for_tier([&] { return match(prepare(505)) != 0; }),
+          "released idle RAM claim did not rearm write-behind without ingress or shutdown");
+    const auto durable = stats().entry_count;
+    check(program.kv_ram_snapshot().entry_count == 1, "anchor fixture lacks its ordinary victim");
+    auto input = chat("Name one river.");
+    input.messages.insert(input.messages.begin(), ChatMessage{.role = ChatRole::System,
+        .parts = {{.text = "Reply concisely and give no explanation."}}});
+    targets::qwen3::frontend_internal::EncodedHistoryCache history;
+    auto system = targets::qwen3::EncodedHistoryPrepare::prepare(target.loaded->frontend, input, history, true);
+    check(targets::qwen3::PreparedPromptAccess::view(system).system_prompt_frontier.has_value(),
+          "fixture has no rendered system frontier");
+    open(0, std::move(system));
+    program.wait_kv_ram_copies();
+    const auto ram = program.kv_ram_snapshot();
+    const auto disk = stats();
+    if (ram.system_prompt_entries != 1 || ram.entry_count != 1 || disk.entry_count != durable) {
+        std::cerr << "anchor ram=" << ram.entry_count << '/' << ram.system_prompt_entries
+                  << " captures=" << ram.captures << " evictions=" << ram.evictions << " drops=" << ram.drops
+                  << " disk=" << disk.entry_count << '/' << durable << '\n';
+    }
+    check(ram.system_prompt_entries == 1 && ram.entry_count == 1 && disk.entry_count == durable && match(prepare(505)),
+          "system anchor did not reclaim the ordinary disk-durable RAM victim or entered the disk index itself");
+    std::cout << "ordinary and idle write-behind, anchor reclaim of durable ordinary RAM: PASS\n";
+}
+
+void disk_ttft(EngineOptions o) {
+    const TierDirectory directory(o.kv_disk_location);
+    GenerationResult cold, ram;
+    PromptInput input;
+    std::uint32_t system = 0, total = 0;
+    {
+        Engine engine(o);
+        auto fixture = system_chat(engine, 16384, "Name two prime numbers.");
+        input = std::move(fixture.first);
+        system = fixture.second;
+        total = engine.prepare(input).summary().prompt_tokens;
+        cold = engine.generate(engine.prepare(input), reuse_request());
+        (void)engine.generate(engine.prepare_tokens({330}), reuse_request());
+        ram = engine.generate(engine.prepare(input), reuse_request());
+        check(ram.prefix_reuse_source == PrefixReuseSource::HostRam && ram.reused_prompt_tokens >= system &&
+              ram.generated_token_ids == cold.generated_token_ids, "16K RAM hit did not preserve output");
+    }
+    Engine engine(o);
+    const auto disk = engine.generate(engine.prepare(input), reuse_request());
+    check(disk.prefix_reuse_source == PrefixReuseSource::HostDisk && disk.reused_prompt_tokens >= system &&
+          disk.generated_token_ids == cold.generated_token_ids, "16K disk restart hit did not preserve output");
+    std::cout << "system=" << system << " total=" << total << " cold_ttft_s=" << cold.timings.first_token_seconds
+              << " ram_ttft_s=" << ram.timings.first_token_seconds << " disk_ttft_s=" << disk.timings.first_token_seconds
+              << " ram_reused=" << ram.reused_prompt_tokens << " disk_reused=" << disk.reused_prompt_tokens << '\n';
+}
+
 void require_live_counts(std::span<const TokenId> generated) {
     const auto* saved = last_saved_counts.exchange(nullptr);
     check(saved != nullptr, "live copy did not store sampling counts");
@@ -1427,12 +1814,19 @@ void live_contention(Engine& engine, const std::filesystem::path& root, std::uin
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 3 && std::string_view(argv[1]) == "--clean-tier") {
+        try { TierDirectory::clean(argv[2]); return 0; }
+        catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+    }
     if (argc < 4 || argc > 9) {
         std::cerr << "usage: ninfer_qwen4_engine_real_test MODEL TABLE S8A_DIR "
                      "[--tq|--retry-twice|--retry-dflash TRACE.jsonl|--dflash-acceptance|--foreign MODEL27B|--bench-c1|--bench-c4|--bench-c12|\n"
                      " --fixed-greedy C K|--fixed-perf C K|--mask-overlap-perf C K|--dflash-transaction|\n"
                      " --reuse-parity|--dflash-retained|--ram-tiers|--dflash-ram-tiers|--ttft-reuse|--ttft-reuse-dflash|\n"
                      " --rewrite-at-frontier|--cancel-resident CODEC\n"
+                     " --disk-tiers|--disk-ttft|--disk-overlap|--disk-identity CODEC ordinary|adaptive raw|zstd|oversize DIR\n"
+                     " --idle-tiers CODEC; --disk-live CODEC ordinary|adaptive DIR\n"
+                     " --disk-safety CODEC ordinary|adaptive raw|oversize|credit DIR\n"
                      " --live-state CODEC ordinary|adaptive; --live-contention CODEC ordinary|adaptive C pressure|room|cancel\n"
                      " --adaptive-greedy C|--lanes-bench C ARM [SEED [TRACE.jsonl]]] (ARM=-1, 0..7 or adaptive)\n";
         return 2;
@@ -1446,6 +1840,90 @@ int main(int argc, char** argv) {
         o.max_concurrency = 4;
         o.kv_capacity = KvCapacityPolicy::automatic();
         const std::string_view mode = argc >= 5 ? argv[4] : "";
+        if (mode == "--idle-tiers") {
+            check(argc == 6 && (std::string_view(argv[5]) == "nvfp4" || std::string_view(argv[5]) == "tq"),
+                  "expected idle codec");
+            if (std::string_view(argv[5]) == "tq") o.kv_cache_format = KvCacheFormat::TqK4V3;
+            o.max_concurrency = 2;
+            o.max_context = 256;
+            o.prefill_chunk = 1;
+            o.kv_capacity = KvCapacityPolicy::explicit_capacity(512);
+            o.kv_ram_capacity_bytes = 256ULL << 20;
+            o.qwen4.idle_lane_timeout_seconds = 1;
+            o.generation_recovery = false;
+            idle_tiers(o);
+            return 0;
+        }
+        if (mode == "--disk-live") {
+            check(argc == 8, "expected live disk codec, backend and directory");
+            const TierDirectory directory(argv[7]);
+            if (std::string_view(argv[5]) == "tq") o.kv_cache_format = KvCacheFormat::TqK4V3;
+            if (std::string_view(argv[6]) == "adaptive") o.speculative = {.backend = SpeculativeBackend::DFlash,
+                                                        .draft_tokens = 7, .adaptive_draft = true};
+            o.max_concurrency = 4;
+            o.max_context = 256;
+            o.kv_capacity = KvCapacityPolicy::explicit_capacity(512);
+            o.prefill_chunk = 64;
+            o.kv_ram_capacity_bytes = 960ULL << 20;
+            o.kv_disk_capacity_bytes = 3ULL << 30;
+            o.kv_disk_location = directory.path;
+            o.generation_recovery = false;
+            Engine engine(o);
+            live_contention(engine, argv[3], 4, true);
+            check(engine.runtime_stats().kv_disk_entry_count <= 1, "live owners entered the optional disk index");
+            return 0;
+        }
+        if (mode == "--disk-safety") {
+            check(argc == 9, "expected disk safety codec, backend, route, and fresh directory");
+            const std::string_view codec = argv[5], backend = argv[6], route = argv[7];
+            check(codec == "nvfp4" || codec == "tq", "invalid safety codec");
+            check(backend == "ordinary" || backend == "adaptive", "invalid safety backend");
+            check(route == "raw" || route == "oversize" || route == "credit", "invalid safety route");
+            if (codec == "tq") o.kv_cache_format = KvCacheFormat::TqK4V3;
+            if (backend == "adaptive") o.speculative = {.backend = SpeculativeBackend::DFlash,
+                                                        .draft_tokens = 7, .adaptive_draft = true};
+            o.max_concurrency = 3;
+            o.max_context = 256;
+            o.prefill_chunk = 128;
+            o.kv_capacity = KvCapacityPolicy::explicit_capacity(768);
+            o.generation_recovery = false;
+            o.qwen4.idle_lane_timeout_seconds = 1;
+            o.kv_ram_system_prompts = route == "raw" ? 1 : 0;
+            o.kv_ram_capacity_bytes = (route == "oversize" ? 48ULL : 112ULL) << 20;
+            o.kv_disk_capacity_bytes = (route == "credit" ? 8ULL : 640ULL) << 20;
+            o.kv_disk_location = argv[8];
+            disk_safety(o, route);
+            return 0;
+        }
+        if (mode == "--disk-tiers" || mode == "--disk-ttft" || mode == "--disk-overlap" || mode == "--disk-identity") {
+            check(argc == 9, "expected disk codec, backend, route, and fresh directory");
+            const std::string_view codec = argv[5], backend = argv[6], route = argv[7];
+            check(codec == "nvfp4" || codec == "tq", "invalid disk codec");
+            check(backend == "ordinary" || backend == "adaptive", "invalid disk backend");
+            check(route == "raw" || route == "zstd" || route == "oversize", "invalid disk route");
+            const bool ttft = mode == "--disk-ttft";
+            if (codec == "tq") o.kv_cache_format = KvCacheFormat::TqK4V3;
+            if (backend == "adaptive") o.speculative = {.backend = SpeculativeBackend::DFlash,
+                                                        .draft_tokens = 7, .adaptive_draft = true};
+            const bool overlap = mode == "--disk-overlap";
+            o.max_concurrency = overlap ? 2 : 1;
+            o.max_context = ttft ? 16448 : 256;
+            o.kv_capacity = KvCapacityPolicy::explicit_capacity(o.max_context * o.max_concurrency);
+            o.prefill_chunk = ttft ? 256 : 1;
+            o.generation_recovery = false;
+            o.kv_ram_system_prompts = ttft ? 1 : 0;
+            o.kv_ram_capacity_bytes = (route == "oversize" ? 48ULL : ttft ? 640ULL : 256ULL) << 20;
+            o.kv_disk_capacity_bytes = 3ULL << 30;
+            o.kv_disk_location = argv[8];
+            o.kv_disk_compress = route == "zstd" ? KvDiskCompress::Zstd : KvDiskCompress::Off;
+            if (ttft) disk_ttft(o);
+            else if (overlap) disk_overlap(o);
+            else if (mode == "--disk-identity") {
+                check(backend == "adaptive", "identity qualification requires the active companion baseline");
+                disk_identity(o);
+            } else disk_tiers(o, argv[3], route);
+            return 0;
+        }
         if (mode == "--live-state" || mode == "--live-contention") {
             const bool state = mode == "--live-state";
             check(argc == (state ? 7 : 9), "expected live mode controls");

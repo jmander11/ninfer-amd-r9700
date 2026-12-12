@@ -231,8 +231,8 @@ void validate_target_startup(const EngineOptions& options, TargetKind kind) {
     } else {
         const auto& q = options.qwen4;
         if (!q.ngram_table.empty() || !q.speculation_log.empty() || q.ngram_ram_capacity_mib || q.qsa_select_budget ||
-            q.expert_prefill_activation) {
-            throw std::invalid_argument("n-gram, QSA, expert prefill and speculation log options require Qwen4");
+            q.expert_prefill_activation || q.idle_lane_timeout_seconds || q.idle_kv_headroom_tokens) {
+            throw std::invalid_argument("n-gram, QSA, expert prefill, speculation log and idle lane options require Qwen4");
         }
     }
 }
@@ -252,7 +252,7 @@ ConstructedTarget construct_target(const EngineOptions& options, DeviceContext& 
         throw std::invalid_argument("Qwen4 --spec dflash requires a complete DFlash2 companion");
     }
     const auto stats = loaded->model.materialization_stats();
-    auto instance = std::make_unique<Instance>(std::move(loaded), device, options, &progress);
+    auto instance = std::make_unique<Instance>(std::move(loaded), device, options, &progress, reader);
     device.synchronize();
     const auto& identity = reader.identity();
     LoadSummary summary;

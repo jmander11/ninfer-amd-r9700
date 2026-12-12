@@ -661,7 +661,14 @@ exact system anchors. They are captured at the renderer's boundary, with a fence
 prefill can mutate state, and released rather than consumed after a hit. Active Qwen4 continuations
 keep their mapped QSA page floor and carry their request-local picker evidence across lane changes.
 Verify is clipped to the funded write extent, with no extra growing draft KV entitlement. Whole-chunk
-scheduling is unchanged; Qwen4 still has no disk or idle-expiry tier.
+scheduling is unchanged. The optional Qwen4 SSD tier stores only completed prefixes. A retained
+image bigger than RAM uses one direct ticket with bounded pinned page staging; it remains mapped
+until durable publication or a joined abandonment. Admission can wait on that ticket while unrelated
+lanes continue decoding. A foreground resident fork refreshes the source's idle deadline without
+cancelling an existing preservation copy. Idle expiry retries recoverable allocation failures on a
+bounded deadline without another request or a recency change. No live suspension can use the direct
+ticket; when credit acquisition retires an ordinary RAM image, its write-behind note is removed
+outside the RAM lock.
 
 When the ladder is enabled (`--context-checkpoints on|a,b,c`; off by default), MTP or DFlash prefill may freeze current GDN into an Engine-wide staging slot during an in-flight prefill (after the Program prefill step compute-syncs that chunk). That freeze borrows slot `C` from the turn-rollback occupant: `occupied=false` before the clobber D2D, pack the ladder head, then H2D rollback GDN and hidden back. DFlash also D2Ds that lane's cyclic local into a 1-lane Engine-wide staging window before the same `d2d_done` fence; host-pack D2H reads that frozen window, not live local. The freeze is not a RAM capture; D2H of staging GDN and cyclic onto the live-lane host log may overlap the next chunk on the same lane. KV pages of the in-flight unit stay off `copy_stream`. `--no-prefix-reuse` disables ladder capture, turn-rollback pin, and restore.
 
@@ -1356,7 +1363,7 @@ If T has already finished in time, or the early completion of another active req
 
 ### Idle maintenance and scoring ownership
 
-Idle KV copy readiness and spill submission run under execution ownership after rechecking the queue and active slots. The queue mutex is released before any Program or HIP call. If scoring holds execution ownership while slots appear empty, the worker skips Program access and retries after a bounded wait. A short idle-maintenance mutex serializes this host submission section with `score_many` admission, so maintenance alone cannot make an otherwise idle Engine report overloaded. Scoring releases that mutex after reserving execution ownership; normal decode never takes it.
+Idle KV copy readiness and spill submission run under execution ownership after rechecking the queue and active slots. Qwen4 also wakes without ingress at the next retained-lane deadline. It exempts the newest idle lane, otherwise expires the oldest eligible lane under whole-extent pressure, skips capturing disposable state, and retries failures without refreshing recency. In-flight preservation is polled even if pressure subsides or its lane becomes exempt; an exempt lane is not released. The queue mutex is released before any Program or HIP call. If scoring holds execution ownership while slots appear empty, the worker skips Program access and retries after a bounded wait. A short idle-maintenance mutex serializes this host submission section with `score_many` admission, so maintenance alone cannot make an otherwise idle Engine report overloaded. Scoring releases that mutex after reserving execution ownership; normal decode never takes it.
 
 ### Constrained output and grammar exchange
 

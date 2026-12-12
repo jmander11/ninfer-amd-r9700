@@ -189,6 +189,14 @@ std::uint32_t PagedKVPool::free_pages() const noexcept {
     return static_cast<std::uint32_t>(free_page_ids_.size());
 }
 
+bool PagedKVPool::pages_free(std::uint32_t first, std::uint32_t count) const noexcept {
+    if (first > page_group_count() || count > page_group_count() - first) return false;
+    if (!count) return true;
+    const auto it = std::lower_bound(free_page_ids_.begin(), free_page_ids_.end(), static_cast<std::int32_t>(first));
+    return free_page_ids_.end() - it >= count && *it == static_cast<std::int32_t>(first) &&
+           it[count - 1] == static_cast<std::int32_t>(first + count - 1);
+}
+
 bool PagedKVPool::can_reserve(std::uint32_t page_entitlement) const noexcept {
     return page_entitlement != 0 && page_entitlement <= logical_page_capacity() &&
            page_entitlement <= page_group_count() - entitled_pages_;

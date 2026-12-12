@@ -5093,6 +5093,65 @@ int run_cache_maintenance_idle(Frontend& frontend) {
     return failures;
 }
 
+struct IdleDeadlineProgram : ProbeProgram {
+    using Clock = std::chrono::steady_clock;
+    const Clock::time_point expires = Clock::now();
+    std::atomic<int> calls{0};
+    Clock::duration retry_delay{};
+    Clock::time_point failed_at{};
+    bool fatal = false;
+
+    std::optional<Clock::time_point> idle_lane_deadline() const {
+        return calls.load() < 2 ? std::optional{expires} : std::nullopt;
+    }
+    std::optional<std::uint32_t> expire_idle_lane() {
+        const int attempt = calls.load();
+        if (!attempt) {
+            failed_at = Clock::now();
+            calls.store(1);
+            if (fatal) throw std::logic_error("nonrecoverable idle fault");
+            throw std::bad_alloc();
+        }
+        if (attempt == 1) {
+            retry_delay = Clock::now() - failed_at;
+            calls.store(2);
+        }
+        return std::nullopt;
+    }
+};
+
+struct IdleDeadlineProbe {
+    struct Package : ProbePackage { using Program = IdleDeadlineProgram; };
+    IdleDeadlineProgram* program;
+    ProbeLoaded* loaded;
+    ProbeMemory request_memory;
+};
+
+int run_idle_deadline_retry(Frontend& frontend) {
+    using namespace std::chrono_literals;
+    int failures = 0;
+    for (const bool fatal : {false, true}) {
+        IdleDeadlineProgram program;
+        program.report_copies_ready.store(true);
+        program.fatal = fatal;
+        ProbeLoaded loaded{frontend};
+        IdleDeadlineProbe instance{&program, &loaded, {}};
+        ninfer::runtime::ConcurrentExecutor<IdleDeadlineProbe> executor(instance, ProbeDevice{}, engine_options());
+        const auto limit = IdleDeadlineProgram::Clock::now() + 2s;
+        while ((fatal ? executor.available() : program.calls.load() < 2) &&
+               IdleDeadlineProgram::Clock::now() < limit) std::this_thread::sleep_for(1ms);
+        if (fatal) {
+            failures += check(!executor.available() && program.calls.load() == 1,
+                              "idle deadline retried a nonrecoverable fault");
+        } else {
+            failures += check(program.calls.load() == 2 && program.retry_delay >= 80ms &&
+                              program.retry_delay < 2s && executor.available(),
+                              "idle expiry allocation failure did not retry on a bounded no-ingress deadline");
+        }
+    }
+    return failures;
+}
+
 class AvailabilityProgram final : public ProbeProgram {
 public:
     enum class Fault {
@@ -5375,6 +5434,7 @@ int main(int argc, char** argv) {
         failures += run_retry_lifecycle<true>(frontend);
         failures += run_admission_defers_for_reclaim(frontend);
         failures += run_cache_maintenance_idle(frontend);
+        failures += run_idle_deadline_retry(frontend);
         failures += run_executor_availability(frontend);
         std::cout << "recovery executor failures=" << failures << '\n';
         return failures == 0 ? 0 : 1;

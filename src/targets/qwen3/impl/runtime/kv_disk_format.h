@@ -16,6 +16,7 @@
 
 namespace ninfer::targets::qwen3::detail {
 
+inline constexpr char kQwen4DiskFingerprintMagic[8] = {'N', 'I', 'Q', '4', 'F', 'P', '0', '1'};
 inline constexpr char kDiskFingerprintMagic[8] = {'N', 'I', 'D', 'K', 'F', 'P', '0', '1'};
 inline constexpr char kDiskManifestMagic[8]    = {'N', 'I', 'D', 'K', 'M', 'N', '0', '1'};
 inline constexpr char kDiskMetaMagic[8]        = {'N', 'I', 'D', 'K', 'M', 'T', '0', '1'};
@@ -51,6 +52,9 @@ enum class DiskStateKind : std::uint8_t {
     DflashRewrite  = 10,
     DflashRollback = 11,
     DflashLadder   = 12,
+    Qwen4Current   = 13,
+    Qwen4Rewrite   = 14,
+    Qwen4Rollback  = 15,
 };
 
 enum class DiskObjectKind : std::uint8_t {
@@ -92,7 +96,16 @@ struct DiskPlaneSchema {
     [[nodiscard]] bool operator==(const DiskPlaneSchema&) const = default;
 };
 
+// Alternate fingerprint payload. The computation string is versioned by the
+// Qwen4 owner, not interpreted by the disk transport.
+struct Qwen4DiskProfile {
+    std::uint64_t image_bytes = 0;
+    std::string computation;
+    [[nodiscard]] bool operator==(const Qwen4DiskProfile&) const = default;
+};
+
 struct DiskFingerprint {
+    std::optional<Qwen4DiskProfile> qwen4;
     std::string artifact_tensor_identity;
     std::string model_id;
     std::string weights_id;
@@ -140,6 +153,7 @@ struct DiskMeta {
     std::array<DiskCheckpointSlot, 2> ladders{};
     std::vector<std::uint64_t> main_page_ids;
     std::vector<std::uint64_t> backend_page_ids;
+    std::array<std::uint64_t, 3> qwen4_ids{};
 };
 
 } // namespace ninfer::targets::qwen3::detail

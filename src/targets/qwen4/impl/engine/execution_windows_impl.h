@@ -66,7 +66,15 @@ bool EngineProgram::grant_window(std::uint32_t lane, const ExecutionWindow& wind
 }
 
 bool EngineProgram::reserve_suspension_credit(std::uint64_t owner, std::size_t bytes) {
-    return impl_->ram && impl_->ram->reserve_live_credit(owner, bytes);
+    auto& self = *impl_;
+    if (!self.ram) return false;
+    if (!self.disk) return self.ram->reserve_live_credit(owner, bytes);
+    std::vector<std::uint64_t> retired;
+    const bool funded = self.ram->reserve_live_credit(owner, bytes, &retired);
+    // Never enter the disk index under the RAM mutex. A failed credit may
+    // still have retired images (for example, blocks with pending copy fences).
+    for (const auto id : retired) self.disk->forget_ram_resident(id);
+    return funded;
 }
 
 void EngineProgram::release_suspension_credit(std::uint64_t owner) {

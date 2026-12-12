@@ -106,6 +106,7 @@ public:
     [[nodiscard]] std::optional<NgramResidency> load_resident(std::uint64_t capacity_bytes,
                                                               const std::stop_token& stop = {});
     // Additional headroom at startup, including the resident tier and all scan scratch.
+    [[nodiscard]] std::string content_identity() const;
     [[nodiscard]] std::uint64_t resident_peak_bytes(std::uint64_t capacity_bytes) const;
 
     /**

@@ -2036,6 +2036,163 @@ void run_stall_cases(ninfer::DeviceContext& device) {
     discard_while_spill_pinned_defers_free(device);
 }
 
+void run_exact_transport(ninfer::DeviceContext& device) {
+    using ninfer::PrefixReusePath;
+    using Status = cache::DeviceSpillResult::Status;
+    constexpr std::size_t image_bytes = 4096;
+    Pool pool(8);
+    cache::KVRamCache ram(1ULL << 20, 0);
+    TemporaryDirectory dir;
+    auto native = config(dir.path, pool, ram, ninfer::KvDiskCompress::Off);
+    auto exact = native;
+    exact.compress = ninfer::KvDiskCompress::Zstd;
+    exact.fingerprint = cache::make_qwen4_disk_fingerprint("qwen4-35b-a3b", "nvfp4-fp8", "transport-test",
+        {image_bytes, "test-schema"}, *pool.storage);
+    exact.exact_image_ready = [&](auto bytes, auto frontier) {
+        std::uint32_t embedded = 0;
+        if (bytes.size() != image_bytes) return false;
+        std::memcpy(&embedded, bytes.data(), sizeof(embedded));
+        return frontier == embedded;
+    };
+    auto interrupted = exact;
+    interrupted.test_fault_point = cache::DiskFaultPoint::AfterFingerprintTmpWrite;
+    const auto rejects = [](const cache::DiskOpenConfig& options, std::string_view why) {
+        try { cache::KVDiskCache disk(options); }
+        catch (const std::runtime_error& error) { return std::string_view(error.what()).find(why) != std::string_view::npos; }
+        return false;
+    };
+    const auto fp = dir.path / "FINGERPRINT";
+    const auto tmp = dir.path / "FINGERPRINT.new";
+    require(rejects(interrupted, "injected") && !std::filesystem::exists(fp) && std::filesystem::exists(tmp),
+            "interrupted first fingerprint published the final pathname");
+    // A power loss during the unsynced write can leave only a prefix in the temporary file.
+    std::filesystem::resize_file(tmp, 3);
+
+    const auto ledger = prompt(65).token_ids;
+    std::vector<std::uint64_t> hashes{0};
+    for (const auto token : ledger) hashes.push_back(cache::extend_text_prefix_hash(hashes.back(), token));
+    auto pages = pool.storage->reserve(2);
+    pages.materialize_pages(2, device.stream);
+    const auto page_bytes = exact.logical_page_bytes;
+    ninfer::PinnedHostBuffer page(page_bytes);
+    std::memset(page.data(), 0x23, page_bytes);
+    for (std::uint32_t p = 0; p < 2; ++p) {
+        ninfer::unpack_paged_kv_logical_page_from_host(pages, *pool.storage, page.data(), p, device.stream);
+    }
+    ninfer::DeviceBuffer state(image_bytes - sizeof(std::uint32_t));
+    HIP_CHECK(hipMemsetAsync(state.data(), 0, state.size(), device.stream));
+    const std::span bytes(static_cast<const std::byte*>(state.data()), state.size());
+    std::uint64_t parent = 0, child = 0;
+    {
+        cache::KVDiskCache disk(exact);
+        require(std::filesystem::exists(fp) && !std::filesystem::exists(tmp), "fingerprint restart did not publish atomically");
+        {
+            std::ifstream in(fp, std::ios::binary);
+            in.seekg(8);
+            std::array<std::uint32_t, 2> versions{};
+            in.read(reinterpret_cast<char*>(versions.data()), sizeof(versions));
+            require(versions == std::array{cache::kDiskFormatVersion, exact.fingerprint.snapshot_version},
+                    "fingerprint omitted the transport or continuation version");
+        }
+        const auto begin = [&](std::uint32_t frontier, bool branch = false, std::uint32_t embedded = 0) {
+            if (!embedded) embedded = frontier;
+            const std::uint32_t rewrite = 1;
+            cache::ExactDiskSource source{.ledger = std::span(ledger).first(frontier),
+                .pages = &pages, .stream = device.stream, .parent = parent, .branch = branch};
+            source.heads[0] = {PrefixReusePath::AppendAtFrontier, frontier, hashes[frontier]};
+            source.headers[0] = std::as_bytes(std::span(&embedded, 1));
+            source.state[0] = bytes;
+            if (frontier > rewrite) {
+                source.heads[1] = {PrefixReusePath::RestoreTurnCheckpoint, rewrite, hashes[rewrite]};
+                source.headers[1] = std::as_bytes(std::span(&rewrite, 1));
+                source.state[1] = bytes;
+            }
+            require(disk.begin_device_spill(source), "direct spill was not accepted");
+        };
+        begin(1);
+        const auto saved = disk.finish_device_spill(true).value();
+        require(saved.status == Status::Durable && disk.covers_exact_image(saved.image), "first image was not durable");
+        parent = saved.image.entry;
+        begin(65, false, 64);
+        require(disk.finish_device_spill(true)->status == Status::Failed && disk.covers_exact_image(saved.image),
+                "wrong-frontier head was published");
+        UnlockedIoHold sync(disk, cache::DiskUnlockedIo::CommitSync);
+        begin(65);
+        require(sync.entered(), "extend did not reach commit sync");
+        sync.arm();
+        require(disk.claim(parent, {hashes[1], 0}, 1, 1, PrefixReusePath::AppendAtFrontier, saved.image.generation),
+                "claim during direct spill commit sync was refused");
+        auto dest = pool.storage->reserve(1);
+        dest.materialize_pages(1, device.copy_stream);
+        bool unpacked = false;
+        cache::DiskRestoreTarget restore;
+        restore.text = &dest;
+        restore.text_pool = pool.storage.get();
+        restore.text_dst_pages = 1;
+        restore.reuse = PrefixReusePath::AppendAtFrontier;
+        restore.reuse_base = 1;
+        restore.committed_generation = saved.image.generation;
+        restore.stream = device.copy_stream;
+        restore.exact_unpack = [&](auto head, auto, hipStream_t) {
+            unpacked = exact.exact_image_ready(std::as_bytes(head), 1);
+        };
+        const auto ticket = disk.restore_device(parent, restore);
+        require(ticket && sync.disarm(), "restore setup blocked on the direct spill commit sync");
+        sync.release();
+        require(disk.finish_device_spill(true)->status == Status::Yielded && disk.covers_exact_image(saved.image),
+                "direct extend replaced a claimed generation");
+        disk.wait_copies(ticket);
+        disk.release_restore_ticket(ticket);
+        require(unpacked && !disk.restore_failed(), "restore did not finish on the claimed generation");
+        ninfer::pack_paged_kv_logical_page_to_host(dest, *pool.storage, 0, page.data(), device.copy_stream);
+        device.synchronize_all();
+        const auto restored = std::span(static_cast<const std::uint8_t*>(page.data()), page_bytes);
+        require(std::ranges::all_of(restored, [](auto byte) { return byte == 0x23; }), "claimed page bytes changed");
+        begin(65, true);
+        const auto branched = disk.finish_device_spill(true).value();
+        child = branched.image.entry;
+        require(branched.status == Status::Durable && child != parent && disk.covers_exact_image(saved.image),
+                "claimed direct spill did not branch");
+        disk.release(parent);
+        disk.wait_idle_and_fsync();
+    }
+    // Keep the real, CRC-valid state object. Advertise it at a different frontier
+    // with the correct hash for that frontier, so only embedded readiness can reject it.
+    {
+        std::fstream meta(dir.path / "entries" / std::to_string(child) / "meta.bin",
+                          std::ios::binary | std::ios::in | std::ios::out);
+        const std::uint32_t wrong = 2;
+        meta.seekp(20);
+        meta.write(reinterpret_cast<const char*>(&wrong), sizeof(wrong));
+        meta.seekp(37);
+        meta.write(reinterpret_cast<const char*>(&hashes[wrong]), sizeof(hashes[wrong]));
+        require(meta.good(), "failed to build wrong-frontier fixture");
+    }
+    {
+        cache::KVDiskCache reopened(exact);
+        const auto shorter = reopened.plan_exact(std::span(ledger).first(2), hashes);
+        const auto full = reopened.plan_exact(ledger, hashes);
+        require(shorter && shorter->entry_id == parent && shorter->reuse_base == 1 && full && full->entry_id == child,
+                "a CRC-valid wrong-frontier head outranked the shorter ready hit or hid the valid current head");
+        require(!reopened.exact_head_ready(child, full->committed_generation, PrefixReusePath::RestoreTurnCheckpoint, 2),
+                "wrong-frontier descriptor was usable before opening a restore destination");
+    }
+    const auto sentinel = dir.path / "tmp" / "preserve";
+    const auto manifest = dir.path / "MANIFEST";
+    std::ofstream(sentinel) << "untouched";
+    const auto read = [](const auto& path) {
+        std::ifstream file(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(file), {});
+    };
+    const auto identity = read(fp), index = read(manifest);
+    require(rejects(native, "magic mismatch") && read(sentinel) == "untouched" &&
+            read(fp) == identity && read(manifest) == index, "native open changed the foreign Qwen4 store");
+    std::filesystem::rename(fp, dir.path / "withheld-identity");
+    require(rejects(exact, "missing from a non-empty tree") && rejects(native, "missing from a non-empty tree") &&
+            read(sentinel) == "untouched" && read(manifest) == index && !std::filesystem::exists(fp),
+            "unidentified store was changed");
+    std::cout << "Qwen4 direct claim/branch, per-head readiness, interrupted publication and read-only refusal: PASS\n";
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2046,6 +2203,10 @@ int main(int argc, char** argv) {
             return 0;
         }
         ninfer::DeviceContext device;
+        if (argc == 2 && std::string_view(argv[1]) == "--qwen4-transport") {
+            run_exact_transport(device);
+            return 0;
+        }
         if (argc == 3 && std::string_view(argv[1]) == "--case" &&
             std::string_view(argv[2]) == "stalls") {
             run_stall_cases(device);

@@ -1,6 +1,7 @@
 #include "targets/qwen4_35b_a3b/impl/package.h"
 
 #include "artifact/reader.h"
+#include "targets/qwen3/impl/frontend/digest.h"
 #include "targets/qwen4/impl/engine/engine_program.h"
 
 #include <cmath>
@@ -24,6 +25,11 @@ qwen4::ProgramOptions program_options(const EngineOptions& o) {
     p.retain_prefixes = true;
     p.reserve_kv_ram_bytes = o.kv_ram_capacity_bytes;
     p.system_prompt_limit = o.kv_ram_system_prompts;
+    p.disk_capacity = o.kv_disk_capacity_bytes;
+    p.disk_location = o.kv_disk_location;
+    p.disk_compress = o.kv_disk_compress;
+    p.idle_timeout = std::chrono::seconds(o.qwen4.idle_lane_timeout_seconds.value_or(o.kv_ram_capacity_bytes ? 30 : 0));
+    p.idle_headroom_tokens = o.qwen4.idle_kv_headroom_tokens.value_or(200000);
     if (o.speculative.backend == SpeculativeBackend::DFlash) {
         p.draft_tokens = static_cast<int>(o.speculative.draft_tokens);
         p.adaptive_draft = o.speculative.adaptive_draft;
@@ -34,6 +40,26 @@ qwen4::ProgramOptions program_options(const EngineOptions& o) {
         p.kv_capacity_tokens = static_cast<int>(o.kv_capacity.explicit_tokens);
     }
     return p;
+}
+
+qwen4::DiskArtifactIdentity disk_identity(const artifact::Reader& reader, const EngineOptions& o) {
+    if (!o.kv_disk_capacity_bytes) return {};
+    std::vector<artifact::TensorContentSelection> tensors;
+    std::string frontend;
+    for (const auto& object : reader.objects()) {
+        const auto name = artifact::object_name(object);
+        if (std::holds_alternative<artifact::TensorDescriptor>(object)) {
+            if (!name.starts_with("dflash/") || o.speculative.backend == SpeculativeBackend::DFlash)
+                tensors.push_back({name, std::nullopt});
+        } else if (name.starts_with("frontend/")) {
+            const auto bytes = reader.payload(object).data;
+            using namespace qwen3::frontend_internal;
+            frontend += std::string(name) + ":" + sha256_hex(sha256(
+                std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()))) + ";";
+        }
+    }
+    return {reader.identity().model_id, reader.identity().weights_id,
+            reader.tensor_content_identity(tensors), std::move(frontend)};
 }
 } // namespace
 
@@ -76,9 +102,14 @@ void Package::validate_options(const EngineOptions& o) {
                                     "mixed forward or context checkpoints");
     }
     validate_kv_system_prompt_options(o.kv_ram_capacity_bytes, o.kv_ram_system_prompts);
-    if (o.kv_disk_capacity_bytes || !o.kv_disk_location.empty() || o.kv_disk_compress != KvDiskCompress::Off) {
-        throw std::invalid_argument("Qwen4 does not support the KV disk tier");
-    }
+    validate_kv_disk_options(o.kv_ram_capacity_bytes, o.kv_disk_capacity_bytes, o.kv_disk_location);
+    if (!o.kv_disk_capacity_bytes && o.kv_disk_compress != KvDiskCompress::Off)
+        throw std::invalid_argument("Qwen4 disk compression requires the KV disk tier");
+    const auto idle_timeout = o.qwen4.idle_lane_timeout_seconds.value_or(o.kv_ram_capacity_bytes ? 30 : 0);
+    if (idle_timeout && !o.kv_ram_capacity_bytes)
+        throw std::invalid_argument("--kv-idle-timeout requires --kv-ram-capacity");
+    if (o.qwen4.idle_kv_headroom_tokens && !idle_timeout)
+        throw std::invalid_argument("--kv-idle-headroom requires an enabled --kv-idle-timeout");
     const auto one = pages_for_tokens(o.max_context);
     if (o.kv_capacity.mode == KvCapacityMode::Explicit) {
         const auto tokens = o.kv_capacity.explicit_tokens;
@@ -114,12 +145,13 @@ Instance::Loaded::Loaded(const artifact::Reader& reader, DeviceContext& device,
       frontend(qwen3::make_frontend(model.frontend_resources(), false)) {}
 
 Instance::Instance(std::unique_ptr<Loaded> model, DeviceContext& device, const EngineOptions& o,
-                   const artifact::LoadProgress* progress)
+                   const artifact::LoadProgress* progress, const artifact::Reader& reader)
     : loaded(std::move(model)),
       program(std::make_unique<Package::Program>(device, loaded->model.view(),
           qwen4::ExpertRecordSource(loaded->model.expert_records()),
           loaded->model.ngram_constants(), o.qwen4.ngram_table,
-          program_options(o), loaded->model.materialization_stats().device_capacity_bytes, progress)),
+          program_options(o), loaded->model.materialization_stats().device_capacity_bytes, progress,
+          disk_identity(reader, o))),
       capacity(o.max_context), kv_capacity_resolution(program->capacity_resolution(o.kv_capacity.mode)) {}
 
 Instance::~Instance() = default;

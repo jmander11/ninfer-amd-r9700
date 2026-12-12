@@ -4,6 +4,7 @@
 #include "runtime/contract/types.h"
 #include "targets/qwen4/impl/runtime/program.h"
 #include "targets/qwen3/impl/runtime/kv_ram_snapshot.h"
+#include "targets/qwen3/impl/runtime/kv_disk_snapshot.h"
 
 #include <ninfer/targets/qwen3/prepared_prompt.h>
 
@@ -28,13 +29,17 @@ struct RequestPlan : RequestBasePlan {
     }
 };
 
-// Exact resident, retained RAM and live RAM continuation ownership. Disk is disabled.
+struct DiskArtifactIdentity {
+    std::string model, weights, tensors, frontend;
+};
+
+// Exact resident, retained RAM/disk and live RAM continuation ownership.
 class EngineProgram {
 public:
     static constexpr bool exact_continuation_admission = true;
     EngineProgram(DeviceContext&, const ModelView&, const ExpertRecordSource&,
                   const NgramHashConstants&, const std::filesystem::path&, ProgramOptions,
-                  std::size_t dense_device_bytes, const artifact::LoadProgress*);
+                  std::size_t dense_device_bytes, const artifact::LoadProgress*, DiskArtifactIdentity);
     ~EngineProgram();
 
     [[nodiscard]] RequestBasePlan plan_request_base(const qwen3::PreparedPrompt&,
@@ -74,12 +79,35 @@ public:
     void finish_ram_restore(std::uint64_t, runtime::CacheReadIntent);
     [[nodiscard]] bool ram_restore_ready(std::uint64_t) const;
     [[nodiscard]] bool kv_ram_copies_ready() const;
-    [[nodiscard]] bool kv_copies_ready() const { return kv_ram_copies_ready(); }
+    [[nodiscard]] bool kv_copies_ready() const;
+    [[nodiscard]] bool kv_ram_reclaim_pending() const;
+    [[nodiscard]] bool direct_spill_holds_lane(std::uint32_t) const;
+    [[nodiscard]] RequestPlan plan_disk_reuse(const qwen3::PreparedPrompt&, const RequestBasePlan&) const;
+    [[nodiscard]] std::uint64_t kv_disk_index_version() const;
+    [[nodiscard]] std::optional<qwen3::detail::KvDiskSnapshot> try_kv_disk_snapshot() const;
+    [[nodiscard]] qwen3::detail::KvDiskCopySeconds harvest_kv_disk_copy_seconds();
+    bool claim_disk_entry(std::uint64_t, std::uint32_t, std::uint64_t, std::uint64_t,
+                          std::uint32_t, PrefixReusePath, std::uint64_t);
+    void release_disk_entry(std::uint64_t);
+    void consume_disk_entry(std::uint64_t);
+    void invalidate_disk_entry(std::uint64_t);
+    void prefetch_disk_plan(std::uint64_t, const RequestPlan&);
+    [[nodiscard]] bool disk_restore_ready(std::uint64_t) const;
+    void restore_disk_entry(std::uint32_t, std::uint64_t, const RequestPlan&);
+    void pump_disk_restore();
+    [[nodiscard]] bool kv_disk_restore_failed() const;
+    [[nodiscard]] std::uint64_t pending_disk_restore_ticket() const;
+    void wait_kv_disk_copies();
+    void cancel_disk_restore();
+    void begin_copy_hold_cancel();
+    void set_cache_idle(bool);
+    [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> idle_lane_deadline() const;
+    [[nodiscard]] std::optional<std::uint32_t> expire_idle_lane();
     void wait_kv_ram_copies();
     void wait_kv_ram_copies_on_compute();
     void synchronize_all();
     void shutdown_kv_tiers(const LoadProgress&);
-    [[nodiscard]] bool copy_hold_cancel_settled() const { return kv_ram_copies_ready(); }
+    [[nodiscard]] bool copy_hold_cancel_settled() const;
     [[nodiscard]] static constexpr std::uint32_t mixed_forward() noexcept { return 0; }
     [[nodiscard]] bool chunked_execution_enabled() const noexcept;
     [[nodiscard]] runtime::AdmissionResources completion_resources(const RequestBasePlan&, std::uint32_t prompt_bound) const;

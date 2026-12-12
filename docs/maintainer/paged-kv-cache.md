@@ -206,8 +206,35 @@ and a width-eight tap field; RAM adds a 256-byte versioned metadata area per ima
 the destination's own page IDs. Instance-bound metadata checks the immutable execution profile,
 payload size, frontier and pending count before destination writes; it is not a durable disk
 fingerprint. A system anchor saves only the marked frontier and its tail, and retains its RAM LRU
-entry after restore. Capture fences the next mutation, even if it would only change the last
-partial page. The legacy Qwen3.8-27B RAM/disk schemas below do not encode Qwen4 images.
+entry after restore. A new anchor can reclaim an ordinary entry through disk policy and then
+an eligible LRU anchor; it never spills itself. Capture fences the next mutation, even if it
+would only change the last partial page. The native Qwen3.8-27B RAM and disk schemas below do
+not encode Qwen4 images.
+
+The Qwen4 SSD fingerprint and entry metadata are separate from native 27B. They bind the bound
+artifact tensors and selected companion/backend, tokenizer and chat template resources, full n-gram
+file content, QSA budget, A16/A8 expert prefill, codec/plane/continuation schema and the shared
+pack/map/page format version. First publication syncs the temporary fingerprint, renames it, and
+syncs the store directory. An abandoned first write can be retried in an otherwise empty store;
+a foreign or populated unidentified store is refused before its index or temporary files change.
+The disk transport reuses the page records, aligned reads, verified scatter, raw/Zstd state objects,
+claims and durable journal. Each entry has exactly `F` ledger words, all 70 QSA planes, and one opaque
+state object per saved current/rewrite/rollback frontier. Startup and publication validate the
+embedded frontier and state shape before indexing a head as reusable. Live reads are verified again;
+a failed destination allocation drains the restore and falls back cold without discarding a healthy
+source. Positions and token types are implied by text identity. Branches share only full pages
+before the common frontier; the straddling page is rewritten.
+
+A prefix too large for the RAM arena can spill straight from immutable mapped pages using one
+bounded copy ticket. The dedicated stream stages up to four pages at a time; no full KV host
+mirror is allocated. A restore claim can make a direct in-place commit yield and replan as a
+branch. A copy keeps the source pages mapped until it settles; idle expiry requires a copy of the
+full frontier and rechecks and claims the committed disk generation through release. If SSD eviction
+has removed it, expiry captures the image again. Ordinary RAM captures also request write-behind
+while other lanes decode; release of a claimed idle capture re-arms the worker. The idle pressure
+unit is a high-end-aligned full physical range of 244 NVFP4
+pages (15,616 tokens); TQ rounds the same payload byte target up to 279 pages (17,856 tokens).
+Ignore the low remainder and count a range only when all its page IDs are free.
 
 Live suspension adds the mapped-page floor (including any speculative tail), any existing rewrite
 and rollback images, and the exact penalties count panel when used. The per-request anchor,

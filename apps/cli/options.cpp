@@ -148,6 +148,8 @@ std::string usage_text(const char* argv0) {
            "Qwen4 bundles with DFlash default to adaptive K0..7; --spec none disables it.\n"
            "--draft-tokens 0..7 selects a fixed K, or a ceiling (1..7) with --adaptive-draft.\n"
            "--speculation-log FILE records numeric Qwen4 DFlash round data.\n"
+           "Qwen4 KV RAM: --kv-idle-timeout SECONDS (30, 0 disables),\n"
+           "--kv-idle-headroom TOKENS (200000, rounded up to whole extents).\n"
            "--kv-cache selects the growing Text/MTP KV codec: nvfp4 (default), fp8-int4\n"
            "(opt-in), or tq-k4-v3 (opt-in rotated 4-bit K / 3-bit V). NVFP4 and TQ require\n"
            "a G16 build; with a G32 evaluation build select --kv-cache fp8-int4 explicitly.\n"
@@ -160,7 +162,7 @@ std::string usage_text(const char* argv0) {
            "--kv-disk-capacity sets SSD KV prefix-cache capacity in MiB of allocated pack "
            "extents (default off).\n"
            "--kv-disk-location is required iff --kv-disk-capacity is enabled.\n"
-           "--kv-disk-compress applies zstd-1 to new GDN/hidden/cyclic writes (default off).\n"
+           "--kv-disk-compress applies zstd-1 to new continuation-state writes (default off).\n"
            "--context-checkpoints defaults to off (no automatic prefill ladder); on selects marks "
            "24576,36864,53248,77824,102400,151552 and a comma list sets custom marks (both "
            "require --spec mtp or dflash).\n"
@@ -243,6 +245,10 @@ Options parse_options(int argc, char** argv, targets::TargetKind target, bool qw
             options.qwen4.speculation_log = value(arg);
         } else if (arg == "--ngram-ram-capacity") {
             options.qwen4.ngram_ram_capacity_mib = parse_u64(value(arg), "ngram-ram-capacity");
+        } else if (arg == "--kv-idle-timeout") {
+            options.qwen4.idle_lane_timeout_seconds = parse_u32(value(arg), "kv-idle-timeout", true);
+        } else if (arg == "--kv-idle-headroom") {
+            options.qwen4.idle_kv_headroom_tokens = parse_u32(value(arg), "kv-idle-headroom", true);
         } else if (arg == "--qsa-select-budget") {
             options.qwen4.qsa_select_budget = parse_u32(value(arg), "qsa-select-budget");
         } else if (arg == "--expert-prefill-activation") {

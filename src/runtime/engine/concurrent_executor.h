@@ -3877,6 +3877,10 @@ private:
         // A full RAM tier is spilling an entry on the disk worker so that this
         // admission's captures can evict it instead of dropping it unsaved.
         // Keep decoding until the spill lands; nothing is claimed or captured yet.
+        if constexpr (requires { instance_.program->direct_spill_holds_lane(lane); }) {
+            if (others_decoding && instance_.program->direct_spill_holds_lane(lane))
+                return AdmissionProgress::None;
+        }
         if constexpr (kDisk) if (others_decoding && (choice.evict_retained || captures_lane) &&
             instance_.program->kv_ram_reclaim_pending()) {
             return AdmissionProgress::None;
@@ -4542,16 +4546,34 @@ private:
         }
         // Scoring can run while slots are empty. Idle KV maintenance therefore also
         // needs execution ownership, and must not call HIP under the queue mutex.
+        auto deadline = Clock::time_point::max();
         if constexpr (kColdOnly) {
             copies_ready = true;
         } else if (!copy_hold_) {
-            try {
+            const auto poll_copies = [&] {
                 copies_ready = instance_.program->kv_copies_ready();
                 if constexpr (kCacheIdle) if (copies_ready) instance_.program->set_cache_idle(true);
-                // NOLINTNEXTLINE(bugprone-empty-catch): idle work retries next poll
-            } catch (...) {}
+            };
+            if constexpr (requires { instance_.program->idle_lane_deadline(); }) {
+                try {
+                    poll_copies();
+                    if (auto expired = instance_.program->expire_idle_lane()) {
+                        invalidate_lane_plans(*expired);
+                        publish_runtime_stats();
+                    }
+                    deadline = instance_.program->idle_lane_deadline().value_or(deadline);
+                } catch (const std::bad_alloc&) {
+                    return Clock::now() + std::chrono::milliseconds(100);
+                } catch (const CacheRestoreFailure&) {
+                    return Clock::now() + std::chrono::milliseconds(100);
+                }
+            } else {
+                // Keep the native tier's existing idle failure and wake behavior.
+                // NOLINTNEXTLINE(bugprone-empty-catch)
+                try { poll_copies(); } catch (...) {}
+            }
         }
-        return Clock::time_point::max();
+        return deadline;
     }
 
     void worker_loop() noexcept {

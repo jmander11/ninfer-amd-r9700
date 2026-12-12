@@ -180,7 +180,7 @@ add_library(ninfer_qwen4_ple_host STATIC
   targets/qwen4/impl/runtime/ple_feeder.cpp)
 ninfer_r9700_internal_includes(ninfer_qwen4_ple_host)
 # The family geometry includes Op type declarations; the reader/feeder makes no HIP calls.
-target_link_libraries(ninfer_qwen4_ple_host PUBLIC Threads::Threads PRIVATE hip::host)
+target_link_libraries(ninfer_qwen4_ple_host PUBLIC Threads::Threads PRIVATE hip::host OpenSSL::Crypto)
 
 add_library(ninfer_qwen4_ple_upload STATIC targets/qwen4/impl/runtime/ple_feeder_upload.cpp)
 ninfer_r9700_internal_includes(ninfer_qwen4_ple_upload)

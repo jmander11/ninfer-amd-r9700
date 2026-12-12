@@ -66,7 +66,7 @@ std::size_t round_allocation(std::size_t bytes) {
     return (bytes + kAllocationUnit - 1) / kAllocationUnit * kAllocationUnit;
 }
 
-StartupMemoryPlan plan_startup(const ProgramOptions& o) {
+StartupMemoryPlan plan_startup(const ProgramOptions& o, std::size_t continuation_bytes) {
     StartupMemoryPlan p;
     // Lazy ordinary prefill, decode, scoring and sampling residency is NInfer-owned.
     p.driver_allowance_bytes = 16 * kMiB;
@@ -83,14 +83,18 @@ StartupMemoryPlan plan_startup(const ProgramOptions& o) {
         p.ram_registration_bytes = round_allocation((o.reserve_kv_ram_bytes / 4096 + 1) * 8) + 4 * kMiB;
         p.tier_host_bytes = o.reserve_kv_ram_bytes;
     }
-    if (o.reserve_kv_disk) {
+    if (o.disk_capacity) {
         LayoutBuilder layout;
         const auto qsa = plan_qsa_cache(layout, o.codec, kPagedKVPageSize, 1, 1);
         const auto page_bytes = qsa.storage.payload_bytes();
         constexpr std::size_t slots = 2 * 16; // two pages per reader, as in 27B
-        p.disk_staging_bytes = round_allocation(slots * page_bytes) + kAllocationUnit;
-        // Aligned restore window plus a spill bounce, pinned; device scatter descriptors above.
-        const auto io_bytes = (slots + 1) * ((page_bytes + 4095) / 4096 * 4096);
+        p.disk_staging_bytes = round_allocation(slots * page_bytes) + kAllocationUnit +
+                               round_allocation(continuation_bytes); // immutable direct-spill state
+        const auto align_io = [](std::size_t n) { return (n + 4095) / 4096 * 4096; };
+        // Restore window, four-page direct spill, and two restore/three spill state images.
+        const auto io_bytes = slots * align_io(page_bytes + 16) + 4 * page_bytes +
+                              5 * align_io(continuation_bytes + ContinuationHeader::kStorageBytes);
+        p.ram_registration_bytes += round_allocation((io_bytes / 4096 + 1) * 8) + 4 * kMiB;
         if (p.tier_host_bytes > SIZE_MAX - io_bytes) throw std::overflow_error("Qwen4 tier byte budget");
         p.tier_host_bytes += io_bytes;
         p.driver_allowance_bytes += kAllocationUnit; // disk scatter residency
@@ -130,7 +134,7 @@ Program::Program(DeviceContext& device, const ModelView& model, const ExpertReco
     if (adaptive_draft_ || !o.speculation_log.empty()) round_timer_.emplace(device);
     if (o.headroom_bytes >= device.total_vram())
         throw std::invalid_argument("Qwen4: requested device headroom exceeds VRAM");
-    memory_.startup = plan_startup(o);
+    memory_.startup = plan_startup(o, continuation_.bytes);
     memory_.startup.dflash_state_bytes = forward_.dflash_state_bytes();
     memory_.startup.dflash_workspace_bytes = forward_.dflash_workspace_bytes();
     const auto reserve = o.headroom_bytes + memory_.startup.device_reservation_bytes();

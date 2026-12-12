@@ -1086,7 +1086,7 @@ int main(int argc, char** argv) {
             else if (mode == "size-plan") {
                 options.draft_tokens = 7;
                 options.reserve_kv_ram_bytes = std::stoull(argv[7]) << 20;
-                options.reserve_kv_disk = true;
+                options.disk_capacity = 1ULL << 30; // reserve the startup transport; no store is opened
                 options.ngram_ram_bytes = std::stoull(argv[8]) << 20;
             } else {
                 if (argc > 7) options.kv_capacity_tokens = std::stoi(argv[7]);

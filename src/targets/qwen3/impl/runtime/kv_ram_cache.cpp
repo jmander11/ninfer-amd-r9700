@@ -1053,6 +1053,10 @@ void KVRamCache::set_disk_entry_id(std::uint64_t entry_id, std::uint64_t disk_id
         fail_next_ticket_write_ = false;
         throw std::logic_error("RAM disk ticket write failed");
     }
+    if (record.exact) {
+        record.disk_entry_id = disk_id;
+        return;
+    }
     if (record.block == nullptr || record.bytes < kDiskTicketOffset + 8) {
         throw std::logic_error("RAM entry header is truncated");
     }
@@ -1075,6 +1079,15 @@ const void* KVRamCache::host_block(std::uint64_t entry_id) const {
 std::size_t KVRamCache::host_bytes(std::uint64_t entry_id) const {
     std::lock_guard lock(io_mutex_);
     return require_block(entry_id).bytes;
+}
+
+ExactRamView KVRamCache::exact_spill_view(std::uint64_t id) const {
+    std::lock_guard lock(io_mutex_);
+    const auto& record = require_block(id);
+    if (!record.exact || record.system_prompt || record.live_owner || !record.io_pins) {
+        throw std::logic_error("disk spill requires an I/O-pinned retained continuation");
+    }
+    return exact_view(record);
 }
 
 KVRamCache::HostKvView KVRamCache::host_kv(std::uint64_t entry_id) const {
@@ -1218,7 +1231,7 @@ std::optional<ExactRamMatch> KVRamCache::plan_exact(std::span<const TokenId> pro
 RamCaptureResult KVRamCache::capture_exact(bool system, std::span<const TokenId> ledger,
     ExactRamRecord exact, hipStream_t stream, std::span<const std::uint64_t> keep,
     const std::function<void(std::span<std::byte>, std::span<std::byte>, std::span<std::byte>)>& enqueue,
-    std::uint64_t live_owner) try {
+    std::uint64_t live_owner, bool defer_ordinary_eviction, bool allow_system_eviction) try {
     if (ledger.empty() || ledger.size() != exact.images[0].frontier || !exact.page_bytes ||
         !exact.image_bytes || (live_owner ? system || !keep.empty() : exact.live_tail_bytes != 0) ||
         std::ranges::any_of(exact.images, [&](const auto& image) {
@@ -1237,23 +1250,28 @@ RamCaptureResult KVRamCache::capture_exact(bool system, std::span<const TokenId>
     if (bytes > arena_.capacity() || (system && !system_prompt_limit_) ||
         std::exchange(fail_next_capture_, false)) return drop();
     reap_retired_locked();
-    auto evict = [&](bool system_victim) {
+    const auto eligible = [&](bool system_victim) {
         std::uint64_t victim = 0;
         for (auto id : fifo_) {
             const auto& entry = require(id);
             if (entry.system_prompt != system_victim || entry.pinned || entry.io_pins ||
                 std::ranges::find(keep, id) != keep.end() || !copies_ready_locked(id)) continue;
-            if (!system_victim) { victim = id; break; }
+            if (!system_victim) return id;
             if (!victim || entry.last_used < require(victim).last_used) victim = id;
         }
-        if (!victim) return false;
-        ++evictions_;
-        system_evictions_ += system_victim;
-        retire_locked(victim);
-        return true;
+        return victim;
     };
+    const auto evict = [&](std::uint64_t id) {
+        ++evictions_;
+        system_evictions_ += require(id).system_prompt;
+        retire_locked(id);
+    };
+    std::uint64_t replace = 0;
     if (system && std::ranges::count_if(fifo_, [&](auto id) { return require(id).system_prompt; }) >=
-                      system_prompt_limit_ && !evict(true)) return drop();
+                      system_prompt_limit_) {
+        replace = eligible(true);
+        if (!replace) return drop();
+    }
     std::byte* block = nullptr;
     if (live_owner) {
         const auto credit = live_credits_.find(live_owner);
@@ -1264,7 +1282,14 @@ RamCaptureResult KVRamCache::capture_exact(bool system, std::span<const TokenId>
         block = static_cast<std::byte*>(credit->second.block);
     } else {
         block = static_cast<std::byte*>(arena_.try_alloc(bytes, kDeviceAlign));
-        while (!block && (evict(false) || (system && evict(true)))) {
+        if (!block && defer_ordinary_eviction && !allow_system_eviction)
+            return {RamCaptureStatus::NeedsEviction};
+        while (!block) {
+            auto victim = defer_ordinary_eviction ? 0 : eligible(false);
+            if (!victim && system && allow_system_eviction) victim = eligible(true);
+            if (!victim) break;
+            if (victim == replace) replace = 0;
+            evict(victim);
             block = static_cast<std::byte*>(arena_.try_alloc(bytes, kDeviceAlign));
         }
         if (!block) return drop();
@@ -1301,6 +1326,8 @@ RamCaptureResult KVRamCache::capture_exact(bool system, std::span<const TokenId>
         std::erase(pending_save_ids_, id);
         throw;
     }
+    // When the old anchor did not supply the allocation, keep it until the replacement exists.
+    if (replace) evict(replace);
     if (!live_owner) {
         ++captures_;
         bump_version();
@@ -1415,7 +1442,8 @@ std::size_t KVRamCache::live_image_budget(const PagedKVPool& text, const PagedKV
     return align_up(bytes, kDeviceAlign);
 }
 
-bool KVRamCache::reserve_live_credit(std::uint64_t owner, std::size_t bytes) try {
+bool KVRamCache::reserve_live_credit(std::uint64_t owner, std::size_t bytes,
+                                     std::vector<std::uint64_t>* retired_ordinary) try {
     if (owner == 0 || bytes == 0) { throw std::invalid_argument("invalid live RAM credit"); }
     std::lock_guard lock(io_mutex_);
     reap_retired_locked();
@@ -1488,6 +1516,8 @@ bool KVRamCache::reserve_live_credit(std::uint64_t owner, std::size_t bytes) try
             }
         }
         if (victim != 0) {
+            // Record before retiring so allocation failure cannot lose the notification.
+            if (retired_ordinary) retired_ordinary->push_back(victim);
             ++evictions_;
             retire_locked(victim);
         } else {

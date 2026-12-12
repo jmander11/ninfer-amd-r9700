@@ -131,8 +131,8 @@ can place a fixed cold expert tail in mapped host memory only if the requested p
 record staging and optional resident n-gram table fit together. The external reserve is never
 used for the sampler, driver residency, or tier and companion reservations. `size-plan` on the
 companion artifact takes `CONTEXT LANES CHUNK RAM_MiB NGRAM_MiB`, uploads the fixed K7 graph
-inventory and runs a clipped verification round. It reserves the still-unimplemented RAM/disk
-budgets without executing KV tier I/O.
+inventory and runs a clipped verification round. It reserves the selected tier budgets without
+executing KV tier I/O.
 
 ### Fixed and adaptive DFlash verification
 
@@ -191,3 +191,31 @@ samplers can follow different token trajectories, even in greedy near ties.
 
 For diagnosis only, append a trace path after `SEED` to log measured device replay time,
 arm estimates and output token IDs. Do not enable the trace in throughput runs.
+
+### Retained SSD and idle qualification
+
+With the same locked `ninfer_qwen4_engine_real_test ARTIFACT TABLE S8A_DIR` invocation:
+
+- `--disk-tiers CODEC ordinary|adaptive raw|zstd|oversize DIR` verifies restart, the exact
+  rollback head and whole-page-only branch sharing, cancelled restore, and cold fallback after
+  a state read or restore-event allocation fails. Use `CODEC=nvfp4` or `tq`; `oversize` uses a RAM budget smaller than one
+  state and requires durability before releasing the retained lane.
+- `--disk-identity nvfp4 adaptive raw DIR` checks codec, select budget, prefill activation,
+  companion/backend and template mismatch, leaving index and temporary sentinel unchanged.
+- `--idle-tiers CODEC` checks high-end extent alignment, fragmentation, deadline wake,
+  disposable release, newest exemption and event-gated unmapping.
+- `--disk-overlap nvfp4 ordinary oversize DIR` holds a direct copy while a separate lane decodes.
+  `--disk-live CODEC ordinary|adaptive DIR` puts real live requests under memory pressure with
+  disk enabled and checks that only optional retained images can join its index.
+- `--disk-safety CODEC ordinary|adaptive raw|oversize|credit DIR` checks ordinary and idle RAM
+  write-behind plus RAM-only anchor reclaim (`raw`), idle re-spill after SSD eviction and a
+  foreground fork's refreshed deadline (`oversize`), or disk bookkeeping after credit reclaim
+  (`credit`). The smaller `ninfer_kv_disk_cache_test --qwen4-transport` (also GPU-locked) checks
+  a claim across commit sync, per-head restart readiness, origin refusal and interrupted first
+  fingerprint publication without loading weights.
+- `--disk-ttft CODEC ordinary|adaptive raw DIR` reports cold, retained RAM, and retained SSD
+  TTFT after restart for a prompt with 16,384 system tokens. The SSD hit is the whole retained
+  conversation, not a system anchor promoted to disk. Startup time is not part of TTFT.
+
+Use a fresh `DIR` under `profiles/qwen4/` per invocation. The test removes its own store on
+exit; after a forced kill use `ninfer_qwen4_engine_real_test --clean-tier DIR`.

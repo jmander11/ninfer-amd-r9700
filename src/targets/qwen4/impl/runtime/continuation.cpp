@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 
 namespace ninfer::targets::qwen4 {
 namespace {
@@ -118,6 +119,38 @@ void Program::unpack_continuation(int lane, const ContinuationHeader& header,
                                      kind, stream));
         }
     }
+}
+
+const PagedKVPool& Program::kv_pool() const { return state_.qsa_->pool_; }
+PagedKVPool& Program::kv_pool() { return state_.qsa_->pool_; }
+PagedKVAllocation& Program::kv_allocation(int lane) { return state_.active(lane).allocation_; }
+
+void Program::prepare_disk_restore(int lane, int reserve, std::uint32_t frontier) {
+    open_image(lane, reserve, frontier, pages_for_tokens(frontier));
+}
+
+bool Program::disk_image_ready(std::span<const std::byte> image, std::uint32_t frontier) const noexcept {
+    if (image.size() < ContinuationHeader::kStorageBytes) return false;
+    ContinuationHeader header;
+    std::memcpy(&header, image.data(), sizeof(header));
+    // On disk, binding comes from the enclosing store fingerprint, not a process-local tag.
+    header.binding = continuation_binding_;
+    return matches_continuation(header, image.size() - ContinuationHeader::kStorageBytes, frontier);
+}
+
+ContinuationHeader Program::disk_image_header(std::span<const std::byte> image, std::uint32_t frontier) const {
+    if (!disk_image_ready(image, frontier))
+        throw runtime::CacheRestoreFailure("Qwen4 disk continuation frontier or shape differs");
+    ContinuationHeader header;
+    std::memcpy(&header, image.data(), sizeof(header));
+    header.binding = continuation_binding_;
+    return header;
+}
+
+void Program::unpack_disk_image(int lane, const ContinuationHeader& header,
+                               std::span<const std::byte> image, hipStream_t stream) {
+    unpack_continuation(lane, header, image.subspan(ContinuationHeader::kStorageBytes),
+                        hipMemcpyHostToDevice, stream);
 }
 
 std::size_t Program::page_image_bytes(std::uint32_t pages) const {
