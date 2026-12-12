@@ -102,7 +102,7 @@ set_target_properties(ninfer_qwen4_engine_real_test PROPERTIES LINKER_LANGUAGE H
   HIP_ARCHITECTURES gfx1201)
 target_link_libraries(ninfer_qwen4_engine_real_test PRIVATE ninfer_engine)
 target_link_options(ninfer_qwen4_engine_real_test PRIVATE
-    "LINKER:--wrap=hipMemcpyAsync" "LINKER:--wrap=hipGraphLaunch")
+    "LINKER:--wrap=hipMemcpyAsync" "LINKER:--wrap=hipGraphLaunch" "LINKER:--wrap=pread")
 
 # Explicit artifact/table paths are supplied by the caller, as for the real binding test.
 foreach(mode IN ITEMS program-parity reuse-parity verify-parity resident-tail automatic-pool

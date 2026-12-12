@@ -70,8 +70,15 @@ public:
     struct Options {
         std::filesystem::path path;
         std::size_t cache_rows  = std::size_t{1} << 20; // rounded down to whole 8-row sets
-        std::int32_t io_threads = 7;                   // besides the calling thread
+        std::int32_t io_threads = 7;                    // besides the calling thread
     };
+
+    // A verify round can issue hundreds of independent 4 KiB misses. Use a deeper queue
+    // to overlap their service with layer 0. The gathering thread also services one page.
+    [[nodiscard]] static constexpr std::int32_t decode_io_workers(int lanes,
+                                                                  bool drafts_enabled) noexcept {
+        return drafts_enabled ? (lanes == 1 ? 31 : 47) : 7;
+    }
 
     // The binder provides the exact artifact words; there is no header-only binding.
     NgramTable(const Options& options, const NgramHashConstants& expected);
@@ -123,12 +130,14 @@ public:
 
     /**
      * The lane-batched form of one decode round: token t follows the history *histories[t] and
-     * advances it, so tokens naming the same history must appear in sequence order. Records,
-     * caching, page reads and failures are as for the single-history form over the same tokens.
-     * histories.size() must equal tokens.size() with no null entry (std::invalid_argument).
+     * advances it, so tokens naming the same history must appear in sequence order. Pass
+     * scratch histories: on I/O failure the gathered bytes are unspecified and the scratch
+     * histories may have advanced. histories.size() must equal tokens.size(). A null history
+     * leaves that token's slot untouched (padding or a previously staged anchor).
      */
-    void gather(std::span<const std::int32_t> tokens, std::span<NgramHistory* const> histories,
-                std::span<std::uint8_t> out, RowReplay replay);
+    void gather_packed(std::span<const std::int32_t> tokens,
+                       std::span<NgramHistory* const> histories, std::span<std::uint8_t> out,
+                       RowReplay replay);
 
     // Applies a deferred gather's recency replay, if one is pending (PagedRowStore::settle()).
     void settle() { store_.settle(); }

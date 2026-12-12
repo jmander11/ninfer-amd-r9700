@@ -30,9 +30,9 @@ std::runtime_error io_error(const std::string& name, const std::string& what) {
 // writes their residency bits and ranks.
 constexpr std::int64_t kScanChunkPages = 4096;
 static_assert(kScanChunkPages % 64 == 0);
-constexpr std::size_t kHugePageBytes = std::size_t{2} << 20;
-constexpr std::size_t kScanChunkBytes = kScanChunkPages * kRowStorePageBytes;
-constexpr std::uint64_t kClaimsClosed = std::uint64_t{1} << 63;
+constexpr std::size_t kHugePageBytes    = std::size_t{2} << 20;
+constexpr std::size_t kScanChunkBytes   = kScanChunkPages * kRowStorePageBytes;
+constexpr std::uint64_t kClaimsClosed   = std::uint64_t{1} << 63;
 constexpr std::uint64_t kClaimIndexMask = 0xffffffffU;
 
 // Runs body(worker) on kRowStoreScanWorkers threads, joins them all, and rethrows the first
@@ -94,12 +94,12 @@ void PagedRowFile::read(std::uint8_t* buffer, std::size_t bytes, std::int64_t of
     std::size_t done = 0;
     while (done < bytes) {
         const std::int64_t at = offset + static_cast<std::int64_t>(done);
-        const ssize_t n = ::pread(fd_, buffer + done, bytes - done, static_cast<off_t>(at));
+        const ssize_t n       = ::pread(fd_, buffer + done, bytes - done, static_cast<off_t>(at));
         if (n < 0 && errno == EINTR) { continue; }
         if (n < 0) { throw io_error(name_, "pread at " + std::to_string(at)); }
         if (n == 0 || n % kRowStorePageBytes != 0) {
-            throw std::runtime_error("paged row file " + name_ +
-                                     ": short page read at " + std::to_string(at));
+            throw std::runtime_error("paged row file " + name_ + ": short page read at " +
+                                     std::to_string(at));
         }
         done += static_cast<std::size_t>(n);
     }
@@ -187,18 +187,18 @@ PagedRowStore::PagedRowStore(PagedRowFile file, const Options& options)
                                  std::to_string(file_.bytes()) + " bytes hold no body of " +
                                  std::to_string(layout_.rows) + " rows");
     }
-    record_bytes_      = static_cast<std::size_t>(layout_.record_bytes);
-    const auto threads = static_cast<std::size_t>(options.io_threads);
-    cache_sets_ = options.cache_rows / kRowStoreCacheWays;
-    const auto rows = cache_sets_ * kRowStoreCacheWays;
+    record_bytes_        = static_cast<std::size_t>(layout_.record_bytes);
+    const auto threads   = static_cast<std::size_t>(options.io_threads);
+    cache_sets_          = options.cache_rows / kRowStoreCacheWays;
+    const auto rows      = cache_sets_ * kRowStoreCacheWays;
     constexpr auto limit = std::numeric_limits<std::size_t>::max();
     if (rows > cache_ways_.max_size() || rows > cache_records_.max_size() / record_bytes_ ||
         threads >= limit / kRowStorePageBytes) {
         throw std::invalid_argument("paged row store: cache or worker page size overflows");
     }
-    const auto page_bytes = (threads + 1) * kRowStorePageBytes;
+    const auto page_bytes    = (threads + 1) * kRowStorePageBytes;
     const auto records_bytes = rows * record_bytes_;
-    const auto ways_bytes = rows * sizeof(CacheWay);
+    const auto ways_bytes    = rows * sizeof(CacheWay);
     if (records_bytes > limit - ways_bytes || records_bytes + ways_bytes > limit - page_bytes) {
         throw std::invalid_argument("paged row store: total cache size overflows");
     }
@@ -260,7 +260,8 @@ std::uint64_t PagedRowStore::resident_scan_scratch_bytes(std::size_t classes) co
         throw std::invalid_argument("paged row store: a resident scan needs 1 to 255 classes");
     }
     const auto chunk_rows = kScanChunkPages * layout_.rows_per_page;
-    return kRowStoreScanWorkers * (kScanChunkBytes + chunk_rows + 3 * classes * sizeof(std::int64_t)) +
+    return kRowStoreScanWorkers *
+               (kScanChunkBytes + chunk_rows + 3 * classes * sizeof(std::int64_t)) +
            2 * classes * sizeof(std::int64_t); // remaining and result quotas
 }
 
@@ -346,17 +347,19 @@ std::optional<std::vector<std::int64_t>> PagedRowStore::load_resident(const Resi
     // Owned by the worker holding the turn.
     std::vector<std::int64_t> remaining(scan.quotas.begin(), scan.quotas.end());
     std::int64_t next_slot = 0;
+
     struct ScanScratch {
         std::vector<std::uint8_t> row_classes;
         std::vector<std::int64_t> candidates, admitted, taken;
     };
+
     std::array<ScanScratch, kRowStoreScanWorkers> scratch;
     for (auto& item : scratch) {
         item = {std::vector<std::uint8_t>(chunk_rows), std::vector<std::int64_t>(classes),
                 std::vector<std::int64_t>(classes), std::vector<std::int64_t>(classes)};
     }
     run_scan_workers([&](std::size_t worker) {
-        std::uint8_t* buffer = buffers[worker].get();
+        std::uint8_t* buffer                             = buffers[worker].get();
         auto& [row_classes, candidates, admitted, taken] = scratch[worker];
         std::exception_ptr error;
         for (;;) {
@@ -512,9 +515,11 @@ bool PagedRowStore::read_pages(std::uint8_t* out, const std::stop_token& stop) {
     claim_.store(static_cast<std::uint64_t>(requests) << 32, std::memory_order_release);
     const std::stop_callback cancel(stop, [this, requests] {
         // Freeze claims without disturbing in-flight reads or their completion accounting.
-        const auto claimed = claim_.fetch_or(kClaimsClosed, std::memory_order_acq_rel) & kClaimIndexMask;
+        const auto claimed =
+            claim_.fetch_or(kClaimsClosed, std::memory_order_acq_rel) & kClaimIndexMask;
         const auto abandoned = requests - static_cast<std::uint32_t>(claimed);
-        if (abandoned && remaining_requests_.fetch_sub(abandoned, std::memory_order_acq_rel) == abandoned) {
+        if (abandoned &&
+            remaining_requests_.fetch_sub(abandoned, std::memory_order_acq_rel) == abandoned) {
             remaining_requests_.notify_one();
         }
     });
@@ -527,7 +532,7 @@ bool PagedRowStore::read_pages(std::uint8_t* out, const std::stop_token& stop) {
     }
     drain_requests(worker_pages_.get() + io_threads_.size() * kRowStorePageBytes);
     for (auto left = remaining_requests_.load(std::memory_order_acquire); left != 0;
-         left = remaining_requests_.load(std::memory_order_acquire)) {
+         left      = remaining_requests_.load(std::memory_order_acquire)) {
         remaining_requests_.wait(left, std::memory_order_acquire);
     }
     pages_read_.fetch_add(claim_.load(std::memory_order_relaxed) & kClaimIndexMask,
@@ -549,6 +554,16 @@ void PagedRowStore::gather(std::span<const std::int64_t> rows, std::span<std::ui
 
 bool PagedRowStore::gather(std::span<const std::int64_t> rows, std::span<std::uint8_t> out,
                            RowReplay replay, const std::stop_token& stop) {
+    return gather_impl(rows, out, replay, stop, false);
+}
+
+void PagedRowStore::gather_sparse(std::span<const std::int64_t> rows, std::span<std::uint8_t> out,
+                                  RowReplay replay) {
+    static_cast<void>(gather_impl(rows, out, replay, {}, true));
+}
+
+bool PagedRowStore::gather_impl(std::span<const std::int64_t> rows, std::span<std::uint8_t> out,
+                                RowReplay replay, const std::stop_token& stop, bool sparse) {
     // The high bit closes claims; the other 31 bits of the high word hold the request count.
     if (rows.size() > std::numeric_limits<std::int32_t>::max()) {
         throw std::invalid_argument("paged row store: a gather holds at most 2^31 - 1 rows");
@@ -556,15 +571,17 @@ bool PagedRowStore::gather(std::span<const std::int64_t> rows, std::span<std::ui
     if (out.size() % record_bytes_ != 0 || out.size() / record_bytes_ != rows.size()) {
         throw std::invalid_argument("paged row store: out must hold one record per row");
     }
-    for (const std::int64_t row : rows) {
+    accesses_.clear();
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const auto row = rows[i];
+        if (sparse && row == -1) continue;
         if (row < 0 || row >= layout_.rows) {
             throw std::invalid_argument("paged row store: row " + std::to_string(row) +
                                         " lies outside the file");
         }
+        accesses_.push_back({row, i * record_bytes_, resident(row)});
     }
     settle();
-    accesses_.clear();
-    for (const std::int64_t row : rows) { accesses_.push_back({row, resident(row)}); }
 
     // Every lookup address follows from the row alone, so the first pass prefetches the
     // residency words, ranks and cache sets of all accesses before any of them is resolved.
@@ -594,8 +611,8 @@ bool PagedRowStore::gather(std::span<const std::int64_t> rows, std::span<std::ui
     std::uint64_t cache_hits    = 0;
     const auto rows_per_page    = static_cast<std::int64_t>(layout_.rows_per_page);
     for (std::size_t i = 0; i < accesses_.size(); ++i) {
-        const Access& access     = accesses_[i];
-        const std::size_t offset = i * record_bytes_;
+        const Access& access = accesses_[i];
+        const auto offset    = access.offset;
         if (sources_[i] != nullptr) {
             ++(access.resident ? resident_hits : cache_hits);
             std::memcpy(out.data() + offset, sources_[i], record_bytes_);
@@ -619,22 +636,19 @@ bool PagedRowStore::gather(std::span<const std::int64_t> rows, std::span<std::ui
     resident_row_accesses_.fetch_add(resident_hits, std::memory_order_relaxed);
     cached_row_accesses_.fetch_add(cache_hits, std::memory_order_relaxed);
     if (replay == RowReplay::Immediate) {
-        for (std::size_t i = 0; i < accesses_.size(); ++i) {
-            if (!accesses_[i].resident) {
-                cache_touch(accesses_[i].row, out.data() + i * record_bytes_);
-            }
+        for (const auto& access : accesses_) {
+            if (!access.resident) cache_touch(access.row, out.data() + access.offset);
         }
         return true;
     }
     // The caller's buffer may be gone by the time the replay runs, so it replays from copies.
     replay_rows_.clear();
     replay_records_.clear();
-    for (std::size_t i = 0; i < accesses_.size(); ++i) {
-        if (accesses_[i].resident) { continue; }
-        const auto offset = static_cast<std::ptrdiff_t>(i * record_bytes_);
-        replay_rows_.push_back(accesses_[i].row);
-        replay_records_.insert(replay_records_.end(), out.begin() + offset,
-                               out.begin() + offset + static_cast<std::ptrdiff_t>(record_bytes_));
+    for (const auto& access : accesses_) {
+        if (access.resident) continue;
+        const auto record = out.subspan(access.offset, record_bytes_);
+        replay_rows_.push_back(access.row);
+        replay_records_.insert(replay_records_.end(), record.begin(), record.end());
     }
     replay_pending_ = true;
     return true;

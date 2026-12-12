@@ -16,6 +16,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -27,6 +28,8 @@
 #include <stdexcept>
 #include <thread>
 #include <utility>
+
+#include <unistd.h>
 
 namespace ninfer::targets::qwen4 {
 class ProgramParityAccess {
@@ -44,6 +47,13 @@ public:
         auto& f = p.forward_;
         return f.layout_.logits.bind(f.storage()).slice(1, 0, columns);
     }
+
+    static Tensor verify_rows(Program& p, int count) {
+        auto& f = p.forward_;
+        return f.layout_.ple_rows.bind(f.storage()).slice(2, 0, count);
+    }
+
+    static void settle_ple(Program& p) { p.feeder_.settle(); }
 
     static Tensor verify_taps(Program& p, int column, int count) {
         auto& s = *p.forward_.spec_;
@@ -84,6 +94,7 @@ bool speculative_graph_launched = false; // Engine worker only
 std::atomic<bool> inject_qsa_failure{false};
 std::atomic<bool> inject_sampler_failure{false};
 std::atomic<bool> inject_late_spec_status{false};
+std::atomic<bool> inject_demand_read_failure{false};
 std::atomic<std::size_t> scripted_position{0};
 std::vector<ninfer::TokenId> scripted_samples;
 // Sampler readback ABI: IDs and status first, then selected and alternative logprobs.
@@ -154,6 +165,17 @@ void script_spec_egress(void* arg) {
     result.accepted[0] = n - 1;
 }
 } // namespace
+
+extern "C" ssize_t __real_pread(int, void*, std::size_t, off_t);
+
+extern "C" ssize_t __wrap_pread(int fd, void* data, std::size_t bytes, off_t offset) {
+    if (bytes == ninfer::kRowStorePageBytes && offset >= ninfer::kRowStorePageBytes &&
+        inject_demand_read_failure.exchange(false)) {
+        errno = EIO;
+        return -1;
+    }
+    return __real_pread(fd, data, bytes, offset);
+}
 
 extern "C" hipError_t __real_hipGraphLaunch(hipGraphExec_t, hipStream_t);
 
@@ -2476,6 +2498,10 @@ void dflash_program(const EngineOptions& o) {
     }
     constexpr std::array<std::uint32_t, 4> discard{}, partial{1, 2, 1, 2};
     std::array<TokenId, 4> anchors{}, next{};
+    std::array<q::NgramHistory, 4> histories{};
+    const auto advance = [](q::NgramHistory& history, TokenId token) {
+        history.tokens = {history.tokens[1], token};
+    };
     bool committed = false;
     for (int attempt = 0; attempt < 32 && !committed; ++attempt) {
         std::array<q::SpecRow, 4> rows{};
@@ -2500,8 +2526,12 @@ void dflash_program(const EngineOptions& o) {
                                mirror.alloc(DType::BF16, {q::kDflashFeatures, 2, 1})};
         std::array<int, 4> positions{};
         for (int row = 0; row < 4; ++row) {
-            next[row]      = pending.tokens[row * width + partial[row] - 1];
-            positions[row] = p.position(row);
+            next[row]             = pending.tokens[row * width + partial[row] - 1];
+            positions[row]        = p.position(row);
+            const auto prefix     = streams[row % 2];
+            histories[row].tokens = {prefix[positions[row] - 2], prefix[positions[row] - 1]};
+            for (auto id : pending.verified_inputs.subspan(row * width, partial[row]))
+                advance(histories[row], id);
             if (row < 2) continue;
             check(next[row] == next[row - 2], "mirror anchors disagree before partial commit");
             const auto tap = q::ProgramParityAccess::verify_taps(p, row * width, partial[row]);
@@ -2521,10 +2551,49 @@ void dflash_program(const EngineOptions& o) {
     const std::array root_rows{
         q::SpecRow{1, next[1], 1, sampling}, q::SpecRow{0, next[0], 1, sampling},
         q::SpecRow{3, next[3], 1, sampling}, q::SpecRow{2, next[2], 1, sampling}};
+    const auto packed_rows = [&](int count) {
+        const auto dev = q::ProgramParityAccess::verify_rows(p, count);
+        std::vector<std::uint8_t> bytes(dev.bytes());
+        HIP_CHECK(hipMemcpyAsync(bytes.data(), dev.data, bytes.size(), hipMemcpyDeviceToHost, s));
+        HIP_CHECK(hipStreamSynchronize(s));
+        return bytes;
+    };
+    std::ifstream table(o.qwen4.ngram_table, std::ios::binary);
+    check(bool(table), "cannot open the table for the PLE readback oracle");
+    const auto check_ple = [&](const q::SpecResult& round, std::span<const q::SpecRow> rows) {
+        auto bytes = packed_rows(rows.size() * round.width);
+        std::array<std::uint8_t, q::kNgramRecordBytes> expected{};
+        for (std::size_t row = 0; row < rows.size(); ++row) {
+            auto history = histories[rows[row].lane];
+            for (int c = 0; c <= round.extents[row]; ++c) {
+                const auto col = row * round.width + c;
+                const auto ids = q::ngram_row_ids(round.verified_inputs[col], history,
+                                                  run.model.ngram_constants());
+                for (std::size_t h = 0; h < ids.size(); ++h) {
+                    const auto id = ids[h];
+                    table.seekg(4096 + (id / 31) * 4096 + (id % 31) * expected.size());
+                    table.read(reinterpret_cast<char*>(expected.data()), expected.size());
+                    const auto offset = col * q::kNgramTokenBytes + h * expected.size();
+                    check(bool(table) && std::ranges::equal(expected, std::span(bytes).subspan(
+                                                                          offset, expected.size())),
+                          "uploaded PLE bytes differ from the table for the verified input");
+                }
+            }
+        }
+        return bytes;
+    };
+    const auto check_root_ids = [](const q::SpecResult& round, std::span<const q::SpecRow> rows) {
+        check(round.width == 1 && std::ranges::equal(round.verified_inputs, rows, std::equal_to{},
+                                                     std::identity{}, &q::SpecRow::anchor),
+              "K0 did not verify the anchors in permuted row order");
+    };
     const auto root = p.speculate(root_rows);
-    check(root.width == 1 && root.append_width == 2 && root.tokens[0] == root.tokens[2] &&
+    check_root_ids(root, root_rows);
+    check(root.append_width == 2 && root.tokens[0] == root.tokens[2] &&
               root.tokens[1] == root.tokens[3],
           "K0 did not consume the unequal committed taps");
+    (void)check_ple(root, root_rows);
+    for (const auto& row : root_rows) advance(histories[row.lane], row.anchor);
     const Tokens root_tokens(root.tokens.begin(), root.tokens.end());
     p.resolve_speculation(std::array<std::uint32_t, 4>{1, 1, 1, 1});
     for (int row : {2, 3}) {
@@ -2537,8 +2606,24 @@ void dflash_program(const EngineOptions& o) {
         reentry[row].anchor      = root_tokens[row];
         reentry[row].output_room = width;
     }
+    // Best-effort anchors are already settled: the injected EIO must hit the foreground
+    // demand gather after graph A, before graph B can write QSA or read a partial PLE panel.
+    q::ProgramParityAccess::settle_ple(p);
+    const std::array frontiers{p.position(0), p.position(1), p.position(2), p.position(3)};
+    inject_demand_read_failure = true;
+    bool demand_failed         = false;
+    try {
+        (void)p.speculate(reentry);
+    } catch (const std::runtime_error& e) {
+        demand_failed = std::string_view(e.what()).find("pread at ") != std::string_view::npos;
+    }
+    const bool injected = !inject_demand_read_failure.exchange(false);
+    check(injected && demand_failed, "speculation did not report the injected demand-read error");
+    for (int lane = 0; lane < 4; ++lane)
+        check(p.position(lane) == frontiers[lane], "failed gather advanced a lane");
     const auto resumed = p.speculate(reentry);
-    check(resumed.width == width && resumed.proposal_q.size() == 4 * q_stride &&
+    check(resumed.width == width && resumed.append_width == 1 &&
+              resumed.proposal_q.size() == 4 * q_stride &&
               std::ranges::equal(resumed.verified_inputs.first(2 * width),
                                  resumed.verified_inputs.last(2 * width)) &&
               std::ranges::equal(resumed.proposal_q.first(2 * q_stride),
@@ -2546,6 +2631,14 @@ void dflash_program(const EngineOptions& o) {
           "packed K7 reentry disagreed with the direct ring append control");
     const Tokens ids(resumed.verified_inputs.begin(), resumed.verified_inputs.end());
     const std::vector probabilities(resumed.proposal_q.begin(), resumed.proposal_q.end());
+    const auto uploaded = check_ple(resumed, reentry);
+    std::array<Tokens, 4> licensed;
+    check(std::ranges::all_of(resumed.counts, [](int n) { return n > 0; }),
+          "retried K7 round did not license tokens for every lane");
+    for (int row = 0; row < 4; ++row) {
+        const auto tokens = resumed.tokens.subspan(row * width, resumed.counts[row]);
+        licensed[row].assign(tokens.begin(), tokens.end());
+    }
     p.resolve_speculation(discard);
 
     const auto bytes = p.continuation_layout().bytes;
@@ -2558,8 +2651,13 @@ void dflash_program(const EngineOptions& o) {
     HIP_CHECK(hipStreamSynchronize(s));
     const auto retry = p.speculate(reentry);
     check(std::ranges::equal(retry.verified_inputs, ids) &&
-              std::ranges::equal(retry.proposal_q, probabilities),
-          "zero commit changed verified IDs or draft probabilities");
+              std::ranges::equal(retry.proposal_q, probabilities) &&
+              packed_rows(4 * width) == uploaded,
+          "zero commit changed verified IDs, draft probabilities or PLE bytes");
+    for (int row = 0; row < 4; ++row)
+        check(
+            std::ranges::equal(retry.tokens.subspan(row * width, retry.counts[row]), licensed[row]),
+            "zero commit changed the verified tokens");
     p.resolve_speculation(discard);
     check(p.continuation_header(0).frontier == header.frontier,
           "zero commit advanced the frontier");
@@ -2568,9 +2666,36 @@ void dflash_program(const EngineOptions& o) {
     HIP_CHECK(hipStreamSynchronize(s));
     check(std::memcmp(before.data(), after.data(), bytes) == 0,
           "zero commit changed the canonical continuation");
+    const auto frontend = targets::qwen3::make_frontend(run.model.frontend_resources(), false);
+    constexpr std::string_view choice = "zqxj";
+    PromptInput prompt;
+    ChatMessage message;
+    MessagePart part;
+    part.text = "Pick one.";
+    message.parts.push_back(std::move(part));
+    prompt.messages.push_back(std::move(message));
+    prompt.options.enable_thinking   = false;
+    prompt.options.output_constraint = {.kind    = OutputConstraintKind::Choice,
+                                        .choices = {std::string(choice)}};
+    const auto prepared              = frontend.prepare(std::move(prompt));
+    const auto output                = frontend.make_output_session(prepared, {});
+    check(output.has_token_masks(), "K0 fixture must license only constrained tokens");
+    auto masked_rows = reentry;
+    for (auto& row : masked_rows) {
+        row.output_room = 1;
+        row.output      = &output;
+    }
+    const auto masked = p.speculate(masked_rows);
+    check_root_ids(masked, masked_rows);
+    (void)check_ple(masked, masked_rows);
+    for (int row = 0; row < 4; ++row) {
+        check(!masked.errors[row] && masked.counts[row] == 1, "masked K0 failed");
+        const auto text = frontend.token_bytes(masked.tokens[row]);
+        check(!text.empty() && choice.starts_with(text), "masked K0 sampled an unlicensed token");
+    }
+    p.resolve_speculation(discard);
     for (int lane = 0; lane < 4; ++lane) p.close(lane);
-    std::cout << "DFlash Program: unequal strict commit, permuted K7/K0/K7 append and exact retry"
-                 "\n";
+    std::cout << "DFlash Program: permuted K7/K0/K7, masked K0 and exact demand-read retry\n";
 }
 
 constexpr auto kRealModes = std::to_array<std::string_view>({

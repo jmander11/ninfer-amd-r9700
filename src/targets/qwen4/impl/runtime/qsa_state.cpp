@@ -34,32 +34,34 @@ bool same_view(const Tensor& a, const Tensor& b) {
 }
 
 bool same_workspace(const QsaAppendWorkspace& a, const QsaAppendWorkspace& b) {
-    return a.host_lanes.data() == b.host_lanes.data() && a.host_results.data() == b.host_results.data() &&
-           a.panel.lanes == b.panel.lanes && a.panel.results == b.panel.results &&
-           same_view(a.panel.slots, b.panel.slots) && same_view(a.panel.positions, b.panel.positions) &&
+    return a.host_lanes.data() == b.host_lanes.data() &&
+           a.host_results.data() == b.host_results.data() && a.panel.lanes == b.panel.lanes &&
+           a.panel.results == b.panel.results && same_view(a.panel.slots, b.panel.slots) &&
+           same_view(a.panel.positions, b.panel.positions) &&
            same_view(a.represented_k, b.represented_k);
 }
 
 } // namespace
 
-QsaCacheLayout plan_qsa_cache(LayoutBuilder& builder, KvCacheFormat codec, std::uint32_t max_context,
-                              std::uint32_t physical_pages, int table_rows) {
+QsaCacheLayout plan_qsa_cache(LayoutBuilder& builder, KvCacheFormat codec,
+                              std::uint32_t max_context, std::uint32_t physical_pages,
+                              int table_rows) {
     check_context(max_context);
     const Fp8KInt4VPagedKVSpec core{
-        .format = codec,
-        .page_group_count = physical_pages,
+        .format                = codec,
+        .page_group_count      = physical_pages,
         .logical_page_capacity = pages_for_tokens(max_context),
-        .table_rows = table_rows,
-        .layer_count = kQsaLayers,
-        .head_dim = ops::kQsaHeadDim,
-        .num_kv_heads = ops::kQsaKvHeads,
-        .value_group = 16,
+        .table_rows            = table_rows,
+        .layer_count           = kQsaLayers,
+        .head_dim              = ops::kQsaHeadDim,
+        .num_kv_heads          = ops::kQsaKvHeads,
+        .value_group           = 16,
         .plane_layouts = {TokenFastestHeadMajor, FeatureFastestPageMajor, FeatureFastestPageMajor},
     };
     return {core,
-            plan_paged_kv_pool(builder, {.page_group_count = core.page_group_count,
+            plan_paged_kv_pool(builder, {.page_group_count      = core.page_group_count,
                                          .logical_page_capacity = core.logical_page_capacity,
-                                         .table_rows = table_rows,
+                                         .table_rows            = table_rows,
                                          .planes = ops::qsa_paged_plane_specs(core)}),
             max_context};
 }
@@ -69,7 +71,8 @@ QsaCache::QsaCache(DeviceSpan backing, const QsaCacheLayout& layout, hipStream_t
     check_context(max_context_);
     if (stream_ == nullptr || layout.core.layer_count != kQsaLayers ||
         pages_for_tokens(max_context_) != pool_.logical_page_capacity())
-        throw std::invalid_argument("QSA cache requires the target geometry and an explicit stream");
+        throw std::invalid_argument(
+            "QSA cache requires the target geometry and an explicit stream");
     layers_.reserve(kQsaLayers);
     for (int l = 0; l < kQsaLayers; ++l)
         layers_.push_back(ops::bind_qsa_paged_layer(pool_, layout.core, l));
@@ -77,9 +80,7 @@ QsaCache::QsaCache(DeviceSpan backing, const QsaCacheLayout& layout, hipStream_t
               "create QSA result fence");
 }
 
-QsaCache::~QsaCache() noexcept {
-    (void)hipEventDestroy(results_done_);
-}
+QsaCache::~QsaCache() noexcept { (void)hipEventDestroy(results_done_); }
 
 QsaLane::QsaLane(QsaCache& cache, std::uint32_t entitlement)
     : cache_(&cache), allocation_(cache.pool_.reserve(entitlement)) {}
@@ -90,7 +91,8 @@ QsaLane::~QsaLane() noexcept {
 }
 
 void QsaLane::require_settled() const {
-    if (!healthy_ || cache_->busy_) throw std::logic_error("QSA mapping requires a healthy settled lane");
+    if (!healthy_ || cache_->busy_)
+        throw std::logic_error("QSA mapping requires a healthy settled lane");
 }
 
 void QsaLane::bind_row(int row) {
@@ -146,7 +148,8 @@ void QsaLane::resize_entitlement(std::uint32_t pages) {
     const PagedKVResize change{&allocation_, std::min(old_pages, pages), pages};
     require_uncaptured(cache_->stream());
     // Recycling pages or reallocating the host table source cannot race a prior upload/read.
-    if (pages < old_pages || (allocation_.bound_row() >= 0 && pages > allocation_.page_entitlement()))
+    if (pages < old_pages ||
+        (allocation_.bound_row() >= 0 && pages > allocation_.page_entitlement()))
         drain_or_abort(cache_->stream());
     resize_paged_kv_bundle(std::span(&change, 1));
 }
@@ -156,7 +159,8 @@ void QsaLane::pack_mapped_page_to_host(std::uint32_t page, std::span<std::byte> 
     require_uncaptured(cache_->stream());
     const auto bytes = paged_kv_logical_page_bytes(cache_->pool_);
     if (dst.size_bytes() != bytes) throw std::invalid_argument("QSA page image has the wrong size");
-    pack_paged_kv_logical_page_to_host(allocation_, cache_->pool_, page, dst.data(), cache_->stream());
+    pack_paged_kv_logical_page_to_host(allocation_, cache_->pool_, page, dst.data(),
+                                       cache_->stream());
 }
 
 void QsaLane::truncate(std::uint32_t retained) {
@@ -213,7 +217,8 @@ QsaAppendBatch::QsaAppendBatch(QsaCache& cache, std::span<const QsaAppendRequest
     : cache_(cache), work_(work), stream_(cache.stream()), rows_(requests.size()) {
     const int width = work.panel.slots.ne[0];
     if (cache.busy_) throw std::logic_error("QSA cache already has an open append round");
-    if (rows_ > members_.size() || !ops::qsa_append_shape_supported(width, static_cast<int>(rows_)) ||
+    if (rows_ > members_.size() ||
+        !ops::qsa_append_shape_supported(width, static_cast<int>(rows_)) ||
         work.panel.slots.ne[1] != static_cast<int>(rows_) || work.host_lanes.size() < rows_ ||
         work.host_results.size() < rows_)
         throw std::invalid_argument("QSA transaction workspace does not match its packed batch");
@@ -223,10 +228,11 @@ QsaAppendBatch::QsaAppendBatch(QsaCache& cache, std::span<const QsaAppendRequest
         if (lane == nullptr || lane->cache_ != &cache || !lane->healthy_ || lane->busy_ ||
             lane->allocation_.bound_row() < 0 || count > static_cast<std::uint32_t>(width))
             throw std::invalid_argument("QSA transaction requires a settled bound lane");
-        const auto row = lane->allocation_.bound_row();
+        const auto row   = lane->allocation_.bound_row();
         const auto limit = std::min(cache.max_context_, lane->allocation_.mapped_token_capacity());
         if (lane->frontier_ > limit || count > limit - lane->frontier_)
-            throw std::invalid_argument("QSA append envelope is not materialized or exceeds context");
+            throw std::invalid_argument(
+                "QSA append envelope is not materialized or exceeds context");
         for (std::size_t j = 0; j < i; ++j) {
             if (members_[j].row == row)
                 throw std::invalid_argument("QSA transaction cannot alias table rows");
@@ -235,7 +241,7 @@ QsaAppendBatch::QsaAppendBatch(QsaCache& cache, std::span<const QsaAppendRequest
         members_[i] = {lane, lane->allocation_.mapping_generation(), row, count};
     }
     check_generation(cache_.last_round_);
-    round_id_ = ++cache_.last_round_;
+    round_id_    = ++cache_.last_round_;
     cache_.busy_ = true;
     for (std::size_t i = 0; i < rows_; ++i) {
         auto& lane = *members_[i].lane;
@@ -270,12 +276,14 @@ void QsaAppendBatch::check_mappings() const {
 
 void QsaAppendBatch::upload_ingress() {
     for (std::size_t i = 0; i < rows_; ++i) {
-        const auto& m = members_[i];
-        work_.host_lanes[i] = {m.row, m.lane->frontier_, m.limit, m.lane->allocation_.mapped_page_count(),
+        const auto& m       = members_[i];
+        work_.host_lanes[i] = {m.row,     m.lane->frontier_,
+                               m.limit,   m.lane->allocation_.mapped_page_count(),
                                m.mapping, round_id_};
     }
     check_hip(hipMemcpyAsync(work_.panel.lanes, work_.host_lanes.data(),
-                             work_.host_lanes.first(rows_).size_bytes(), hipMemcpyHostToDevice, stream_),
+                             work_.host_lanes.first(rows_).size_bytes(), hipMemcpyHostToDevice,
+                             stream_),
               "upload QSA lane controls");
     ingress_queued_ = true;
 }
@@ -291,12 +299,13 @@ void QsaAppendBatch::append_layer(int layer, const Tensor& k, const Tensor& v,
     if (!started_) {
         ops::qsa_validate_append_layer(k, v, index_k, k_norm, index_k_norm, work_.panel, view,
                                        work_.represented_k, stream_);
-        if (!capturing_) upload_ingress();
+        if (!capturing_ && !ingress_queued_) upload_ingress();
         ops::qsa_prepare_append(work_.panel, cache_.pool_, stream_);
         started_ = true;
     }
     failed_ = true;
-    ops::qsa_state_append(k, v, index_k, k_norm, index_k_norm, work_.panel, view, work_.represented_k, stream_);
+    ops::qsa_state_append(k, v, index_k, k_norm, index_k_norm, work_.panel, view,
+                          work_.represented_k, stream_);
     ready_ |= 1U << layer;
     failed_ = false;
 }
@@ -306,13 +315,14 @@ QsaPendingLayerRead QsaAppendBatch::pending_read(int layer, std::size_t row) con
         (ready_ & (1U << layer)) == 0 || row >= rows_ || !mapping_matches(members_[row]))
         throw std::logic_error("QSA pending layer is unavailable");
     check_capture();
-    return QsaPendingLayerRead(cache_.layers_[layer], *members_[row].lane,
-                               &work_.panel.lanes[row], &work_.panel.results[row]);
+    return QsaPendingLayerRead(cache_.layers_[layer], *members_[row].lane, &work_.panel.lanes[row],
+                               &work_.panel.results[row]);
 }
 
 void QsaAppendBatch::select_layer(int layer, const Tensor& index_q, const Tensor& q_norm,
                                   int max_visible_tokens, const Tensor& selected_ids,
-                                  const Tensor& selected_count, DeviceSpan scratch, ops::QsaSelectBudget budget) {
+                                  const Tensor& selected_count, DeviceSpan scratch,
+                                  ops::QsaSelectBudget budget) {
     const auto read = pending_read(layer, 0);
     check_mappings();
     if (max_visible_tokens <= 0 || static_cast<unsigned>(max_visible_tokens) > cache_.max_context_)
@@ -325,17 +335,19 @@ void QsaAppendBatch::select_layer(int layer, const Tensor& index_q, const Tensor
 }
 
 QsaAppendGraph::QsaAppendGraph(QsaCache& cache, std::span<const QsaAppendRequest> capture_members,
-                               QsaAppendWorkspace work, const std::function<void(QsaAppendBatch&)>& body)
+                               QsaAppendWorkspace work,
+                               const std::function<void(QsaAppendBatch&)>& body)
     : cache_(&cache), work_(work) {
     QsaAppendBatch batch(cache, capture_members, work);
     require_uncaptured(cache.stream());
-    batch.capturing_ = true;
-    const auto stream = cache.stream();
+    batch.capturing_      = true;
+    const auto stream     = cache.stream();
     hipGraph_t definition = nullptr;
     check_hip(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "begin QSA capture");
     try {
         hipStreamCaptureStatus status;
-        check_hip(hipStreamGetCaptureInfo(stream, &status, &batch.capture_id_), "query QSA capture");
+        check_hip(hipStreamGetCaptureInfo(stream, &status, &batch.capture_id_),
+                  "query QSA capture");
         if (status != hipStreamCaptureStatusActive)
             throw std::logic_error("QSA graph capture did not start");
         body(batch);
@@ -366,19 +378,29 @@ QsaAppendGraph::QsaAppendGraph(QsaCache& cache, std::span<const QsaAppendRequest
 
 QsaAppendGraph::~QsaAppendGraph() noexcept { (void)hipGraphExecDestroy(executable_); }
 
-void QsaAppendBatch::submit(QsaAppendGraph& graph) {
-    if (closed_ || capturing_ || started_ || graph.cache_ != &cache_ || !same_workspace(graph.work_, work_))
-        throw std::logic_error("QSA graph replay requires a fresh round with its captured cache and workspace");
+void QsaAppendBatch::stage_graph_ingress() {
+    if (closed_ || capturing_ || started_ || ingress_queued_)
+        throw std::logic_error("QSA graph ingress requires a fresh round");
     require_uncaptured(stream_);
     check_mappings();
     upload_ingress();
+}
+
+void QsaAppendBatch::submit(QsaAppendGraph& graph) {
+    if (closed_ || capturing_ || started_ || graph.cache_ != &cache_ ||
+        !same_workspace(graph.work_, work_))
+        throw std::logic_error(
+            "QSA graph replay requires a fresh round with its captured cache and workspace");
+    require_uncaptured(stream_);
+    check_mappings();
+    if (!ingress_queued_) upload_ingress();
     // Only the launch attempt (not the control H2D) can have mutated model state.
     started_ = true;
-    failed_ = true;
+    failed_  = true;
     check_hip(hipGraphLaunch(graph.executable_, stream_), "launch QSA graph");
     submitted_ = true;
-    ready_ = kAllLayers;
-    failed_ = false;
+    ready_     = kAllLayers;
+    failed_    = false;
 }
 
 void QsaAppendBatch::enqueue_results() {
@@ -389,11 +411,12 @@ void QsaAppendBatch::enqueue_results() {
     failed_ = true;
     if (!submitted_) ops::qsa_complete_append(work_.panel, stream_);
     check_hip(hipMemcpyAsync(work_.host_results.data(), work_.panel.results,
-                              work_.host_results.first(rows_).size_bytes(), hipMemcpyDeviceToHost, stream_),
+                             work_.host_results.first(rows_).size_bytes(), hipMemcpyDeviceToHost,
+                             stream_),
               "copy QSA row results");
     check_hip(hipEventRecord(cache_.results_done_, stream_), "record QSA result fence");
     copying_ = true;
-    failed_ = false;
+    failed_  = false;
 }
 
 void QsaAppendBatch::wait_results() const {
@@ -403,7 +426,7 @@ void QsaAppendBatch::wait_results() const {
 
 bool QsaAppendBatch::row_complete(std::size_t row) const {
     if (closed_ || !copying_ || row >= rows_) throw std::logic_error("QSA row has no result");
-    const auto& m = members_[row];
+    const auto& m                               = members_[row];
     const auto [count, status, completed_round] = work_.host_results[row];
     return mapping_matches(m) && completed_round == round_id_ && status == 0 &&
            count == static_cast<int>(m.limit);
@@ -414,10 +437,11 @@ void QsaAppendBatch::finish(std::span<const std::uint32_t> accept) {
         throw std::logic_error("QSA append cannot resolve without one result and decision per row");
     check_hip(hipEventQuery(cache_.results_done_), "query QSA result fence");
     for (std::size_t i = 0; i < rows_; ++i) {
-        const Member& m = members_[i];
+        const Member& m                             = members_[i];
         const auto [count, status, completed_round] = work_.host_results[i];
         if (!mapping_matches(m) || completed_round != round_id_ || status != 0 || count < 0 ||
-            static_cast<std::uint32_t>(count) > m.limit || accept[i] > static_cast<std::uint32_t>(count)) {
+            static_cast<std::uint32_t>(count) > m.limit ||
+            accept[i] > static_cast<std::uint32_t>(count)) {
             m.lane->healthy_ = false;
         } else {
             m.lane->frontier_ += accept[i];
@@ -433,7 +457,7 @@ void QsaAppendBatch::close(bool poison) noexcept {
         lane.busy_ = false;
     }
     cache_.busy_ = false;
-    closed_ = true;
+    closed_      = true;
 }
 
 QsaAppendBatch::~QsaAppendBatch() noexcept {

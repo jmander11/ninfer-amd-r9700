@@ -35,8 +35,9 @@ bool invalid_token(std::int32_t token) { return token < 0 || token >= kTokenDoma
 
 PleRowFeeder::PleRowFeeder(NgramTable& table, std::int32_t max_tokens, std::int32_t lanes,
                            std::int32_t max_proposal_width)
-    : table_(table), max_tokens_(max_tokens), conv_slots_per_lane_(slots_per_lane(max_proposal_width)),
-      lanes_(lane_count(lanes)), anchors_(lanes_.size()),
+    : table_(table), max_tokens_(max_tokens),
+      conv_slots_per_lane_(slots_per_lane(max_proposal_width)), lanes_(lane_count(lanes)),
+      anchors_(lanes_.size()),
       anchor_worker_([this](const std::stop_token& stop) { anchor_worker(stop); }) {
     staging_.bytes.resize(staging_bytes(max_tokens));
     staging_.tokens.reserve(static_cast<std::size_t>(max_tokens));
@@ -60,7 +61,9 @@ std::size_t PleRowFeeder::lane_index(std::int32_t lane) const {
 
 const PleRowFeeder::Lane& PleRowFeeder::active_lane(std::int32_t lane) const {
     const auto& current = lanes_[lane_index(lane)];
-    if (!current.healthy) { throw std::logic_error("PleRowFeeder: lane requires reset or restore"); }
+    if (!current.healthy) {
+        throw std::logic_error("PleRowFeeder: lane requires reset or restore");
+    }
     return current;
 }
 
@@ -82,7 +85,7 @@ void PleRowFeeder::reset(std::int32_t lane) {
     if (pending_lane_ == lane) { cancel(); }
     finish_anchors();
     anchors_[index].ready = false;
-    lanes_[index] = Lane{};
+    lanes_[index]         = Lane{};
     for (auto& row : std::span(proposals_).first(proposal_count_)) {
         if (row.lane == lane) { row.lane = -1; }
     }
@@ -100,7 +103,7 @@ void PleRowFeeder::cancel() noexcept {
     prefill_stop_.request_stop();
     wait_pending();
     if (forwarded_parts_ != 0) { lanes_[static_cast<std::size_t>(pending_lane_)].healthy = false; }
-    pending_ = {};
+    pending_      = {};
     pending_lane_ = -1;
 }
 
@@ -116,7 +119,8 @@ void PleRowFeeder::begin(std::int32_t lane, std::span<const std::int32_t> tokens
         throw std::logic_error("PleRowFeeder: unresolved prefill or proposal");
     }
     const auto initial = active_lane(lane).hash;
-    if (tokens.empty() || tokens.size() > static_cast<std::size_t>(max_tokens_) || part_tokens < 1 ||
+    if (tokens.empty() || tokens.size() > static_cast<std::size_t>(max_tokens_) ||
+        part_tokens < 1 ||
         std::ranges::any_of(tokens, [](std::int32_t id) { return id < 0 || id >= kVocabRows; })) {
         throw std::invalid_argument("PleRowFeeder: bad prefill tokens or part size");
     }
@@ -124,26 +128,28 @@ void PleRowFeeder::begin(std::int32_t lane, std::span<const std::int32_t> tokens
     auto& staging = staging_;
     staging.tokens.assign(tokens.begin(), tokens.end());
     staging.part_tokens = part_tokens;
-    const auto width = static_cast<std::size_t>(part_tokens);
+    const auto width    = static_cast<std::size_t>(part_tokens);
     staging.parts.clear();
     staging.parts.resize(1 + (tokens.size() - 1) / width);
     staging.ready.clear();
     for (auto& part : staging.parts) { staging.ready.push_back(part.get_future().share()); }
-    next_part_ = 0;
+    next_part_       = 0;
     forwarded_parts_ = 0;
-    prefill_stop_ = std::stop_source{};
-    pending_ = std::async(std::launch::async,
-                          [this, history = initial, width, stop = prefill_stop_.get_token()]() mutable {
-        auto& frame = staging_;
+    prefill_stop_    = std::stop_source{};
+    pending_         = std::async(std::launch::async, [this, history = initial, width,
+                                                       stop = prefill_stop_.get_token()]() mutable {
+        auto& frame      = staging_;
         std::size_t part = 0;
         try {
             for (; part < frame.parts.size() && !stop.stop_requested(); ++part) {
                 const auto first = part * width;
                 const auto count = std::min(width, frame.tokens.size() - first);
                 if (!table_.gather(std::span(frame.tokens).subspan(first, count), history,
-                                   std::span(frame.bytes).subspan(first * kNgramTokenBytes,
-                                                                 count * kNgramTokenBytes),
-                                   RowReplay::Immediate, stop)) { return; }
+                                   std::span(frame.bytes)
+                                       .subspan(first * kNgramTokenBytes, count * kNgramTokenBytes),
+                                   RowReplay::Immediate, stop)) {
+                    return;
+                }
                 frame.parts[part].set_value();
             }
         } catch (...) {
@@ -152,7 +158,7 @@ void PleRowFeeder::begin(std::int32_t lane, std::span<const std::int32_t> tokens
             }
         }
     });
-    pending_lane_ = lane;
+    pending_lane_    = lane;
 }
 
 std::span<const std::uint8_t> PleRowFeeder::part_rows(std::int32_t part) {
@@ -192,10 +198,10 @@ void PleRowFeeder::commit_prefill() {
         throw std::logic_error("PleRowFeeder: prefill has not forwarded all parts");
     }
     pending_.get();
-    auto& hash = lanes_[static_cast<std::size_t>(pending_lane_)].hash.tokens;
+    auto& hash         = lanes_[static_cast<std::size_t>(pending_lane_)].hash.tokens;
     const auto& tokens = staging_.tokens;
-    hash = {tokens.size() > 1 ? tokens[tokens.size() - 2] : hash[1], tokens.back()};
-    pending_lane_ = -1;
+    hash               = {tokens.size() > 1 ? tokens[tokens.size() - 2] : hash[1], tokens.back()};
+    pending_lane_      = -1;
 }
 
 PleRowFeeder::ProposalBatch PleRowFeeder::gather_proposals(
@@ -211,67 +217,59 @@ PleRowFeeder::ProposalBatch PleRowFeeder::gather_proposals(
     ProposalBatch batch;
     std::array<NgramHistory, kMaxLanes> copies{};
     for (std::size_t row = 0; row < lanes.size(); ++row) {
-        const auto lane = lanes[row];
+        const auto lane    = lanes[row];
         const auto earlier = lanes.first(row);
-        const auto count = valid_columns.empty() ? width : valid_columns[row];
+        const auto count   = valid_columns.empty() ? width : valid_columns[row];
         if (std::ranges::find(earlier, lane) != earlier.end() || count < 0 || count > width) {
             throw std::invalid_argument("PleRowFeeder: duplicate lane or invalid proposal prefix");
         }
         if (lane == pending_lane_) {
             throw std::logic_error("PleRowFeeder: the proposal lane has a pending prefill");
         }
-        const auto ids = tokens.subspan(row * static_cast<std::size_t>(width),
-                                        static_cast<std::size_t>(count));
+        const auto ids =
+            tokens.subspan(row * static_cast<std::size_t>(width), static_cast<std::size_t>(count));
         if (std::ranges::any_of(ids, invalid_token)) {
             throw std::invalid_argument("PleRowFeeder: invalid proposal token");
         }
-        copies[row] = active_lane(lane).hash;
-        batch.initial_[row] = committed_conv_slot(lane);
-        batch.valid_[row] = count;
-        proposals_[row].lane = lane;
+        copies[row]           = active_lane(lane).hash;
+        batch.initial_[row]   = committed_conv_slot(lane);
+        batch.valid_[row]     = count;
+        proposals_[row].lane  = lane;
         proposals_[row].valid = count;
         std::ranges::copy(ids, proposals_[row].tokens.begin());
     }
     wait_pending();
     finish_anchors();
-    std::array<std::int32_t, 8 * kMaxLanes> missing_tokens{};
     std::array<NgramHistory*, 8 * kMaxLanes> histories{};
-    std::array<std::size_t, 8 * kMaxLanes> destinations{};
-    std::size_t missing = 0;
+    bool missing = false;
     for (std::size_t row = 0; row < lanes.size(); ++row) {
         const auto first = row * static_cast<std::size_t>(width);
         const auto valid = batch.valid_[row];
-        auto pad = out.subspan((first + static_cast<std::size_t>(valid)) * kNgramTokenBytes,
-                               static_cast<std::size_t>(width - valid) * kNgramTokenBytes);
+        auto pad         = out.subspan((first + static_cast<std::size_t>(valid)) * kNgramTokenBytes,
+                                       static_cast<std::size_t>(width - valid) * kNgramTokenBytes);
         std::ranges::fill(pad, std::uint8_t{0});
         if (valid == 0) { continue; }
         const auto& anchor = anchors_[lane_index(lanes[row])];
-        const bool cached = anchor.ready && anchor.token == tokens[first] &&
-                            anchor.history.tokens == copies[row].tokens;
+        const bool cached  = anchor.ready && anchor.token == tokens[first] &&
+                             anchor.history.tokens == copies[row].tokens;
         if (cached) {
             std::ranges::copy(anchor.bytes, out.data() + first * kNgramTokenBytes);
             copies[row].tokens = {copies[row].tokens[1], tokens[first]};
         }
-        for (std::int32_t column = cached ? 1 : 0; column < valid; ++column) {
-            const auto index = first + static_cast<std::size_t>(column);
-            missing_tokens[missing] = tokens[index];
-            histories[missing] = &copies[row];
-            destinations[missing] = index;
-            ++missing;
+        const int start = cached ? 1 : 0;
+        if (start < valid) {
+            std::fill_n(histories.data() + first + start, valid - start, &copies[row]);
+            missing = true;
         }
     }
-    if (missing != 0) {
-        proposal_rows_.resize(missing * kNgramTokenBytes);
-        table_.gather(std::span(missing_tokens).first(missing),
-                      std::span<NgramHistory* const>(histories).first(missing), proposal_rows_,
-                      RowReplay::Deferred);
-        for (std::size_t i = 0; i < missing; ++i) {
-            std::copy_n(proposal_rows_.data() + i * kNgramTokenBytes, kNgramTokenBytes,
-                        out.data() + destinations[i] * kNgramTokenBytes);
-        }
+    // Direct reads still land in the row store's ordinary-RAM pages. Their records go
+    // straight to the final panel, without a serialized compact-to-packed copy.
+    if (missing) {
+        table_.gather_packed(tokens, std::span(histories).first(tokens.size()), out,
+                             RowReplay::Deferred);
     }
     batch.owner_ = this;
-    batch.id_ = ++proposal_id_;
+    batch.id_    = ++proposal_id_;
     batch.rows_ = proposal_count_ = lanes.size();
     return batch;
 }
@@ -296,21 +294,23 @@ void PleRowFeeder::resolve(ProposalBatch batch, std::span<const ProposalResoluti
     }
     for (std::size_t row = 0; row < proposal_count_; ++row) {
         const auto [accepted, retire] = resolutions[row];
-        const auto& staged = proposals_[row];
-        const auto limit = retire || staged.lane < 0 ? 0 : staged.valid;
+        const auto& staged            = proposals_[row];
+        const auto limit              = retire || staged.lane < 0 ? 0 : staged.valid;
         if (accepted < 0 || accepted > limit || (in_place && staged.valid > 1)) {
-            throw std::invalid_argument("PleRowFeeder: acceptance exceeds the gathered live prefix");
+            throw std::invalid_argument(
+                "PleRowFeeder: acceptance exceeds the gathered live prefix");
         }
     }
     for (std::size_t row = 0; row < proposal_count_; ++row) {
         const auto& staged = proposals_[row];
         if (staged.lane < 0) { continue; }
-        auto& lane = lanes_[static_cast<std::size_t>(staged.lane)];
+        auto& lane                    = lanes_[static_cast<std::size_t>(staged.lane)];
         const auto [accepted, retire] = resolutions[row];
         if (retire) { lane.healthy = false; }
         if (accepted == 0) { continue; }
-        const auto last = static_cast<std::size_t>(accepted - 1);
-        lane.hash.tokens = {last == 0 ? lane.hash.tokens[1] : staged.tokens[last - 1], staged.tokens[last]};
+        const auto last  = static_cast<std::size_t>(accepted - 1);
+        lane.hash.tokens = {last == 0 ? lane.hash.tokens[1] : staged.tokens[last - 1],
+                            staged.tokens[last]};
         if (!in_place) lane.conv_cursor = (lane.conv_cursor + accepted) % conv_slots_per_lane_;
     }
     proposal_count_ = 0;
@@ -351,11 +351,11 @@ void PleRowFeeder::prefetch_anchors(std::span<const std::int32_t> lanes,
         std::lock_guard lock(anchor_mutex_);
         anchor_count_ = lanes.size();
         for (std::size_t row = 0; row < lanes.size(); ++row) {
-            auto& anchor = anchor_batch_[row];
-            anchor.lane = lanes[row];
-            anchor.token = tokens[row];
+            auto& anchor   = anchor_batch_[row];
+            anchor.lane    = lanes[row];
+            anchor.token   = tokens[row];
             anchor.history = active_lane(lanes[row]).hash;
-            anchor.ready = false;
+            anchor.ready   = false;
         }
         anchor_phase_ = AnchorPhase::Reading;
     }
@@ -365,7 +365,8 @@ void PleRowFeeder::prefetch_anchors(std::span<const std::int32_t> lanes,
 void PleRowFeeder::anchor_worker(const std::stop_token& stop) {
     while (!stop.stop_requested()) {
         std::unique_lock lock(anchor_mutex_);
-        if (!anchor_changed_.wait(lock, stop, [this] { return anchor_phase_ == AnchorPhase::Reading; })) {
+        if (!anchor_changed_.wait(lock, stop,
+                                  [this] { return anchor_phase_ == AnchorPhase::Reading; })) {
             return;
         }
         lock.unlock();
@@ -375,14 +376,14 @@ void PleRowFeeder::anchor_worker(const std::stop_token& stop) {
         std::array<NgramHistory*, kMaxLanes> histories{};
         std::array<std::uint8_t, kMaxLanes * kNgramTokenBytes> bytes{};
         for (std::size_t row = 0; row < anchor_count_; ++row) {
-            ids[row] = anchor_batch_[row].token;
-            copies[row] = anchor_batch_[row].history;
+            ids[row]       = anchor_batch_[row].token;
+            copies[row]    = anchor_batch_[row].history;
             histories[row] = &copies[row];
         }
         try {
-            table_.gather(std::span(ids).first(anchor_count_),
-                          std::span<NgramHistory* const>(histories).first(anchor_count_),
-                          std::span(bytes).first(anchor_count_ * kNgramTokenBytes), RowReplay::Immediate);
+            table_.gather_packed(
+                std::span(ids).first(anchor_count_), std::span(histories).first(anchor_count_),
+                std::span(bytes).first(anchor_count_ * kNgramTokenBytes), RowReplay::Immediate);
             for (std::size_t row = 0; row < anchor_count_; ++row) {
                 std::copy_n(bytes.data() + row * kNgramTokenBytes, kNgramTokenBytes,
                             anchor_batch_[row].bytes.data());

@@ -31,7 +31,7 @@ constexpr std::uint32_t kAdmitNone = kScaleBins;
 constexpr std::uint8_t kBigramClass  = 0;
 constexpr std::uint8_t kTrigramClass = 1;
 
-using ScaleHistogram = std::array<std::uint64_t, kScaleBins>;
+using ScaleHistogram                    = std::array<std::uint64_t, kScaleBins>;
 constexpr std::uint64_t kHistogramBytes = 2 * kRowStoreScanWorkers * sizeof(ScaleHistogram);
 
 std::uint32_t scale_magnitude(const std::uint8_t* record) {
@@ -48,7 +48,7 @@ std::uint32_t class_threshold(const ScaleHistogram& histogram, std::uint64_t sam
     if (quota >= class_rows || sampled == 0) { return 0; }
     // cumulative / sampled >= quota / class_rows, cross-multiplied without overflow.
     static_assert(Geometry::ngram_table_rows < (std::int64_t{1} << 31));
-    const auto target = static_cast<std::uint64_t>(quota) * sampled;
+    const auto target        = static_cast<std::uint64_t>(quota) * sampled;
     std::uint64_t cumulative = 0;
     for (std::uint32_t value = kScaleBins; value-- > 0;) {
         cumulative += histogram[value];
@@ -122,7 +122,8 @@ void parse_header(const std::array<std::uint8_t, kRowStorePageBytes>& page, std:
         for (std::size_t head = 0; head < kNgramHeads; ++head) {
             const std::int64_t size   = constants.head_sizes[head];
             const std::int64_t offset = constants.head_offsets[head];
-            if (size < 1 || size > layout.rows || offset != next_offset || offset > layout.rows - size) {
+            if (size < 1 || size > layout.rows || offset != next_offset ||
+                offset > layout.rows - size) {
                 throw std::runtime_error("ngram table: head " + std::to_string(head) +
                                          " is not a contiguous range inside the table");
             }
@@ -141,8 +142,8 @@ void parse_header(const std::array<std::uint8_t, kRowStorePageBytes>& page, std:
 std::array<std::int64_t, kNgramHeads> ngram_row_ids(std::int32_t token, NgramHistory& history,
                                                     const NgramHashConstants& constants) {
     const std::int32_t previous = history.tokens[1];
-    const std::int32_t t2 = previous == kNgramEosToken ? kNgramEosToken : history.tokens[0];
-    const auto product = [&](std::int32_t value, std::size_t which) {
+    const std::int32_t t2       = previous == kNgramEosToken ? kNgramEosToken : history.tokens[0];
+    const auto product          = [&](std::int32_t value, std::size_t which) {
         return static_cast<std::uint64_t>(value) * constants.multipliers[which];
     };
     const std::uint64_t bigram  = product(token, 0) ^ product(previous, 1);
@@ -161,7 +162,7 @@ std::array<std::int64_t, kNgramHeads> ngram_row_ids(std::int32_t token, NgramHis
 }
 
 NgramTable::OpenedFile NgramTable::open(const std::filesystem::path& path,
-                                       const NgramHashConstants& expected) {
+                                        const NgramHashConstants& expected) {
     OpenedFile opened{.file = PagedRowFile(path), .layout = {}, .constants = {}};
     const std::int64_t bytes = opened.file.bytes();
     if (bytes < 2 * kRowStorePageBytes || bytes % kRowStorePageBytes != 0) {
@@ -189,11 +190,14 @@ NgramTable::NgramTable(OpenedFile opened, const Options& options)
 
 std::string NgramTable::content_identity() const {
     constexpr std::size_t chunk = 8U << 20;
-    void* aligned = nullptr;
+    void* aligned               = nullptr;
     if (::posix_memalign(&aligned, kRowStorePageBytes, chunk)) throw std::bad_alloc();
     const std::unique_ptr<void, decltype(&std::free)> buffer(aligned, &std::free);
-    const std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> hash(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
-    const auto check = [](int ok) { if (ok != 1) throw std::runtime_error("Qwen4 n-gram SHA-256 failed"); };
+    const std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> hash(EVP_MD_CTX_new(),
+                                                                       &EVP_MD_CTX_free);
+    const auto check = [](int ok) {
+        if (ok != 1) throw std::runtime_error("Qwen4 n-gram SHA-256 failed");
+    };
     if (!hash) throw std::bad_alloc();
     check(EVP_DigestInit_ex(hash.get(), EVP_sha256(), nullptr));
     const auto& file = store_.file();
@@ -228,11 +232,10 @@ std::optional<NgramResidency> NgramTable::load_resident(std::uint64_t capacity_b
     }
     // Slots, then class quotas: the bigram share first, the trigrams up to their count, and any
     // remainder back to the bigrams. Every quantity is below rows < 2^32 (resident_slots()).
-    const std::int64_t slots        = store_.resident_slots(capacity_bytes);
+    const std::int64_t slots = store_.resident_slots(capacity_bytes);
     if (stop.stop_requested()) { return std::nullopt; }
     require_host_memory(host_memory_budget(), resident_peak_bytes(capacity_bytes),
-                        kHostMemoryHeadroomBytes,
-                        "ngram resident tier");
+                        kHostMemoryHeadroomBytes, "ngram resident tier");
     const std::int64_t bigram_rows  = constants_.head_offsets[kNgramHeads / 2];
     const std::int64_t trigram_rows = rows() - bigram_rows;
     const auto bigram_share         = static_cast<std::int64_t>(
@@ -318,19 +321,22 @@ bool NgramTable::gather(std::span<const std::int32_t> tokens, NgramHistory& hist
     return true;
 }
 
-void NgramTable::gather(std::span<const std::int32_t> tokens,
-                        std::span<NgramHistory* const> histories, std::span<std::uint8_t> out,
-                        RowReplay replay) {
+void NgramTable::gather_packed(std::span<const std::int32_t> tokens,
+                               std::span<NgramHistory* const> histories,
+                               std::span<std::uint8_t> out, RowReplay replay) {
     check_gather_size(tokens.size(), out.size());
-    if (histories.size() != tokens.size() ||
-        std::ranges::find(histories, nullptr) != histories.end()) {
-        throw std::invalid_argument("ngram table: histories need one non-null history per token");
+    if (histories.size() != tokens.size()) {
+        throw std::invalid_argument("ngram table: histories need one entry per packed token");
     }
     row_ids_.clear();
     for (std::size_t t = 0; t < tokens.size(); ++t) {
-        add_rows(ngram_row_ids(tokens[t], *histories[t], constants_));
+        if (histories[t]) {
+            add_rows(ngram_row_ids(tokens[t], *histories[t], constants_));
+        } else {
+            row_ids_.insert(row_ids_.end(), kNgramHeads, -1);
+        }
     }
-    store_.gather(row_ids_, out, replay);
+    store_.gather_sparse(row_ids_, out, replay);
 }
 
 } // namespace ninfer::targets::qwen4

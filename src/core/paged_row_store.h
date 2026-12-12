@@ -68,8 +68,8 @@ public:
     [[nodiscard]] std::array<std::uint8_t, kRowStorePageBytes> read_first_page() const;
 
     // Reads exactly `bytes` (a multiple of 4 KiB) at `offset` (4 KiB-aligned) into `buffer`
-    // (4 KiB-aligned), retrying interrupted and page-aligned short reads. Throws std::runtime_error on an I/O failure or end of
-    // file. Safe to call from several threads at once.
+    // (4 KiB-aligned), retrying interrupted and page-aligned short reads. Throws std::runtime_error
+    // on an I/O failure or end of file. Safe to call from several threads at once.
     void read(std::uint8_t* buffer, std::size_t bytes, std::int64_t offset) const;
 
 private:
@@ -151,11 +151,12 @@ public:
     struct Options {
         PagedRowLayout layout;
         std::size_t cache_rows  = std::size_t{1} << 20; // rounded down to whole 8-row sets
-        std::int32_t io_threads = 7;                   // besides the calling thread
+        std::int32_t io_threads = 7;                    // besides the calling thread
     };
 
     PagedRowStore(PagedRowFile file, const Options& options);
     ~PagedRowStore();
+
     [[nodiscard]] const PagedRowFile& file() const noexcept { return file_; }
 
     PagedRowStore(const PagedRowStore&)            = delete;
@@ -252,6 +253,12 @@ public:
     [[nodiscard]] bool gather(std::span<const std::int64_t> rows, std::span<std::uint8_t> out,
                               RowReplay replay, const std::stop_token& stop);
 
+    // Like gather(), but -1 denotes an untouched output slot, with no lookup or recency effect.
+    // This lets a packed consumer keep its padding and already staged rows in place while
+    // issuing all remaining pages together. Other negative IDs are still invalid.
+    void gather_sparse(std::span<const std::int64_t> rows, std::span<std::uint8_t> out,
+                       RowReplay replay);
+
     // Applies a deferred gather's recency replay, if one is pending. Every gather and
     // load_resident() does so first.
     void settle();
@@ -282,10 +289,10 @@ private:
         std::uint8_t* data_ = nullptr;
     };
 
-    // One row access of a gather: the row, and whether the resident tier serves it. Its record
-    // goes to the access's index times record_bytes in the output.
+    // One requested record and its offset in the (possibly sparse) output.
     struct Access {
         std::int64_t row;
+        std::size_t offset;
         bool resident;
     };
 
@@ -315,6 +322,8 @@ private:
     // Claims and reads requests of the published batch until none is left (any pool thread).
     void drain_requests(std::uint8_t* page);
     [[nodiscard]] bool read_pages(std::uint8_t* out, const std::stop_token& stop);
+    [[nodiscard]] bool gather_impl(std::span<const std::int64_t> rows, std::span<std::uint8_t> out,
+                                   RowReplay replay, const std::stop_token& stop, bool sparse);
     void stop_workers() noexcept;
 
     PagedRowFile file_;

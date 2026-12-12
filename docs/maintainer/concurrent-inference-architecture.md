@@ -1174,12 +1174,15 @@ not learn from cancellation or truncation. Expected yield sums conditional hop s
 funded extent. The law-wide hazard pool learns only from eligible full-width rows on randomized,
 content-neutral probes. The Qwen3.8-27B picker is separate.
 
-Before graph A, a small append graph writes previously committed next-mixer features to the
-private causal BF16 ring. Its width is the largest committed pending prefix in this batch, not
-the selected K or startup ceiling. Graph A proposes one chain per lane for K>0, hands packed
-verification IDs to the SSD PLE feeder and runs the target prefix before PLE. Graph B
-uses the gathered PLE rows. Unmasked rounds include selection in graph B; masked rounds launch
-verification first and walk output hypotheses on the CPU using the same ID handoff. A separate
+The Program stages the QSA lane controls before graph A. A small append graph writes previously
+committed next-mixer features to the private causal BF16 ring. Its width is the largest committed
+pending prefix in this batch, not the selected K or startup ceiling. For K>0, graph A proposes
+one chain per lane and signals the packed IDs before running layer 0. The feeder starts the
+batched PLE read at that signal, in parallel with layer 0. K0 already has its anchor IDs and needs
+no device-to-host ID fence. Graph B consumes the exact packed rows at layer 1; a cold SSD batch
+that outlasts layer 0 still delays that dependency. Unmasked rounds include selection in graph B;
+masked rounds launch verification first and walk output hypotheses on the CPU using the same ID
+handoff. A separate
 selection graph runs after the target head and the stream-ordered mask updates. Only distinct
 restricted masks cross H2D; identical columns can broadcast one mask and unmasked rows carry
 no mask payload. A failed hypothetical mask limits publication to the valid prefix; only a

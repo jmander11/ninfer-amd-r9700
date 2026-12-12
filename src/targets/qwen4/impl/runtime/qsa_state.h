@@ -41,14 +41,25 @@ class QsaLane {
 public:
     QsaLane(QsaCache& cache, std::uint32_t entitlement);
     ~QsaLane() noexcept;
-    QsaLane(const QsaLane&) = delete;
+    QsaLane(const QsaLane&)            = delete;
     QsaLane& operator=(const QsaLane&) = delete;
 
-    [[nodiscard]] std::span<const std::int32_t> page_ids() const noexcept { return allocation_.page_ids(); }
-    [[nodiscard]] std::uint64_t mapping_generation() const noexcept { return allocation_.mapping_generation(); }
+    [[nodiscard]] std::span<const std::int32_t> page_ids() const noexcept {
+        return allocation_.page_ids();
+    }
+
+    [[nodiscard]] std::uint64_t mapping_generation() const noexcept {
+        return allocation_.mapping_generation();
+    }
+
     [[nodiscard]] std::uint32_t frontier() const noexcept { return frontier_; }
+
     [[nodiscard]] bool healthy() const noexcept { return healthy_; }
-    [[nodiscard]] std::uint32_t entitlement() const noexcept { return allocation_.page_entitlement(); }
+
+    [[nodiscard]] std::uint32_t entitlement() const noexcept {
+        return allocation_.page_entitlement();
+    }
+
     void bind_row(int row);
     void unbind_row();
     void materialize_pages(std::uint32_t pages);
@@ -74,19 +85,23 @@ private:
 
     const QsaCache* cache_;
     PagedKVAllocation allocation_;
-    std::uint32_t frontier_ = 0;
+    std::uint32_t frontier_   = 0;
     std::uint64_t generation_ = 0;
-    bool healthy_ = true;
-    bool busy_ = false;
+    bool healthy_             = true;
+    bool busy_                = false;
 };
 
 // Settled, eager read. Not graph ingress: captured consumers use QsaPendingLayerRead.
 class QsaLayerRead {
 public:
     [[nodiscard]] bool valid_for(hipStream_t stream) const noexcept;
+
     [[nodiscard]] const ops::QsaPagedLayer& layer() const noexcept { return *layer_; }
+
     [[nodiscard]] int table_row() const noexcept { return row_; }
+
     [[nodiscard]] std::uint32_t mapped_pages() const noexcept { return mapped_; }
+
     [[nodiscard]] std::uint32_t frontier_limit() const noexcept { return limit_; }
 
 private:
@@ -109,8 +124,11 @@ private:
 class QsaPendingLayerRead {
 public:
     [[nodiscard]] bool valid_for(hipStream_t stream) const noexcept;
+
     [[nodiscard]] const ops::QsaPagedLayer& layer() const noexcept { return *layer_; }
+
     [[nodiscard]] const ops::QsaAppendLane* device_lane() const noexcept { return control_; }
+
     [[nodiscard]] const ops::QsaAppendResult* device_result() const noexcept { return result_; }
 
 private:
@@ -130,9 +148,11 @@ class QsaCache {
 public:
     QsaCache(DeviceSpan backing, const QsaCacheLayout& layout, hipStream_t stream);
     ~QsaCache() noexcept;
-    QsaCache(const QsaCache&) = delete;
+    QsaCache(const QsaCache&)            = delete;
     QsaCache& operator=(const QsaCache&) = delete;
+
     [[nodiscard]] hipStream_t stream() const noexcept { return stream_; }
+
     [[nodiscard]] QsaLayerRead published_read(const QsaLane& lane, int layer) const;
 
 private:
@@ -143,9 +163,9 @@ private:
     std::vector<ops::QsaPagedLayer> layers_;
     std::uint32_t max_context_;
     hipStream_t stream_;
-    hipEvent_t results_done_ = nullptr; // one result fence: only one round may be open
+    hipEvent_t results_done_  = nullptr; // one result fence: only one round may be open
     std::uint64_t last_round_ = 0;
-    bool busy_ = false;
+    bool busy_                = false;
 };
 
 struct QsaAppendRequest {
@@ -167,9 +187,10 @@ struct QsaAppendWorkspace {
 // Open the round before writing slots and positions so their addresses are validated first.
 class QsaAppendBatch {
 public:
-    QsaAppendBatch(QsaCache& cache, std::span<const QsaAppendRequest> requests, QsaAppendWorkspace work);
+    QsaAppendBatch(QsaCache& cache, std::span<const QsaAppendRequest> requests,
+                   QsaAppendWorkspace work);
     ~QsaAppendBatch() noexcept;
-    QsaAppendBatch(const QsaAppendBatch&) = delete;
+    QsaAppendBatch(const QsaAppendBatch&)            = delete;
     QsaAppendBatch& operator=(const QsaAppendBatch&) = delete;
 
     void append_layer(int layer, const Tensor& k, const Tensor& v, const Tensor& index_k,
@@ -179,25 +200,32 @@ public:
                       int max_visible_tokens, const Tensor& selected_ids,
                       const Tensor& selected_count, DeviceSpan scratch,
                       ops::QsaSelectBudget budget = kQsaDefaultSelectBudget);
+    // Queue lane controls before the PLE dependency is ready. This does not start writes.
+    void stage_graph_ingress();
     // Submit the exact executable and workspace verified at capture. No separate replay mark.
     void submit(QsaAppendGraph& graph);
+
     [[nodiscard]] bool writes_possible() const noexcept { return started_ && !capturing_; }
+
     void enqueue_results();
     void wait_results() const;
     [[nodiscard]] bool row_complete(std::size_t row) const;
     // Resolve after the result copy's fence, independently of any later stream work. accept is
-    // the licensed prefix length of each row; zero is legal. A bad status or count poisons only that row.
+    // the licensed prefix length of each row; zero is legal. A bad status or count poisons only
+    // that row.
     void finish(std::span<const std::uint32_t> accept);
 
 private:
     friend class QsaAppendGraph;
     static constexpr unsigned kAllLayers = (1U << kQsaLayers) - 1U;
+
     struct Member {
-        QsaLane* lane = nullptr;
+        QsaLane* lane         = nullptr;
         std::uint64_t mapping = 0;
-        int row = -1;
-        std::uint32_t limit = 0;
+        int row               = -1;
+        std::uint32_t limit   = 0;
     };
+
     void upload_ingress();
     void check_capture() const;
     void check_mappings() const;
@@ -210,15 +238,15 @@ private:
     std::size_t rows_;
     std::array<Member, ops::kQsaMaximumBatch> members_{};
     std::uint64_t round_id_;
-    unsigned ready_ = 0;
-    bool ingress_queued_ = false;
-    bool started_ = false;
-    bool capturing_ = false;
+    unsigned ready_                = 0;
+    bool ingress_queued_           = false;
+    bool started_                  = false;
+    bool capturing_                = false;
     unsigned long long capture_id_ = 0;
-    bool submitted_ = false;
-    bool failed_ = false;
-    bool copying_ = false;
-    bool closed_ = false;
+    bool submitted_                = false;
+    bool failed_                   = false;
+    bool copying_                  = false;
+    bool closed_                   = false;
 };
 
 // Owns the validated executable; exposes no raw launch/reset. The capture body records the
@@ -228,7 +256,7 @@ public:
     QsaAppendGraph(QsaCache& cache, std::span<const QsaAppendRequest> capture_members,
                    QsaAppendWorkspace work, const std::function<void(QsaAppendBatch&)>& body);
     ~QsaAppendGraph() noexcept;
-    QsaAppendGraph(const QsaAppendGraph&) = delete;
+    QsaAppendGraph(const QsaAppendGraph&)            = delete;
     QsaAppendGraph& operator=(const QsaAppendGraph&) = delete;
 
 private:

@@ -28,10 +28,11 @@ public:
                  std::int32_t max_proposal_width);
     ~PleRowFeeder();
 
-    PleRowFeeder(const PleRowFeeder&) = delete;
+    PleRowFeeder(const PleRowFeeder&)            = delete;
     PleRowFeeder& operator=(const PleRowFeeder&) = delete;
 
     [[nodiscard]] std::int32_t conv_slots_per_lane() const noexcept { return conv_slots_per_lane_; }
+
     [[nodiscard]] std::int32_t committed_conv_slot(std::int32_t lane) const;
 
     // Resets the host frontier to the first slot in the lane's bank. The caller initializes or
@@ -48,7 +49,9 @@ public:
     void begin(std::int32_t lane, std::span<const std::int32_t> tokens, std::int32_t part_tokens);
     [[nodiscard]] bool pending_matches(std::int32_t lane,
                                        std::span<const std::int32_t> tokens) const noexcept;
+
     [[nodiscard]] std::int32_t pending_lane() const noexcept { return pending_lane_; }
+
     void cancel() noexcept;
     [[nodiscard]] std::span<const std::uint8_t> part_rows(std::int32_t part);
     void consume_part(std::int32_t part);
@@ -58,15 +61,17 @@ public:
     class ProposalBatch {
     public:
         [[nodiscard]] auto valid_columns() const { return std::span(valid_).first(rows_); }
+
         [[nodiscard]] auto initial_slots() const { return std::span(initial_).first(rows_); }
 
     private:
         friend class PleRowFeeder;
         const PleRowFeeder* owner_ = nullptr;
-        std::uint64_t id_ = 0;
-        std::size_t rows_ = 0;
+        std::uint64_t id_          = 0;
+        std::size_t rows_          = 0;
         std::array<std::int32_t, kMaxLanes> valid_{}, initial_{};
     };
+
     struct ProposalResolution {
         std::int32_t accepted = 0;
         bool retire = false; // the Program cannot guarantee this lane's old frontier is safe
@@ -76,9 +81,9 @@ public:
     // Width one also serves ordinary decode/K0. Padding is zero and is not hashed. One batch may
     // be pending; use its lanes' committed slots and the same valid lengths at verify ingress.
     [[nodiscard]] ProposalBatch gather_proposals(std::span<const std::int32_t> lanes,
-                                                std::span<const std::int32_t> tokens,
-                                                std::int32_t width, std::span<std::uint8_t> out,
-                                                std::span<const std::int32_t> valid_columns = {});
+                                                 std::span<const std::int32_t> tokens,
+                                                 std::int32_t width, std::span<std::uint8_t> out,
+                                                 std::span<const std::int32_t> valid_columns = {});
     // After verification and output acceptance, publish the accepted prefix of each row, using
     // exactly the tokens and lengths captured by gather_proposals(). Zero discards snapshots.
     // A retired or reset row can only accept zero; other rows can still commit their prefixes.
@@ -97,8 +102,9 @@ private:
     struct Lane {
         NgramHistory hash;
         std::int32_t conv_cursor = 0;
-        bool healthy = true;
+        bool healthy             = true;
     };
+
     struct Staging {
         std::vector<std::uint8_t> bytes;
         std::vector<std::int32_t> tokens;
@@ -106,11 +112,13 @@ private:
         std::vector<std::promise<void>> parts;
         std::vector<std::shared_future<void>> ready;
     };
+
     struct ProposalRow {
-        std::int32_t lane = -1;
+        std::int32_t lane  = -1;
         std::int32_t valid = 0;
         std::array<std::int32_t, 8> tokens{};
     };
+
     struct AnchorRows {
         std::int32_t lane  = -1;
         std::int32_t token = -1;
@@ -133,15 +141,14 @@ private:
     std::int32_t conv_slots_per_lane_;
     std::vector<Lane> lanes_;
     Staging staging_;
-    std::int32_t next_part_ = 0;
+    std::int32_t next_part_       = 0;
     std::int32_t forwarded_parts_ = 0;
-    std::int32_t pending_lane_ = -1;
+    std::int32_t pending_lane_    = -1;
     std::stop_source prefill_stop_;
     std::future<void> pending_;
-    std::uint64_t proposal_id_ = 0;
+    std::uint64_t proposal_id_  = 0;
     std::size_t proposal_count_ = 0;
     std::array<ProposalRow, kMaxLanes> proposals_{};
-    std::vector<std::uint8_t> proposal_rows_;
     std::vector<AnchorRows> anchors_;
     enum class AnchorPhase : std::uint8_t { Idle, Reading, Ready };
     std::mutex anchor_mutex_;

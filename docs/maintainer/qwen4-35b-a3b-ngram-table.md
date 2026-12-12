@@ -1,7 +1,9 @@
 # Qwen4-35B-A3B n-gram (PLE) table
 
 The table is an external `int8_row` file, separate from the `.ninfer` weights. It is laid out for
-4 KiB-aligned reads from local NVMe storage. All multibyte fields in records are little-endian.
+4 KiB-aligned `O_DIRECT` row-page reads from local NVMe storage. Use ext4 or a filesystem
+with small records for the table: 128 KiB ZFS records can amplify a random 4 KiB row-page
+read by 32× before compression. All multibyte fields in records are little-endian.
 
 - **Header (bytes `[0, 4096)`):** UTF-8 JSON followed by zero bytes. Fields are
   `format: "int8_row"`, `rows: 160003584`, `dim: 128`, `row_bytes: 130`, `rows_per_page: 31`,
@@ -52,7 +54,12 @@ int64, take its nonnegative remainder by the head's size, then add that head's o
 
 `PagedRowStore` owns aligned batched direct reads, page deduplication and the row cache. Qwen4
 owns token-order lookup, record decoding and feeding PLE at the correct forward boundary.
-Ordinary-RAM I/O staging is distinct from the pinned upload staging fenced against graph use.
+O_DIRECT reads land in ordinary-RAM worker pages. For decode the workers copy each record
+straight into its slot in the pinned upload panel; already prefetched anchors and padding are
+left untouched. Without a positive startup draft ceiling the pool can service eight pages in
+parallel. With a positive ceiling it can service up to 32 pages at C1 or 48 at multi-lane
+startup, including the gathering thread. The pool holds one 4 KiB page per participant, not a
+second table cache.
 The optional startup `--ngram-ram-capacity` subset keeps exact selected records and their index
 in ordinary host RAM (off by default). It ranks by scale magnitude, with separate bigram and
 trigram quotas; it does not move the table to VRAM or replace the external file. Startup checks

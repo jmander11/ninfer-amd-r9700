@@ -128,7 +128,10 @@ Program::Program(DeviceContext& device, const ModelView& model, const ExpertReco
                  const NgramHashConstants& ngram, const std::filesystem::path& ngram_path,
                  ProgramOptions o, const artifact::LoadProgress* progress, StateLayout state_layout,
                  ForwardLayout forward_layout)
-    : chunk_(chunk_limit(o)), experts_(device), table_({.path = ngram_path}, ngram),
+    : chunk_(chunk_limit(o)), experts_(device),
+      table_({.path       = ngram_path,
+              .io_threads = NgramTable::decode_io_workers(o.lanes, o.draft_tokens.value_or(0) > 0)},
+             ngram),
       feeder_(table_, chunk_, o.lanes, verify_width(o)),
       state_(o.context_tokens, o.lanes, device.stream, state_layout),
       forward_(model, experts_, state_, feeder_, chunk_, o.prefill_activation, o.select_budget,

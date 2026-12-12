@@ -179,15 +179,15 @@ void Forward::enqueue_proposal(int w, int b) {
         s.drafter->propose(anchors, frontiers, valid, lanes, s.configs(), drafts, ids, q);
         ops::speculative_prepare_verify_ids(
             anchors, drafts, s.in(offsetof(S::Ingress, extents), {b}), verify, stream_);
+        HIP_CHECK(hipMemcpyAsync(s.host_drafts.data(), verify.data, verify.bytes(),
+                                 hipMemcpyDeviceToHost, stream_));
+        HIP_CHECK(hipEventRecordWithFlags(s.ids_ready, stream_, hipEventRecordExternal));
     } else {
         HIP_CHECK(hipMemcpyAsync(verify.data, anchors.data, anchors.bytes(),
                                  hipMemcpyDeviceToDevice, stream_));
     }
-    HIP_CHECK(hipMemcpyAsync(s.host_drafts.data(), verify.data, verify.bytes(),
-                             hipMemcpyDeviceToHost, stream_));
-    HIP_CHECK(hipEventRecordWithFlags(s.ids_ready, stream_, hipEventRecordExternal));
-    // This target prefix does not consume the page table/PLE rows. It runs while the CPU
-    // gathers the real verification IDs from SSD and computes the output hypotheses.
+    // This target prefix does not consume the page table or PLE rows. It runs while the
+    // CPU gathers PLE rows for the exact verification IDs.
     static_assert(kPleLayer == 1 && !is_qsa_layer(0));
     auto c  = chunk(w, b, -1);
     c.valid = valid;
@@ -462,7 +462,10 @@ SpecResult Forward::speculate(std::span<const SpecRow> rows, int w,
     const auto upload = [&](const Tensor& dst, const void* src) {
         HIP_CHECK(hipMemcpyAsync(dst.data, src, dst.bytes(), hipMemcpyHostToDevice, stream_));
     };
-    float replay_ms = 0;
+    const bool masked = std::ranges::any_of(
+        rows, [](const SpecRow& row) { return row.output && row.output->has_token_masks(); });
+    std::array<int, kMaxLanes> safe = in.valid;
+    float replay_ms                 = 0;
     try {
         upload(state_slots(b), in.lanes.data());
         for (int i = 0; i < b; ++i) {
@@ -498,23 +501,18 @@ SpecResult Forward::speculate(std::span<const SpecRow> rows, int w,
         }
         HIP_CHECK(hipMemcpyAsync(s.layout.in.bind(s.storage()).data, s.host_in.data(),
                                  sizeof(S::Ingress), hipMemcpyHostToDevice, stream_));
+        s.append.emplace(*state_.qsa_, std::span(requests).first(b), work);
+        s.append->stage_graph_ingress();
         if (append_width) s.context_graphs[append_width - 1][b - 1].launch(stream_);
+        auto* staged_ids = static_cast<TokenId*>(s.host_drafts.data());
+        if (!k) std::copy_n(in.anchors.data(), b, staged_ids);
         graphs.proposal.launch(stream_);
-        check_hip(hipEventSynchronize(s.ids_ready), "read Qwen4 DFlash proposal IDs");
-        // These appends concern only the *previous*, already published target prefix and
-        // are idempotent if ingress fails. Rejection never modifies its continuation.
-        if (s.drafter)
-            for (int i = 0; i < b; ++i) state_.members_[in.lanes[i]].draft_pending = 0;
-        const auto ids = std::span(static_cast<const TokenId*>(s.host_drafts.data()), t);
+        if (k) check_hip(hipEventSynchronize(s.ids_ready), "read Qwen4 DFlash proposal IDs");
+        const auto ids = std::span<const TokenId>(staged_ids, t);
         s.ple.emplace(feeder_.gather_proposals(std::span(in.lanes).first(b), ids, w,
                                                {static_cast<std::uint8_t*>(s.host_ple.data()),
                                                 static_cast<std::size_t>(t) * kNgramTokenBytes},
                                                std::span(in.valid).first(b)));
-
-        const bool masked = std::ranges::any_of(
-            rows, [](const SpecRow& row) { return row.output && row.output->has_token_masks(); });
-        std::array<int, kMaxLanes> safe = in.valid;
-        s.append.emplace(*state_.qsa_, std::span(requests).first(b), work);
         s.append->submit(masked ? *graphs.verify_masked : *graphs.verify_unmasked);
         if (masked) {
             // Matching uses the existing PLE handoff while graph B evaluates the target.
@@ -526,6 +524,10 @@ SpecResult Forward::speculate(std::span<const SpecRow> rows, int w,
         feeder_.settle();
         s.append->enqueue_results();
         s.append->wait_results();
+        // Only the previous, already published target prefix was appended. Keep its
+        // pending descriptor on early failure; replaying that append is idempotent.
+        if (s.drafter)
+            for (int i = 0; i < b; ++i) state_.members_[in.lanes[i]].draft_pending = 0;
         if (timer) replay_ms = timer->elapsed_ms();
         if (route_profile_) route_profile_->record(w, b);
         for (int i = 0; i < b; ++i) {
