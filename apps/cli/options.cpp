@@ -144,8 +144,9 @@ std::string usage_text(const char* argv0) {
            "--vision enables image/video input and loads the fixed Vision GPU allocations.\n"
            "Qwen4 requires --ngram-table FILE. Optional: --ngram-ram-capacity MiB,\n"
            "--qsa-select-budget 512|1024|2048, --expert-prefill-activation a16|a8,\n"
-           "--prefill-chunk 1..16384. Qwen4 uses nvfp4 or tq-k4-v3; speculation is off by default.\n"
-           "With the Qwen4 companion, --spec dflash enables fixed --draft-tokens 0..7 (default 7).\n"
+           "--prefill-chunk 1..16384. Qwen4 uses nvfp4 or tq-k4-v3.\n"
+           "Qwen4 bundles with DFlash default to adaptive K0..7; --spec none disables it.\n"
+           "--draft-tokens 0..7 selects a fixed K, or a ceiling (1..7) with --adaptive-draft.\n"
            "--speculation-log FILE records numeric Qwen4 DFlash round data.\n"
            "--kv-cache selects the growing Text/MTP KV codec: nvfp4 (default), fp8-int4\n"
            "(opt-in), or tq-k4-v3 (opt-in rotated 4-bit K / 3-bit V). NVFP4 and TQ require\n"
@@ -176,7 +177,7 @@ std::string usage_text(const char* argv0) {
            "--no-p-less-sampling opts into the registered production sampler.\n";
 }
 
-Options parse_options(int argc, char** argv, targets::TargetKind target) {
+Options parse_options(int argc, char** argv, targets::TargetKind target, bool qwen4_companion_present) {
     const bool qwen4 = target == targets::TargetKind::Qwen4_35B_A3B;
     Options options;
     if (argc >= 2 && (std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "-h")) {
@@ -377,8 +378,8 @@ Options parse_options(int argc, char** argv, targets::TargetKind target) {
     validate_kv_disk_options(options.kv_ram_capacity_bytes, options.kv_disk_capacity_bytes,
                              options.kv_disk_location);
     if (qwen4) {
-        product::resolve_qwen4_speculative_options(options.speculative, spec_explicit,
-            draft_tokens_explicit, adaptive_draft_explicit, proposal_head_explicit);
+        product::resolve_qwen4_speculative_options(options.speculative, qwen4_companion_present,
+            spec_explicit, draft_tokens_explicit, adaptive_draft_explicit, proposal_head_explicit);
     } else {
         product::resolve_speculative_cli_options(options.speculative, draft_tokens_explicit,
                                                  adaptive_draft_explicit, proposal_head_explicit);

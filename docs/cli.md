@@ -109,7 +109,7 @@ For Qwen3.8-27B DFlash2, the R9700 artifact must contain the appended `dflash/` 
   --spec dflash --draft-tokens 4 --lm-head-draft
 ```
 
-MTP and DFlash cannot be enabled together. DFlash uses chain verification `W=k+1`, `k` in `1..7`. `--adaptive-draft` selects live K from `{3..N}` for `--draft-tokens N` (5..7; MTP stays `{3,4,5}`) using measured expected yield divided by round time; explicit `--draft-tokens 4` stays fixed. `--spec dflash` defaults to seven drafts with adaptive length enabled. Use `--no-adaptive-draft` for a fixed length (see `docs/performance.md`).
+For Qwen3.8-27B, MTP and DFlash cannot be enabled together. DFlash uses chain verification `W=k+1`, `k` in `1..7`. `--adaptive-draft` selects live K from `{3..N}` for `--draft-tokens N` (5..7; MTP stays `{3,4,5}`) using measured expected yield divided by round time; explicit `--draft-tokens 4` stays fixed. `--spec dflash` defaults to seven drafts with adaptive length enabled. Use `--no-adaptive-draft` for a fixed length (see `docs/performance.md`).
 
 For DFlash, K describes the physical captured graph. Per-request output and context limits still clip the logical proposals and published tokens. Near an output limit, a larger padded graph may be selected only with measured cost at the current batch size and enough remaining physical context in every row; K3 remains eligible. Selection never adds graphs at runtime. R9700 speed recommendations require R9700 end-to-end measurements; NVIDIA timings do not transfer.
 
@@ -123,15 +123,25 @@ INT8 table. `--ngram-ram-capacity MiB` optionally puts a scale-ranked subset in 
 (default) or `tq-k4-v3`, not `fp8-int4`. Qwen4 does not support Vision, graph-off decode,
 retained KV tiers, or context checkpoints.
 
-Speculation remains off by default, including on a bundle with a companion. On that bundle,
-`--spec dflash --draft-tokens N` explicitly selects fixed K in `0..7` (default `7` with
-`--spec dflash`). K0 proposes nothing but still resolves target output transactionally. Qwen4
-uses the full draft head; MTP, adaptive selection, and an explicit verify width are unsupported.
-`--speculation-log FILE` optionally writes numeric JSON Lines with the request/batch numbers,
-proposal extent, accepted draft and published output counts, sampling law, and per-hop maximum
-proposal probability. `draft_temperature` is the temperature actually used by the selector:
-zero for greedy, the request temperature for filtered sampling, and the calibrated or pinned
-draft temperature for p-less sampling.
+The CLI enables adaptive DFlash through K7 when the Qwen4 artifact bundles the companion;
+with a base artifact, speculation defaults to off. `--spec none` disables it even on a bundle.
+`--draft-tokens N` selects fixed K in `0..7` unless `--adaptive-draft` is supplied, in which
+case N (`1..7`) is the ceiling. `--no-adaptive-draft` fixes the otherwise adaptive default at K7.
+Explicit `--spec dflash` requires the companion. K0 proposes nothing but still resolves the
+root transactionally. Qwen4 uses the full draft head; MTP, the optimized proposal head and an
+explicit verify width are unsupported. Direct `EngineOptions` still select the backend explicitly.
+
+The CLI reports a histogram of published row-rounds by physical K, starting at K0.
+`--speculation-log FILE` writes a JSON Lines row per request per settled batch. `k` is the
+captured arm; `extent` is the funded row's draft count. The trace also reports accepted and
+published counts, whether the complete verifier walk survived publication (`full_walk`),
+sampling law, and per-hop maximum proposal probability. `replay_ms`, `time_source` and
+`explored` describe the shared batch; count them once per batch. The batch's first row also
+contains `timings`: the `append_width` of the prior committed taps and adaptive `candidates`
+as tuples of `[K, expected batch tokens, predicted replay ms, optimistic replay ms, time source]`.
+Unmeasured durations with no estimate are zero. `draft_temperature` is zero
+when no draft is funded or for greedy, the request temperature for filtered sampling, and
+calibrated or pinned for p-less sampling.
 
 Automatic KV capacity keeps all routed experts in VRAM and reserves the configured headroom.
 Explicit capacity can place a fixed expert tail in mapped host memory and reserves no automatic
@@ -155,13 +165,13 @@ runtime reservation; free after startup is a separate measurement.
 | `--prefill-chunk N` | text-prefill chunk: Qwen3.8-27B accepts multiples of 128 in [128,8192]; Qwen4 accepts [1,16384] | `2048` |
 | `--max-new N` | requested output-token limit | `128` |
 | `--device N` | HIP device index | `0` |
-| `--spec none\|mtp\|dflash` | speculative backend; Qwen4 supports `none` and fixed `dflash` | `dflash` on Qwen3.8-27B; `none` on Qwen4 |
+| `--spec none\|mtp\|dflash` | speculative backend; Qwen4 supports `none` and `dflash` | `dflash` on Qwen3.8-27B; Qwen4 `dflash` on a companion bundle, otherwise `none` |
 | `--draft-tokens N` | MTP `1..5`, Qwen3.8 DFlash2 `1..7`, Qwen4 DFlash2 `0..7` | `7` with DFlash; required with MTP |
-| `--adaptive-draft` | pick live draft K in `{3..N}` (DFlash `--draft-tokens N>=5`; MTP `{3,4,5}`) by locking `E[Y]/T(k,C,L)` (nested `r_i`; least-squares T; at most one probe of an unmeasured k; 1 ms switch cost). `--draft-tokens 4` stays `{4}` | on with DFlash; off with MTP |
+| `--adaptive-draft` | pick per-round K by expected published tokens per measured round time. Qwen3.8-27B: DFlash `{3..N}` for `N>=5`, MTP `{3,4,5}`. Qwen4: DFlash `0..N` | on with Qwen3.8-27B DFlash or the default Qwen4 DFlash width; off with MTP |
 | `--no-adaptive-draft` | use the fixed `--draft-tokens` length instead of adapting | off |
-| `--dflash-verify-width N` | DFlash2 chain verify width `W=k+1`, `2..8` | auto |
+| `--dflash-verify-width N` | Qwen3.8-27B only: DFlash2 chain verify width `W=k+1`, `2..8` | auto |
 | `--dflash-p-less-draft-temperature T` | Pins the DFlash2 draft temperature `0..2` for p-less requests: drafts are drawn from the 16-candidate path-select softmax at `T` and verified against that proposal, so output stays exactly the p-less target distribution. `0` drafts greedily. Unset, the engine calibrates it online per p-less `--temperature` and draft length: every chain round scores eight candidate temperatures against the verified target distribution and the next round uses the best ([model §8](maintainer/qwen3.8-27b-model.md#8-dflash2-block-diffusion-draft-model)) | calibrated |
-| `--lm-head-draft` / `--no-lm-head-draft` | enable or disable the optimized proposal head | on with DFlash |
+| `--lm-head-draft` / `--no-lm-head-draft` | enable or disable the optimized proposal head; Qwen4 only supports the full head | optimized with Qwen3.8-27B DFlash |
 | `--vision` | enable image/video input and load Vision GPU allocations | off |
 | `--no-device-graph` | disable Device Graph decode | graphs on |
 | `--context-checkpoints off\|on\|a,b,c` | automatic prefill ladder: `off` captures none, `on` uses the standard marks (24576, 36864, 53248, 77824, 102400, 151552), and a comma list sets custom marks. `on` and custom lists require `--spec mtp` or `--spec dflash`. Marks at or above `--max-context` stay unused. Advertised freeze `F` is the committed chunk end at or past the mark, not the raw named size. Turn-rollback and turn (rewrite) checkpoints do not depend on the ladder. | `off` |

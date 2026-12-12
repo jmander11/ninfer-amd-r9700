@@ -31,10 +31,9 @@ struct Forward::Speculation {
     };
     struct Layout {
         Layout(int lanes, int width, int chunk);
-        LayoutRegion in, out, work;
+        LayoutRegion in, out, work, records;
         TensorRegion taps, saved_taps, context_taps, prefill_positions, prefill_count;
         TensorRegion verify_ids, target, draft_ids, selector_ids, selector_q, lengths, anchors, masks;
-        GdnReplayRecordLayout records;
         std::size_t bytes;
     };
     struct Graphs {
@@ -43,7 +42,7 @@ struct Forward::Speculation {
         DecodeGraphExecutable select_masked;
     };
     Speculation(const ModelView&, int lanes, int context, int chunk, int width, hipStream_t,
-                bool proposal_q, bool calibrate);
+                bool proposal_q, bool calibrate, bool adaptive);
     ~Speculation();
     [[nodiscard]] DeviceSpan storage() const { return {backing.data(), backing.size()}; }
     [[nodiscard]] Ingress& input() { return *static_cast<Ingress*>(host_in.data()); }
@@ -62,22 +61,26 @@ struct Forward::Speculation {
         return layout.taps.bind(storage()).slice(1, 0, columns);
     }
 
-    const int width;
-    const bool calibrate;
+    const int max_width;
+    const bool calibrate, adaptive;
     Layout layout;
     DeviceBuffer backing;
     std::optional<Dflash> drafter;
     WorkspaceArena work;
-    GdnReplayRecords records;
+    // Exact-width views alias one allocation: only the pending physical arm owns it.
+    std::array<std::optional<GdnReplayRecords>, kDflashWidth> records;
+    [[nodiscard]] GdnReplayRecords& record_bank(int width) { return *records[width - 1]; }
     PinnedHostBuffer host_in, host_out, host_drafts, host_ple, host_masks, host_selection, prefill_positions;
     std::optional<PinnedHostBuffer> host_q;
-    std::vector<Graphs> graphs;
+    std::array<std::vector<Graphs>, kDflashWidth> graphs;
+    // Independent of the new arm: append only the previously committed tap panel.
+    std::array<std::vector<DecodeGraphExecutable>, kDflashWidth> context_graphs;
     std::optional<QsaAppendBatch> append;
     std::optional<PleRowFeeder::ProposalBatch> ple;
     std::array<std::exception_ptr, kMaxLanes> errors;
     std::array<int, kMaxLanes> licensed{};
     hipEvent_t ids_ready = nullptr;
-    int pending_rows = 0;
+    int pending_rows = 0, pending_width = 0;
 };
 
 } // namespace ninfer::targets::qwen4

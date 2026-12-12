@@ -3,6 +3,9 @@
 #include "core/device.h"
 #include "core/startup_phase.h"
 #include "ninfer/ops/sampling.h"
+#include "targets/qwen4/impl/runtime/draft_round.h"
+
+#include <ninfer/targets/qwen3/frontend.h>
 #include "targets/qwen4/impl/runtime/stream_safety.h"
 
 #include <algorithm>
@@ -15,7 +18,8 @@ namespace {
 
 int verify_width(const ProgramOptions& o) {
     const int k = o.draft_tokens.value_or(0);
-    if (k < 0 || k > kDflashMaxK) throw std::invalid_argument("Qwen4 DFlash requires K in [0,7]");
+    if (k < 0 || k > kDflashMaxK || (o.adaptive_draft && k == 0))
+        throw std::invalid_argument("Qwen4 DFlash requires K in [0,7] (adaptive ceiling in [1,7])");
     return k + 1;
 }
 
@@ -116,7 +120,10 @@ Program::Program(DeviceContext& device, const ModelView& model, const ExpertReco
     : chunk_(chunk_limit(o)), experts_(device), table_({.path = ngram_path}, ngram),
       feeder_(table_, chunk_, o.lanes, verify_width(o)), state_(o.context_tokens, o.lanes, device.stream, state_layout),
       forward_(model, experts_, state_, feeder_, chunk_, o.prefill_activation, o.select_budget,
-               forward_layout, o.draft_tokens, !o.speculation_log.empty(), !o.draft_temperature) {
+               forward_layout, o.draft_tokens, !o.speculation_log.empty(), !o.draft_temperature,
+               o.adaptive_draft),
+      draft_ceiling_(o.draft_tokens.value_or(0)), adaptive_draft_(o.adaptive_draft) {
+    if (adaptive_draft_ || !o.speculation_log.empty()) round_timer_.emplace(device);
     if (o.headroom_bytes >= device.total_vram())
         throw std::invalid_argument("Qwen4: requested device headroom exceeds VRAM");
     memory_.startup = plan_startup(o);
@@ -228,9 +235,11 @@ Program::Program(DeviceContext& device, const ModelView& model, const ExpertReco
 void Program::open(int lane, int reserve_tokens) {
     state_.open(lane, reserve_tokens);
     feeder_.reset(lane);
+    draft_evidence_[lane] = {};
 }
 void Program::close(int lane) {
     forward_.abandon_speculation();
+    pending_draft_.reset();
     state_.close(lane);
 }
 
@@ -251,6 +260,68 @@ DecodeResult Program::decode(std::span<const DecodeRow> rows, const DecodeEpilog
 }
 DecodeResult Program::decode_eager_diagnostic(std::span<const DecodeRow> rows) {
     return forward_.decode(rows, DecodeExecution::EagerDiagnostic);
+}
+
+SpecResult Program::speculate(std::span<const SpecRow> rows,
+                              runtime::AdaptiveTimingSample timing_sample, DraftCandidates* trace) {
+    if (pending_draft_ || rows.empty() || rows.size() > static_cast<std::size_t>(state_.lanes_))
+        throw std::logic_error("Qwen4: invalid speculative membership or unresolved round");
+    constexpr std::array<std::uint32_t, kDflashWidth> arms{0, 1, 2, 3, 4, 5, 6, 7};
+    std::array<runtime::AdaptiveDraftRow, kMaxLanes> candidates{};
+    std::array<runtime::AdaptiveDraftState*, kMaxLanes> states{};
+    std::array<std::uint32_t, kMaxLanes> caps{};
+    std::uint32_t context = 0;
+    bool any_drafts = false;
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const auto& row = rows[i];
+        state_.check_append(row.lane, 1);
+        const int position = state_.position(row.lane);
+        caps[i] = draft_cap(row.output_room, state_.members_[row.lane].reserve_tokens - position,
+                            row.sampling.allowed_token_words &&
+                            (!row.output || !row.output->has_token_masks()));
+        any_drafts |= caps[i] > 0;
+        if (adaptive_draft_) {
+            auto& evidence = draft_evidence_[row.lane];
+            const auto law = draft_law(row.sampling.temperature, row.sampling.p_less != 0);
+            if (law != evidence.law) evidence = {.law = law};
+            candidates[i] = {&evidence, caps[i]};
+            states[i] = &evidence;
+            context = std::max(context, static_cast<std::uint32_t>(position));
+        }
+    }
+    // One physical arm for the compact batch. Rows with less room keep their funded prefix
+    // without widening the reservation; a completely root-only batch uses the K0 graph.
+    runtime::AdaptiveDraftChoice choice{.arm = any_drafts ? static_cast<std::uint32_t>(draft_ceiling_) : 0};
+    if (adaptive_draft_) {
+        if (trace) *trace = {};
+        choice = runtime::adaptive_pick_draft(draft_rates_, draft_time_, std::span(arms).first(draft_ceiling_ + 1),
+                                             std::span(candidates).first(rows.size()), context,
+                                             trace ? std::span<runtime::AdaptiveDraftCandidate>(*trace)
+                                                   : std::span<runtime::AdaptiveDraftCandidate>{});
+    }
+    auto packet = forward_.speculate(rows, static_cast<int>(choice.arm) + 1,
+                                     std::span(caps).first(rows.size()),
+                                     round_timer_ ? &*round_timer_ : nullptr);
+    packet.choice = choice;
+    if (adaptive_draft_) pending_draft_ = PendingDraft{packet, states, context, timing_sample};
+    return packet;
+}
+
+void Program::resolve_speculation(std::span<const std::uint32_t> counts) {
+    forward_.resolve_speculation(counts);
+    if (!pending_draft_) return;
+    const auto& [packet, states, context, timing_sample] = *pending_draft_;
+    std::array<runtime::AdaptiveDraftObservation, kMaxLanes> observations{};
+    for (std::size_t row = 0; row < counts.size(); ++row) {
+        observations[row] = {states[row], static_cast<std::uint32_t>(packet.extents[row]),
+                             static_cast<std::uint32_t>(packet.accepted[row]),
+                             draft_walk(counts[row], packet.raw_counts[row])};
+    }
+    runtime::adaptive_observe_draft_round(draft_rates_, packet.choice,
+                                         std::span(observations).first(counts.size()));
+    runtime::adaptive_observe_round_time(draft_time_, static_cast<std::uint32_t>(counts.size()),
+        packet.choice.arm, 0.001F * packet.replay_ms, context, timing_sample);
+    pending_draft_.reset();
 }
 
 } // namespace ninfer::targets::qwen4

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/contract/types.h"
+#include "runtime/generation/adaptive_draft.h"
 #include "ninfer/ops/sampling.h"
 #include "targets/qwen4/impl/model_view.h"
 #include "targets/qwen4/impl/runtime/ple_feeder_upload.h"
@@ -8,6 +9,7 @@
 
 #include <memory>
 
+namespace ninfer { class DeviceEventTimer; }
 namespace ninfer::targets::qwen3 { class OutputSession; }
 namespace ninfer::targets::qwen4 {
 
@@ -22,6 +24,8 @@ struct SpecRow {
     bool logprobs = false;
 };
 
+using DraftCandidates = std::array<runtime::AdaptiveDraftCandidate, kDflashWidth>;
+
 struct SpecResult {
     int width;
     std::span<const TokenId> tokens;
@@ -30,6 +34,9 @@ struct SpecResult {
     std::span<const std::exception_ptr> errors;
     std::span<const float> calibration, proposal_q;
     runtime::RoundLogprobs logprobs;
+    float replay_ms;
+    int append_width;
+    runtime::AdaptiveDraftChoice choice{};
 };
 
 // Borrowed device views. The observer may enqueue readback on the supplied stream.
@@ -65,7 +72,7 @@ public:
             PleRowFeeder& feeder, int max_chunk, ops::MoeActivationProfile profile,
             ops::QsaSelectBudget select_budget, ForwardLayout layout,
             std::optional<int> draft_tokens = {}, bool capture_proposal_q = false,
-            bool calibrate = true);
+            bool calibrate = true, bool adaptive_draft = false);
     ~Forward() noexcept;
     Forward(const Forward&) = delete;
     Forward& operator=(const Forward&) = delete;
@@ -80,7 +87,9 @@ public:
                                       DecodeTrace* trace = nullptr, int bad_qsa_row = -1,
                                       const DecodeEpilogue& epilogue = {});
 
-    [[nodiscard]] SpecResult speculate(std::span<const SpecRow> rows);
+    [[nodiscard]] SpecResult speculate(std::span<const SpecRow> rows, int width,
+                                       std::span<const std::uint32_t> draft_caps,
+                                       DeviceEventTimer* timer);
     void resolve_speculation(std::span<const std::uint32_t> counts);
     // Fatal shutdown/abort only: detach the owning transaction before any lane is closed.
     void abandon_speculation();
@@ -91,10 +100,11 @@ private:
     friend class ProgramParityAccess;
     struct Speculation;
     void capture_spec_graphs();
-    void enqueue_proposal(int rows);
-    void enqueue_verify(int rows, QsaAppendBatch& append, const ops::QsaAppendPanel& panel);
-    void enqueue_selection(int rows);
-    void upload_spec_masks(std::span<const SpecRow>, std::span<const TokenId>, std::span<int> safe);
+    void enqueue_proposal(int width, int rows);
+    void enqueue_verify(int width, int rows, QsaAppendBatch& append, const ops::QsaAppendPanel& panel);
+    void enqueue_selection(int width, int rows);
+    void upload_spec_masks(int width, std::span<const SpecRow>, std::span<const TokenId>,
+                           std::span<int> safe);
     struct Chunk;
     void capture_tap(int layer, const Chunk& c);
     void append_prefill_taps(int first, int count);

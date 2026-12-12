@@ -7,6 +7,7 @@
 #include "ninfer/ops/token_logprobs.h"
 #include "runtime/contract/typical_cycle.h"
 #include "targets/qwen3/impl/runtime/score_index.h"
+#include "targets/qwen4/impl/runtime/draft_round.h"
 #include "targets/qwen4/impl/runtime/speculation_log.h"
 
 #include <ninfer/targets/qwen3/prepared_prompt.h>
@@ -291,6 +292,7 @@ struct EngineProgram::Impl {
     std::array<std::exception_ptr, kMaxLanes> errors{};
     SampleOutput records{};
     std::optional<SpecResult> pending_spec;
+    SpeculationLogBatch spec_timing;
     std::array<SpecRow, kMaxLanes> spec_rows{};
     std::optional<SpeculationLog> numeric;
     std::uint64_t next_serial = 0, batch_serial = 0;
@@ -429,7 +431,11 @@ BatchedGeneratedRound EngineProgram::decode_batch(std::span<const std::uint32_t>
             self.spec_rows[row] = {static_cast<int>(lane), entry.next_input,
                 budgets[row].generated_tokens_remaining, config, entry.output, entry.execution.token_logprobs};
         }
-        self.pending_spec = self.program.speculate(std::span(self.spec_rows).first(members.size()));
+        // Qwen4 currently admits neither RAM nor disk tiers, so no copy can overlap this
+        // replay. This is the launch boundary at which tier-enabled routes classify timing.
+        self.pending_spec = self.program.speculate(std::span(self.spec_rows).first(members.size()),
+                                                   AdaptiveTimingSample::Clean,
+                                                   self.numeric ? &self.spec_timing.candidates : nullptr);
         const auto& packet = *self.pending_spec;
         round.tokens = packet.tokens;
         round.logprobs = packet.logprobs;
@@ -596,7 +602,11 @@ void EngineProgram::Impl::resolve_speculation(std::span<const std::uint32_t> mem
                 .lanes = static_cast<int>(members.size()), .k = k, .extent = extent,
                 .sampler = cfg.temperature <= 0 ? 0 : cfg.p_less ? 2 : 1,
                 .accepted = kept, .published = count,
-                .draft_temperature = cfg.temperature <= 0 ? 0 : cfg.p_less ? cfg.draft_temperature : cfg.temperature};
+                .draft_temperature = extent == 0 || cfg.temperature <= 0 ? 0 :
+                                     cfg.p_less ? cfg.draft_temperature : cfg.temperature,
+                .full_walk = draft_walk(count, packet.raw_counts[row]) == AdaptiveWalk::Complete,
+                .explored = packet.choice.role == AdaptiveRoundRole::PoolProbe,
+                .time_source = packet.choice.timing.source, .replay_ms = packet.replay_ms};
             constexpr int candidates = 16;
             for (int hop = 0; hop < extent; ++hop) {
                 const auto q = packet.proposal_q.subspan((row * k + hop) * candidates, candidates);
@@ -604,9 +614,12 @@ void EngineProgram::Impl::resolve_speculation(std::span<const std::uint32_t> mem
             }
         }
     }
-    if (numeric) numeric->submit(std::span(log_rows).first(members.size()));
     pending_spec.reset();
     const double elapsed = std::chrono::duration<double>(Clock::now() - started).count();
+    if (numeric) {
+        spec_timing.append_width = packet.append_width;
+        numeric->submit(std::span(log_rows).first(members.size()), spec_timing);
+    }
     for (auto lane : members) lanes[lane].timings.decode_seconds += elapsed;
 }
 

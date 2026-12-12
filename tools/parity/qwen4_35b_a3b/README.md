@@ -134,7 +134,7 @@ companion artifact takes `CONTEXT LANES CHUNK RAM_MiB NGRAM_MiB`, uploads the fi
 inventory and runs a clipped verification round. It reserves the still-unimplemented RAM/disk
 budgets without executing KV tier I/O.
 
-### Fixed DFlash verification
+### Fixed and adaptive DFlash verification
 
 Use the explicit companion artifact and its external n-gram table for every run (including
 ordinary controls), with the R9700 lock held. `ninfer_qwen4_engine_real_test ARTIFACT TABLE S8A_DIR
@@ -159,7 +159,9 @@ This avoids treating BF16 width-dependent near ties as a state or acceptance-law
 
 `ring-wrap ARTIFACT TABLE S8A_DIR/input` compares positive-extent IDs and selector probabilities
 from two distinct, permuted lanes after unequal partial commits past the 2,048-token ring wrap.
-Its mirror lanes append the same committed verify features directly at the known positions.
+The actual lanes go directly from the unequal K7 commit into K0, then back to K7. The mirror
+appends both the unequal prefix and the subsequent K0 root directly from saved verify columns.
+Only the mirror runs the stale-ring sensitivity control before K0.
 `verify-packed ARTIFACT TABLE S8A_DIR/input EVIDENCE/verify W` dumps every target column of
 three distinct two-row batches. Then `verify-floor` with the same arguments forces those exact
 input chains through ordinary serial decode, wider compact decode and A16 block prefill. Run
@@ -171,3 +173,21 @@ prompts at greedy C1/K7 with native chat framing, model stops and a 1,024-output
 checks pooled `1 + accepted drafts / speculative rounds` against the 5.5 tap-regression floor.
 `--retry-dflash TRACE.jsonl` drives two cold retries with DFlash and reconciles the resulting
 acceptance and round counters with the settled work across all attempts.
+
+For adaptive greedy parity, run `--adaptive-greedy C` at C1 and C4, saving to
+`exact-c${C}-kadaptive.log`, then run `check_dflash.py EVIDENCE --adaptive-exact` against the
+same ordinary logs. It applies the positive-K numerical qualification and compares the
+complete masked JSON token sequence.
+
+For throughput, the Engine test's `--lanes-bench C ARM [SEED]` compares ordinary (`ARM=-1`),
+fixed K0–K7, and `ARM=adaptive` in fresh Engines. Each arm prefills a 256-token warmup with
+no decode, then runs greedy and p-less T1.5 cohorts on the prose/code/chat panels. Rows take
+256-token windows at offsets `16 * row` and generate 256 tokens without model stops, using
+`SEED + row` for p-less. Throughput is total published decode tokens divided by accumulated
+Engine decode time including the drain, excluding prefill. The histogram counts publishing
+rows by launched K. Rotate adaptive among the fixed arms across repeats. Compare the median
+adaptive rate with the best fixed-arm median and report their spread. Different widths and
+samplers can follow different token trajectories, even in greedy near ties.
+
+For diagnosis only, append a trace path after `SEED` to log measured device replay time,
+arm estimates and output token IDs. Do not enable the trace in throughput runs.

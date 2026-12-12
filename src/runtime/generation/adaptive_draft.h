@@ -135,6 +135,11 @@ struct AdaptiveDraftChoice {
     AdaptiveTimeEstimate timing{};
 };
 
+struct AdaptiveDraftCandidate {
+    double tokens = 0.0;
+    AdaptiveTimeEstimate time{};
+};
+
 namespace adaptive_detail {
 
 [[nodiscard]] inline float pooled_hazard(const LawHazards& law, std::uint32_t hop) {
@@ -456,7 +461,7 @@ inline void adaptive_observe_round_time(AdaptiveRoundTimeModel& model, std::uint
 [[nodiscard]] inline AdaptiveDraftChoice
 adaptive_pick_draft(AdaptiveHopRates& rates, const AdaptiveRoundTimeModel& time,
                     std::span<const std::uint32_t> arms, std::span<const AdaptiveDraftRow> rows,
-                    std::uint32_t length_tokens) {
+                    std::uint32_t length_tokens, std::span<AdaptiveDraftCandidate> trace = {}) {
     using namespace adaptive_detail;
     assert(!arms.empty() && arms.front() == 0 && arms.back() <= kAdaptiveMaxDraftTokens);
     assert(!rows.empty() && rows.size() <= kMaximumConcurrency);
@@ -465,9 +470,14 @@ adaptive_pick_draft(AdaptiveHopRates& rates, const AdaptiveRoundTimeModel& time,
     const auto end = std::upper_bound(arms.begin(), arms.end(), cap);
     arms = arms.first(static_cast<std::size_t>(end - arms.begin()));
     const auto count = static_cast<std::uint32_t>(rows.size());
+    assert(trace.empty() || trace.size() > arms.back());
     std::array<AdaptiveTimeEstimate, kWidths> times{};
+    std::array<double, kWidths> yields{};
     for (const auto arm : arms) {
+        if (arm >= kWidths) break; // The release compiler cannot infer this bound from the sorted span.
         times[arm] = adaptive_round_time(time, count, arm, length_tokens);
+        for (const auto& row : rows) yields[arm] += adaptive_expected_tokens(rates, *row.state, arm, row.cap);
+        if (!trace.empty()) trace[arm] = {yields[arm], times[arm]};
     }
 
     // Uniform override, independent of the selected arm and request posterior. Thin known
@@ -520,11 +530,7 @@ adaptive_pick_draft(AdaptiveHopRates& rates, const AdaptiveRoundTimeModel& time,
     std::uint32_t best = 0;
     double best_rate = -1.0;
     for (const auto arm : arms) {
-        double tokens = 0.0;
-        for (const auto& row : rows) {
-            tokens += adaptive_expected_tokens(rates, *row.state, arm, row.cap);
-        }
-        const double rate = tokens / times[arm].optimistic_seconds;
+        const double rate = yields[arm] / times[arm].optimistic_seconds;
         if (rate > best_rate) { // sorted order keeps the smaller width on a tie
             best = arm;
             best_rate = rate;

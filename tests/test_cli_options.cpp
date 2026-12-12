@@ -17,11 +17,12 @@ int check(bool condition, const char* message) {
 }
 
 ninfer::cli::Options parse(std::vector<std::string> arguments,
-                           ninfer::targets::TargetKind target = ninfer::targets::TargetKind::Qwen3_8_27B) {
+                           ninfer::targets::TargetKind target = ninfer::targets::TargetKind::Qwen3_8_27B,
+                           bool companion = false) {
     std::vector<char*> argv;
     argv.reserve(arguments.size());
     for (std::string& argument : arguments) { argv.push_back(argument.data()); }
-    return ninfer::cli::parse_options(static_cast<int>(argv.size()), argv.data(), target);
+    return ninfer::cli::parse_options(static_cast<int>(argv.size()), argv.data(), target, companion);
 }
 
 } // namespace
@@ -94,20 +95,30 @@ int main() {
     }
 
     constexpr auto qwen4 = ninfer::targets::TargetKind::Qwen4_35B_A3B;
-    const auto q4_default = parse({"ninfer", "model.ninfer", "--prompt", "hi"}, qwen4);
-    const auto q4_dflash = parse({"ninfer", "model.ninfer", "--prompt", "hi", "--spec", "dflash"}, qwen4);
-    const auto q4_k0 = parse({"ninfer", "model.ninfer", "--prompt", "hi", "--spec", "dflash",
-                             "--draft-tokens", "0", "--speculation-log", "rounds.jsonl"}, qwen4);
-    failures += check(q4_default.speculative.backend == ninfer::SpeculativeBackend::None &&
-                          q4_dflash.speculative.backend == ninfer::SpeculativeBackend::DFlash &&
-                          q4_dflash.speculative.draft_tokens == 7 && !q4_dflash.speculative.adaptive_draft &&
-                          q4_dflash.speculative.proposal_head == ninfer::ProposalHead::Full &&
-                          q4_k0.speculative.backend == ninfer::SpeculativeBackend::DFlash &&
-                          q4_k0.speculative.draft_tokens == 0 && q4_k0.qwen4.speculation_log == "rounds.jsonl",
-                      "Qwen4 selective fixed DFlash startup options changed");
-    for (const char* flag : {"--adaptive-draft", "--lm-head-draft"}) {
+    const auto q4 = [=](bool companion, std::initializer_list<std::string> flags) {
+        std::vector<std::string> args{"ninfer", "model.ninfer", "--prompt", "hi"};
+        args.insert(args.end(), flags);
+        return parse(std::move(args), qwen4, companion).speculative;
+    };
+    const auto q4_auto = q4(true, {});
+    failures += check(q4(false, {}).backend == ninfer::SpeculativeBackend::None &&
+                          q4(true, {"--spec", "none"}).backend == ninfer::SpeculativeBackend::None &&
+                          q4_auto.backend == ninfer::SpeculativeBackend::DFlash &&
+                          q4_auto.draft_tokens == 7 && q4_auto.adaptive_draft &&
+                          q4_auto.proposal_head == ninfer::ProposalHead::Full &&
+                          q4(false, {"--spec", "dflash"}).adaptive_draft,
+                      "Qwen4 default should enable adaptive full-head DFlash only with a companion");
+    const auto q4_k0 = q4(true, {"--spec", "dflash", "--draft-tokens", "0"});
+    const auto q4_ceiling = q4(true, {"--draft-tokens", "3", "--adaptive-draft"});
+    failures += check(q4_k0.backend == ninfer::SpeculativeBackend::DFlash &&
+                          q4_k0.draft_tokens == 0 && !q4_k0.adaptive_draft &&
+                          !q4(true, {"--no-adaptive-draft"}).adaptive_draft &&
+                          q4_ceiling.draft_tokens == 3 && q4_ceiling.adaptive_draft,
+                      "Qwen4 fixed K0, fixed default width or explicit adaptive ceiling was lost");
+    for (const auto flags : {std::initializer_list<std::string>{"--draft-tokens", "0", "--adaptive-draft"},
+                            {"--dflash-verify-width", "8"}, {"--lm-head-draft"}, {"--spec", "mtp"}}) {
         bool rejected = false;
-        try { (void)parse({"ninfer", "model.ninfer", "--prompt", "hi", "--spec", "dflash", flag}, qwen4); }
+        try { (void)q4(true, flags); }
         catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "Qwen4 accepted an unsupported DFlash route");
     }

@@ -32,7 +32,7 @@ bool invalid_token(int id) { return id < 0 || id >= kTokenDomain; }
 Forward::Forward(const ModelView& model, const ResidentExperts& experts, State& state,
                  PleRowFeeder& feeder, int max_chunk, ops::MoeActivationProfile profile,
                  ops::QsaSelectBudget select_budget, ForwardLayout layout, std::optional<int> draft_tokens,
-                 bool capture_proposal_q, bool calibrate)
+                 bool capture_proposal_q, bool calibrate, bool adaptive_draft)
     : model_(model), experts_(experts), state_(state), feeder_(feeder), stream_(state.stream_),
       max_chunk_(max_chunk), profile_(profile), select_budget_(select_budget), layout_(layout),
       backing_(layout_.bytes), work_(layout_.scratch.bind(storage())),
@@ -42,7 +42,8 @@ Forward::Forward(const ModelView& model, const ResidentExperts& experts, State& 
       decode_ple_rows_(state.lanes_ * kNgramTokenBytes), uploads_(max_chunk) {
     if (draft_tokens) {
         spec_ = std::make_unique<Speculation>(model_, state.lanes_, state.context_, max_chunk_,
-                                              *draft_tokens + 1, stream_, capture_proposal_q, calibrate);
+                                              *draft_tokens + 1, stream_, capture_proposal_q,
+                                              calibrate, adaptive_draft);
     }
     for (int layer = 0; layer < kLayers; ++layer) {
         model_.layers.at(static_cast<std::size_t>(layer)).experts.expert_table =
@@ -136,7 +137,7 @@ void Forward::run_chunk(int lane, std::span<const std::int32_t> tokens, const Pr
         const auto staged = ops::staged_embedding(stage, model_.embedding, embedding);
         auto c = chunk(t, 1, lane);
         c.writes_possible = &writes_possible;
-        const int tap_count = spec_ && spec_->width > 1 && targets.empty() ? std::min(t, kDflashWindow) : 0;
+        const int tap_count = spec_ && spec_->drafter && targets.empty() ? std::min(t, kDflashWindow) : 0;
         if (tap_count) {
             if (member.draft_pending) throw std::logic_error("Qwen4 prefill cannot overwrite pending DFlash taps");
             c.taps = spec_->feature_panel(tap_count);
@@ -243,7 +244,10 @@ void Forward::capture_decode_graphs() {
 
 void Forward::clear_decode_graphs() {
     drain_or_abort(stream_);
-    if (spec_) spec_->graphs.clear();
+    if (spec_) {
+        for (auto& arm : spec_->graphs) arm.clear();
+        for (auto& width : spec_->context_graphs) width.clear();
+    }
     decode_graphs_.clear();
 }
 
@@ -404,7 +408,7 @@ void Forward::gdn_mixer(int layer, Chunk& c) {
     const auto slots = state_slots(c.rows);
     GdnReplayRecordLayer record;
     if (c.valid.data) {
-        record = spec_->records.layer(static_cast<int>(index), c.rows);
+        record = spec_->record_bank(c.width).layer(static_cast<int>(index), c.rows);
         auto q = s.q.view({kGdnKeyDim, c.width, c.rows});
         auto k = s.k.view({kGdnKeyDim, c.width, c.rows});
         auto v = s.v.view({kGdnValueDim, c.width, c.rows});

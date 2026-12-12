@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/device.h"
 #include "runtime/contract/types.h"
 #include "targets/qwen4/impl/runtime/forward.h"
 #include "targets/qwen4/impl/runtime/resident_experts.h"
@@ -19,6 +20,7 @@ struct ProgramOptions {
     std::uint64_t ngram_ram_bytes = 0;
     bool sampler_enabled = true;
     std::optional<int> draft_tokens; // null: ordinary; zero: transactional DFlash K0
+    bool adaptive_draft = false;
     std::optional<float> draft_temperature;
     std::filesystem::path speculation_log;
     // Reservation selectors for S13.
@@ -80,8 +82,10 @@ public:
     [[nodiscard]] DecodeResult decode(std::span<const DecodeRow> rows,
                                       const DecodeEpilogue& epilogue = {});
     [[nodiscard]] DecodeResult decode_eager_diagnostic(std::span<const DecodeRow> rows);
-    [[nodiscard]] SpecResult speculate(std::span<const SpecRow> rows) { return forward_.speculate(rows); }
-    void resolve_speculation(std::span<const std::uint32_t> counts) { forward_.resolve_speculation(counts); }
+    [[nodiscard]] SpecResult speculate(std::span<const SpecRow> rows,
+        runtime::AdaptiveTimingSample timing_sample = runtime::AdaptiveTimingSample::Clean,
+        DraftCandidates* trace = nullptr);
+    void resolve_speculation(std::span<const std::uint32_t> counts);
 
 private:
     friend class ProgramParityAccess;
@@ -97,6 +101,19 @@ private:
     PleRowFeeder feeder_;
     State state_;
     Forward forward_; // destroyed before every captured operand
+    std::optional<DeviceEventTimer> round_timer_;
+    const int draft_ceiling_;
+    const bool adaptive_draft_;
+    runtime::AdaptiveHopRates draft_rates_{};
+    runtime::AdaptiveRoundTimeModel draft_time_{};
+    std::array<runtime::AdaptiveDraftState, kMaxLanes> draft_evidence_{};
+    struct PendingDraft {
+        SpecResult packet;
+        std::array<runtime::AdaptiveDraftState*, kMaxLanes> states;
+        std::uint32_t context;
+        runtime::AdaptiveTimingSample timing_sample;
+    };
+    std::optional<PendingDraft> pending_draft_;
 };
 
 } // namespace ninfer::targets::qwen4

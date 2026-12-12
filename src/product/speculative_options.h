@@ -62,16 +62,21 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
     throw std::invalid_argument("invalid speculative backend");
 }
 
-// Qwen4 remains off unless explicitly enabled; only the full head and fixed K are admitted.
-inline void resolve_qwen4_speculative_options(SpeculativeOptions& options, bool backend_explicit,
-                                              bool draft_tokens_explicit, bool adaptive_explicit,
-                                              bool head_explicit) {
-    if (!backend_explicit) options.backend = SpeculativeBackend::None;
+// Product-only auto selection; direct EngineOptions continue to select the backend explicitly.
+inline void resolve_qwen4_speculative_options(SpeculativeOptions& options, bool companion_present,
+                                              bool backend_explicit, bool draft_tokens_explicit,
+                                              bool adaptive_explicit, bool head_explicit) {
+    if (!backend_explicit) {
+        options.backend = companion_present ? SpeculativeBackend::DFlash : SpeculativeBackend::None;
+    }
     if (options.backend == SpeculativeBackend::DFlash) {
         if (!draft_tokens_explicit) options.draft_tokens = kMaximumDFlashDraftTokens;
-        if (options.draft_tokens > kMaximumDFlashDraftTokens || options.adaptive_draft ||
+        if (!adaptive_explicit) options.adaptive_draft = !draft_tokens_explicit;
+        if (options.draft_tokens > kMaximumDFlashDraftTokens ||
+            (options.adaptive_draft && options.draft_tokens == 0) ||
             (head_explicit && options.proposal_head != ProposalHead::Full) || options.dflash_verify_width) {
-            throw std::invalid_argument("Qwen4 DFlash requires fixed --draft-tokens 0..7 and the full head");
+            throw std::invalid_argument("Qwen4 DFlash requires the full head and fixed K in [0,7] "
+                                        "or adaptive ceiling in [1,7]; verify width is not configurable");
         }
         options.proposal_head = ProposalHead::Full;
         return;

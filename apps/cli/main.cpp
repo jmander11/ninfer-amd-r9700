@@ -240,7 +240,8 @@ void print_load_summary(const ninfer::LoadSummary& load, double wall_seconds) {
 void print_generation_summary(const ninfer::GenerationResult& result,
                               const ninfer::ResolvedSamplingParameters& sampling,
                               const ninfer::MemorySummary& memory,
-                              const ninfer::RuntimeStats& stats, ninfer::KvCacheFormat codec) {
+                              const ninfer::RuntimeStats& stats, ninfer::KvCacheFormat codec,
+                              bool qwen4) {
     print_stage("prepare", "render/preprocess", result.timings.prepare_seconds);
     print_stage("generate", "vision", result.timings.vision_seconds);
     print_stage("generate", "text prefill", result.timings.prefill_seconds);
@@ -377,6 +378,14 @@ void print_generation_summary(const ninfer::GenerationResult& result,
         const std::string backend =
             speculative.backend == ninfer::SpeculativeBackend::DFlash ? "dflash" : "mtp";
         print_metric(backend + " draft window", std::to_string(speculative.draft_window));
+        if (qwen4) {
+            std::ostringstream histogram;
+            for (std::size_t k = 0; k < speculative.rounds_per_draft.size(); ++k) {
+                if (k) histogram << ',';
+                histogram << speculative.rounds_per_draft[k];
+            }
+            print_metric("dflash K0..N row-rounds", histogram.str());
+        }
         if (speculative.p_less_draft_temperature > 0.0F) {
             print_metric(backend + " p-less draft temperature",
                          std::to_string(speculative.p_less_draft_temperature));
@@ -415,7 +424,9 @@ int main(int argc, char** argv) {
             startup.emplace(argv[1]);
         }
         const ninfer::cli::Options cli = ninfer::cli::parse_options(
-            argc, argv, startup ? startup->kind() : ninfer::targets::TargetKind::Qwen3_8_27B);
+            argc, argv, startup ? startup->kind() : ninfer::targets::TargetKind::Qwen3_8_27B,
+            startup && startup->has_qwen4_dflash_companion());
+        const bool qwen4 = startup && startup->kind() == ninfer::targets::TargetKind::Qwen4_35B_A3B;
         if (cli.help_requested) {
             std::cout << ninfer::cli::usage_text(argv[0]);
             return 0;
@@ -527,7 +538,7 @@ int main(int argc, char** argv) {
             std::cerr << '\n';
         }
         print_generation_summary(result, sampling, engine.memory_summary(), engine.runtime_stats(),
-                                 engine.options().kv_cache_format);
+                                 engine.options().kv_cache_format, qwen4);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';

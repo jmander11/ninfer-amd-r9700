@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check fixed-K token panels, accepted-prefix state and the packed verifier's numerical floor."""
+"""Check DFlash greedy panels, accepted-prefix state and the packed verifier's numerical floor."""
 
 import argparse
 from pathlib import Path
@@ -13,7 +13,7 @@ def tokens(path):
             for x in lines if x and x[0] in ("tokens", "masked")}
 
 
-def exact(root):
+def exact(root, adaptive=False):
     for c in (1, 4):
         baseline = root / f"exact-c{c}-k-1.log"
         expected = tokens(baseline)
@@ -29,14 +29,17 @@ def exact(root):
                 if key[0] == "tokens" else len(values) for key, values in expected.items()}
         if min(cuts.values()) < 5:
             raise ValueError(f"insufficient qualified tokens at C{c}: {cuts}")
-        for k in range(8):
+        for k in ("adaptive",) if adaptive else range(8):
             got = tokens(root / f"exact-c{c}-k{k}.log")
             bad = [key for key in expected if key not in got or len(expected[key]) != len(got[key]) or
                    expected[key][:cuts[key] if k else None] != got[key][:cuts[key] if k else None]]
             if bad or got.keys() != expected.keys():
                 raise ValueError(f"C{c} K{k} exact greedy mismatch: {bad}")
-        print(f"C{c}: K0 matched all {sum(map(len, expected.values()))} tokens; "
-              f"K1–7 matched all {sum(cuts.values())} qualified greedy/masked tokens per width")
+        if adaptive:
+            print(f"C{c}: adaptive matched all {sum(cuts.values())} qualified greedy/masked tokens")
+        else:
+            print(f"C{c}: K0 matched all {sum(map(len, expected.values()))} tokens; "
+                  f"K1–7 matched all {sum(cuts.values())} qualified greedy/masked tokens per width")
 
 
 def bf16(raw):
@@ -119,9 +122,12 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--fold-only", action="store_true")
     mode.add_argument("--verify-floor", action="store_true")
+    mode.add_argument("--adaptive-exact", action="store_true")
     args = parser.parse_args()
     if args.verify_floor:
         verify_floor(args.evidence / "verify")
+    elif args.adaptive_exact:
+        exact(args.evidence, adaptive=True)
     else:
         fold(args.evidence / "fold")
         if not args.fold_only:

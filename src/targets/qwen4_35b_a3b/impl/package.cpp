@@ -23,6 +23,7 @@ qwen4::ProgramOptions program_options(const EngineOptions& o) {
     p.headroom_bytes = o.kv_capacity.automatic_headroom_bytes;
     if (o.speculative.backend == SpeculativeBackend::DFlash) {
         p.draft_tokens = static_cast<int>(o.speculative.draft_tokens);
+        p.adaptive_draft = o.speculative.adaptive_draft;
         p.draft_temperature = o.speculative.dflash_p_less_draft_temperature;
         p.speculation_log = o.qwen4.speculation_log;
     }
@@ -46,8 +47,9 @@ void Package::validate_options(const EngineOptions& o) {
     if ((!dflash && (spec.backend != SpeculativeBackend::None || spec.draft_tokens ||
                      spec.dflash_p_less_draft_temperature || !o.qwen4.speculation_log.empty())) ||
         spec.draft_tokens > qwen4::kDflashMaxK || spec.proposal_head != ProposalHead::Full ||
-        spec.dflash_verify_width != 0 || spec.adaptive_draft) {
-        throw std::invalid_argument("Qwen4 supports --spec none or fixed --spec dflash with K in [0,7] and the full head");
+        spec.dflash_verify_width != 0 || (spec.adaptive_draft && spec.draft_tokens == 0)) {
+        throw std::invalid_argument("Qwen4 supports --spec none or full-head DFlash with fixed K in [0,7] "
+                                    "or adaptive ceiling in [1,7]");
     }
     if (spec.dflash_p_less_draft_temperature &&
         (!std::isfinite(*spec.dflash_p_less_draft_temperature) ||

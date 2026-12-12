@@ -1084,7 +1084,7 @@ The R9700 product takes DFlash/DFlash2 as the preferred speculative path, whose 
 
 All requests of the same Engine use the same backend. The Scheduler still submits only one `DecodeRound(all decode-ready requests)`.
 
-Without adaptive drafting, the proposal window is startup-fixed and only that K is planned and captured. Startup-enabled adaptive drafting preplans the bounded supported K set (DFlash {3..N} for `--draft-tokens N>=5`, MTP {3,4,5}), with separate K-specific graph definitions and accounted memory. At each round boundary one K is selected for the whole compact batch.
+For Qwen3, without adaptive drafting the proposal window is startup-fixed and only that K is planned and captured. Startup-enabled adaptive drafting preplans the bounded supported K set (DFlash {3..N} for `--draft-tokens N>=5`, MTP {3,4,5}), with separate K-specific graph definitions and accounted memory. At each round boundary one K is selected for the whole compact batch.
 
 Each row's remaining output/context budget constrains its logical proposals and publication, not necessarily DFlash's physical captured K. Qwen3 adaptive DFlash can choose a larger padded K only when its cost has been measured at the current concurrency and its full physical width fits every row's remaining context. K3 remains eligible; no new graph or storage is created. Existing masked fallback remains at the context boundary.
 
@@ -1092,7 +1092,7 @@ The policy uses observed conditional acceptance and measured round time at concu
 
 DFlash selects at the actual round boundary after publication establishes the compact batch. Expected yield is clipped to each row's logical extent (including one guaranteed target output for a zero-draft active row), while timing and K histograms describe the physical route. Hop acceptance is observed only for actual proposals. MTP retains its existing budget-clamped policy. These are functional scheduling semantics, not a claim that adaptive K beats a physically qualified fixed policy on a particular artifact.
 
-R9700 DFlash is chain-only, K<=7, W=K+1<=8 including the target anchor; no packed-tree or two-block product schedule is exposed. Production runs adaptive K{3..7}: 7-8-row / 32-token drafter and GDN routes plus two-tile small-T FP8 target Linears keep C1..C4 rounds off the prefill GEMM (2026-09-28, `docs/performance.md`); fixed-budget W8 root-sibling/best-first trees remain rejected. The DFlash companion also does not automatically inherit the fixed Q4 recipe: it independently compares canonical Q4G64, source-MSE Q4G64, and source-MSE W8G32 from the real BF16 DFlash2 checkpoint, and adds row-scaled E4M3 only when physical small-width speed and quality both support it. Every recipe keeps the BF16 selector codebooks and private BF16 state.
+R9700 DFlash is chain-only, K<=7, W=K+1<=8 including the target anchor; no packed-tree or two-block product schedule is exposed. Qwen3.8-27B production runs adaptive K{3..7}: 7-8-row / 32-token drafter and GDN routes plus two-tile small-T FP8 target Linears keep C1..C4 rounds off the prefill GEMM (2026-09-28, `docs/performance.md`); fixed-budget W8 root-sibling/best-first trees remain rejected. The DFlash companion also does not automatically inherit the fixed Q4 recipe: it independently compares canonical Q4G64, source-MSE Q4G64, and source-MSE W8G32 from the real BF16 DFlash2 checkpoint, and adds row-scaled E4M3 only when physical small-width speed and quality both support it. Every recipe keeps the BF16 selector codebooks and private BF16 state.
 
 Internally this round executes:
 
@@ -1104,10 +1104,29 @@ all pending request anchors
   -> per-request state commit
 ```
 
-Qwen4 fixed DFlash uses the same Engine preview/resolve/publication boundary without mixed
-prefill/decode. For the startup K and exact compact B, graph A appends previously committed
-next-mixer features to the private causal BF16 ring, proposes one chain per lane, hands the
-packed verification IDs to the SSD PLE feeder and runs the target prefix before PLE. Graph B
+Qwen4 DFlash uses the same Engine preview/resolve/publication boundary without mixed
+prefill/decode. It uploads graphs for every exact compact B and adaptive arm K0 through the
+startup ceiling, sharing the widest arm's device backing. Fixed mode uploads its configured
+arm and K0 for root-only rounds. One physical K applies to the whole batch. The picker excludes
+widths beyond the largest funded row, then scores the sum of per-row expected published tokens
+(including each root and respecting each row's cap) per predicted device replay second. The
+replay interval spans the prior committed-tap append through target verification and selection,
+including the PLE handoff; it excludes Engine resolution. The existing result fence settles the
+event without another wait. Timing is fitted at the original B, K and maximum committed context.
+KV-copy overlap is ineligible; current Qwen4 does not admit KV tiers. Startup brackets with K1
+and the ceiling. Unknown arm costs can borrow from the width fit at the same or nearest B.
+There is no switch penalty or minimum K.
+
+Request-local evidence resets on a new request or law change. It ages on a completed K0 walk,
+learns only from verifier walks that survive matcher licensing and Engine publication, and does
+not learn from cancellation or truncation. Expected yield sums conditional hop survival over the
+funded extent. The law-wide hazard pool learns only from eligible full-width rows on randomized,
+content-neutral probes. The Qwen3.8-27B picker is separate.
+
+Before graph A, a small append graph writes previously committed next-mixer features to the
+private causal BF16 ring. Its width is the largest committed pending prefix in this batch, not
+the selected K or startup ceiling. Graph A proposes one chain per lane for K>0, hands packed
+verification IDs to the SSD PLE feeder and runs the target prefix before PLE. Graph B
 uses the gathered PLE rows. Unmasked rounds include selection in graph B; masked rounds launch
 verification first and walk output hypotheses on the CPU using the same ID handoff. A separate
 selection graph runs after the target head and the stream-ordered mask updates. Only distinct
@@ -1119,7 +1138,8 @@ just the chosen walk and never the physical padding.
 Only funded columns can write provisional QSA, GDN records, or PLE snapshots. Resolution folds
 GDN, selects the PLE history, retains the accepted target taps and logits, and advances the
 shared QSA/PLE frontiers before Engine publication. Zero commits leave the previous continuation
-unchanged; Qwen4 K0 takes this same transaction without a proposal. A cold generation recovery
+unchanged; K0 takes this same transaction without a proposal and still carries committed taps
+forward when the Engine has a drafter. A cold generation recovery
 preserves speculative work statistics across attempts, even though it rebuilds the lane.
 
 MTP advances proposal positions autoregressively, and each position executes as a batch over all active requests. DFlash produces the proposal block through one batched block forward. The difference between the two belongs to the target's decode schedule and does not change slots, admission, or active-batch formation.

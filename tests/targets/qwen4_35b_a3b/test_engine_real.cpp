@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <numeric>
 #include <ranges>
 #include <stdexcept>
 #include <utility>
@@ -589,7 +590,7 @@ void mask_overlap_perf(Engine& engine, std::uint32_t lanes, int k) {
 }
 
 void fixed_dflash(Engine& engine, const std::filesystem::path& root, std::uint32_t lanes,
-                  int k, bool performance) {
+                  int k, bool performance, bool adaptive = false) {
     for (const char* name : {"prose", "code", "chat"}) {
         auto ids = read_panel<TokenId>(root / "input" / (std::string(name) + ".i32"));
         ids.resize(128);
@@ -630,6 +631,10 @@ void fixed_dflash(Engine& engine, const std::filesystem::path& root, std::uint32
                 check(r.speculative.draft_window == static_cast<std::uint32_t>(k) &&
                     r.speculative.accepted_tokens <= r.speculative.drafted_tokens,
                     "fixed-DFlash statistics do not describe the published chain");
+                if (!adaptive) {
+                    for (int arm = 1; arm < k; ++arm)
+                        check(r.speculative.rounds_per_draft[arm] == 0, "fixed width unexpectedly changed");
+                }
             }
             accepted += r.speculative.accepted_tokens;
             drafted += r.speculative.drafted_tokens;
@@ -676,13 +681,77 @@ void fixed_dflash(Engine& engine, const std::filesystem::path& root, std::uint32
         std::cout << '\n';
     }
 }
+void lanes_bench(Engine& engine, const std::filesystem::path& root, std::uint32_t lanes,
+                 std::string_view arm, std::uint64_t seed, bool trace = false) {
+    constexpr std::uint32_t prefix = 256, outputs = 256;
+    const auto memory = engine.memory_summary();
+    check(memory.mapped_host_expert_bytes == 0, "lanes-bench requires fully resident experts");
+    std::cout << "graphs_bytes=" << memory.device_graph_observed_bytes << "\n";
+    const auto warm_ids = read_panel<TokenId>(root / "input/prose.i32");
+    (void)engine.generate(engine.prepare_tokens({warm_ids.begin(), warm_ids.begin() + prefix}), request(1));
+    for (const std::string_view panel : {"prose", "code", "chat"}) {
+        const auto ids = read_panel<TokenId>(root / "input" / (std::string(panel) + ".i32"));
+        for (const bool greedy : {true, false}) {
+            auto opts = request(outputs, greedy);
+            opts.output.raw = true;
+            opts.stop.include_model_defaults = false;
+            if (!greedy) {
+                opts.execution.sampling.p_less = true;
+                opts.execution.sampling.temperature = 1.5F;
+            }
+            const auto before = engine.runtime_stats();
+            std::vector<GenerationHandle> handles;
+            for (std::uint32_t row = 0; row < lanes; ++row) {
+                opts.execution.sampling.seed = seed + row;
+                const auto begin = ids.begin() + 16 * row;
+                handles.push_back(engine.submit(engine.prepare_tokens({begin, begin + prefix}),
+                                                opts, OutputDelivery::TerminalOnly));
+            }
+            double seconds = 0;
+            std::array<std::uint64_t, 8> hist{};
+            std::uint64_t accepted = 0, drafted = 0;
+            for (std::size_t row = 0; row < handles.size(); ++row) {
+                const auto result = handles[row].wait();
+                check(result.generated_token_ids.size() == outputs, "lanes-bench output extent mismatch");
+                if (trace) {
+                    std::cout << "trace-tokens " << panel << ' ' << (greedy ? "greedy" : "pless") << ' ' << row;
+                    for (auto token : result.generated_token_ids) std::cout << ' ' << token;
+                    std::cout << '\n';
+                }
+                check(result.speculative.enabled == (arm != "-1"), "lanes-bench backend mismatch");
+                seconds = std::max(seconds, result.timings.decode_seconds);
+                accepted += result.speculative.accepted_tokens;
+                drafted += result.speculative.drafted_tokens;
+                for (std::size_t k = 0; k < result.speculative.rounds_per_draft.size(); ++k)
+                    hist[k] += result.speculative.rounds_per_draft[k];
+            }
+            const auto after = engine.runtime_stats();
+            const auto rounds = after.decode_rounds - before.decode_rounds;
+            const auto rows = after.decode_row_rounds - before.decode_row_rounds;
+            const auto tokens = after.committed_decode_tokens - before.committed_decode_tokens;
+            check(tokens == lanes * (outputs - 1), "lanes-bench publication counter mismatch");
+            if (arm != "-1") {
+                check(std::accumulate(hist.begin(), hist.end(), std::uint64_t{0}) == rows &&
+                      accepted + rows == tokens && accepted <= drafted,
+                      "lanes-bench speculative stats disagree with the published batch");
+            }
+            std::cout << "bench " << panel << ' ' << (greedy ? "greedy" : "pless")
+                      << " C=" << lanes << " arm=" << arm << " seed=" << seed
+                      << " decode_tok/s=" << tokens / seconds << " mean_width=" << double(rows) / rounds
+                      << " accepted=" << accepted << " drafted=" << drafted << " K_hist=";
+            for (std::size_t k = 0; k < hist.size(); ++k) std::cout << (k ? "," : "") << hist[k];
+            std::cout << std::endl;
+        }
+    }
+}
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 4 || argc > 7) {
+    if (argc < 4 || argc > 9) {
         std::cerr << "usage: ninfer_qwen4_engine_real_test MODEL TABLE S8A_DIR "
                      "[--tq|--retry-twice|--retry-dflash TRACE.jsonl|--dflash-acceptance|--foreign MODEL27B|--bench-c1|--bench-c4|--bench-c12|\n"
-                     " --fixed-greedy C K|--fixed-perf C K|--mask-overlap-perf C K|--dflash-transaction] (K=-1: ordinary)\n";
+                     " --fixed-greedy C K|--fixed-perf C K|--mask-overlap-perf C K|--dflash-transaction|\n"
+                     " --adaptive-greedy C|--lanes-bench C ARM [SEED [TRACE.jsonl]]] (ARM=-1, 0..7 or adaptive)\n";
         return 2;
     }
     try {
@@ -698,6 +767,25 @@ int main(int argc, char** argv) {
             o.speculative = {.backend = SpeculativeBackend::DFlash, .draft_tokens = 7};
             Engine engine(o);
             dflash_transaction(engine, argv[3]);
+            return 0;
+        }
+        if (mode == "--lanes-bench" || mode == "--adaptive-greedy") {
+            const bool speed = mode == "--lanes-bench";
+            check(speed ? argc >= 7 : argc == 6, "expected C and optional benchmark controls");
+            const std::string_view arm = speed ? argv[6] : "adaptive";
+            const auto k = arm == "adaptive" ? 7 : std::stoi(std::string(arm));
+            check(k >= -1 && k <= 7, "invalid qualification arm");
+            o.max_concurrency = std::stoul(argv[5]);
+            o.max_context = speed ? 1024 : 768;
+            o.prefill_chunk = 256;
+            if (k >= 0) o.speculative = {.backend = SpeculativeBackend::DFlash,
+                                         .draft_tokens = static_cast<std::uint32_t>(k),
+                                         .adaptive_draft = arm == "adaptive"};
+            if (speed && argc == 9) o.qwen4.speculation_log = argv[8];
+            Engine engine(o);
+            if (speed) lanes_bench(engine, argv[3], o.max_concurrency, arm,
+                                   argc >= 8 ? std::stoull(argv[7]) : 1729, argc == 9);
+            else fixed_dflash(engine, argv[3], o.max_concurrency, k, false, true);
             return 0;
         }
         if (mode == "--fixed-greedy" || mode == "--fixed-perf" || mode == "--mask-overlap-perf") {

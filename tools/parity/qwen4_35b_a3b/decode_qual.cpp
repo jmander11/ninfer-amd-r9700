@@ -130,13 +130,15 @@ public:
         auto& f = p.forward_;
         return f.layout_.logits.bind(f.storage()).slice(1, 0, width * rows);
     }
-    static void append_control_taps(Program& p, int source_column, int lane, int first, int count) {
+    static Tensor verify_taps(Program& p, int column, int count) {
+        auto& s = *p.forward_.spec_;
+        return s.layout.taps.bind(s.storage()).slice(1, column, count).view({kDflashFeatures, count, 1});
+    }
+    static void append_control_taps(Program& p, Tensor features, int lane, int first) {
         auto& f = p.forward_;
         auto& s = *f.spec_;
-        // Read the committed input columns directly from the verify tap panel. Bypass both
-        // the pending-tap save/compaction and its position/lane ingress construction.
-        const auto features = s.layout.taps.bind(s.storage()).slice(1, source_column, count)
-                                  .view({kDflashFeatures, count, 1});
+        // Bypass the pending-tap save/compaction and its position/lane ingress.
+        const int count = features.ne[1];
         std::array<int, kDflashWidth> host_pos{};
         std::iota(host_pos.begin(), host_pos.end(), first);
         DeviceArena operands(768);
@@ -726,6 +728,9 @@ void ring_wrap(q::Program& program, hipStream_t stream, const fs::path& root) {
     constexpr std::array<std::uint32_t, 2> discard_next{};
     std::array<std::uint32_t, 4> partial{};
     std::array<int, 4> next{};
+    ninfer::DeviceArena saved(3 * q::kDflashFeatures * sizeof(std::uint16_t));
+    const std::array mirror_taps{saved.alloc(ninfer::DType::BF16, {q::kDflashFeatures, 1, 1}),
+                                 saved.alloc(ninfer::DType::BF16, {q::kDflashFeatures, 2, 1})};
     for (int step = 0; step != 32; ++step) {
         std::array<q::SpecRow, 4> rows{};
         for (int lane = 0; lane < 4; ++lane) rows[lane] = {lane, tail_argmax(program.tail(lane), stream), w, {}};
@@ -738,9 +743,11 @@ void ring_wrap(q::Program& program, hipStream_t stream, const fs::path& root) {
             partial = {1, 2, 1, 2};
             for (int row = 0; row < 4; ++row) next[row] = attempt.tokens[row * w + partial[row] - 1];
             require(next[0] == next[2] && next[1] == next[3], "ring wrap mirror anchors disagreed");
-            for (int row : {2, 3}) Access::append_control_taps(program, row * w, row, program.position(row), partial[row]);
+            for (int row : {2, 3}) {
+                const auto tap = Access::verify_taps(program, row * w, partial[row]);
+                HIP_CHECK(hipMemcpyAsync(mirror_taps[row - 2].data, tap.data, tap.bytes(), hipMemcpyDeviceToDevice, stream));
+            }
             program.resolve_speculation(partial);
-            for (int row : {2, 3}) Access::set_pending_taps(program, row, 0);
             break;
         }
         program.resolve_speculation(discard);
@@ -751,48 +758,62 @@ void ring_wrap(q::Program& program, hipStream_t stream, const fs::path& root) {
     }
     require(partial[0] != 0, "ring wrap fixture found no unequal strict accepted prefixes");
     const ninfer::ops::SamplingConfig sampling{.temperature = 1.0F, .p_less = 1, .draft_temperature = 0.7F, .seed = 1729};
-    const std::array actual_rows{q::SpecRow{1, next[1], w, sampling}, q::SpecRow{0, next[0], w, sampling}};
-    // A stale ring uses the exact same anchor and frontier. Show that skipping the
-    // append would actually change this test's observable selector probabilities.
-    for (int row : {0, 1}) Access::set_pending_taps(program, row, 0);
-    const auto stale = program.speculate(actual_rows);
+    // Run the negative control only on the mirror, leaving the actual lanes' next
+    // round after K7 to be K0. Its exact anchors/frontiers are shared by both probes.
+    const std::array controls{q::SpecRow{3, next[3], w, sampling}, q::SpecRow{2, next[2], w, sampling}};
+    for (int lane : {2, 3}) Access::set_pending_taps(program, lane, 0);
+    const auto stale = program.speculate(controls);
     const std::vector stale_q(stale.proposal_q.begin(), stale.proposal_q.end());
     program.resolve_speculation(discard_next);
-    for (int row : {0, 1}) Access::set_pending_taps(program, row, partial[row]);
-    const auto actual = program.speculate(actual_rows);
-    require(std::ranges::all_of(actual.extents, [](int n) { return n == w - 1; }), "ring test needs positive extents");
-    const std::vector actual_ids(actual.verified_inputs.begin(), actual.verified_inputs.end());
-    const std::vector actual_q(actual.proposal_q.begin(), actual.proposal_q.end());
-    const auto q_stride = actual_q.size() / 2;
-    require(q_stride == (w - 1) * 16 && !std::ranges::equal(std::span(actual_q).first(q_stride),
-            std::span(actual_q).last(q_stride)), "ring histories did not generate distinct proposals");
+    for (int lane : {2, 3})
+        Access::append_control_taps(program, mirror_taps[lane - 2], lane, program.position(lane) - partial[lane]);
+    const auto control = program.speculate(controls);
+    const auto q_stride = control.proposal_q.size() / 2;
+    require(q_stride == (w - 1) * 16, "ring control needs positive extents");
     float stale_delta = std::numeric_limits<float>::infinity();
     for (int row = 0; row < 2; ++row) {
         float row_delta = 0;
         for (std::size_t j = 0; j < q_stride; ++j)
-            row_delta = std::max(row_delta, std::abs(actual_q[row * q_stride + j] - stale_q[row * q_stride + j]));
+            row_delta = std::max(row_delta, std::abs(control.proposal_q[row * q_stride + j] - stale_q[row * q_stride + j]));
         stale_delta = std::min(stale_delta, row_delta);
     }
     require(stale_delta > 1e-5F, "ring wrap fixture is insensitive to an omitted append");
     program.resolve_speculation(discard_next);
-    const std::array controls{q::SpecRow{2, next[2], w, sampling}, q::SpecRow{3, next[3], w, sampling}};
-    const auto control = program.speculate(controls);
-    require(std::ranges::all_of(control.extents, [](int n) { return n == w - 1; }), "ring control needs positive extents");
-    float max_delta = 0;
-    for (int i = 0; i < 2; ++i) {
-        require(std::ranges::equal(std::span(actual_ids).subspan((1 - i) * w, w),
-                control.verified_inputs.subspan(i * w, w)), "committed ring proposal IDs differ from direct append");
-        for (std::size_t j = 0; j < q_stride; ++j)
-            max_delta = std::max(max_delta, std::abs(actual_q[(1 - i) * q_stride + j] - control.proposal_q[i * q_stride + j]));
+
+    // K0 must consume both unequal prefixes and save its own tap. The actual lanes
+    // enter out of lane order, so compact rows cannot stand in for lane-owned taps.
+    const std::array roots{q::SpecRow{1, next[1], 1, sampling}, q::SpecRow{0, next[0], 1, sampling},
+                           q::SpecRow{3, next[3], 1, sampling}, q::SpecRow{2, next[2], 1, sampling}};
+    const auto root_only = program.speculate(roots);
+    require(root_only.width == 1 && root_only.tokens[0] == root_only.tokens[2] &&
+            root_only.tokens[1] == root_only.tokens[3], "K0 mirror transition diverged");
+    const std::array<int, 4> after_root{root_only.tokens[0], root_only.tokens[1],
+                                       root_only.tokens[2], root_only.tokens[3]};
+    require(root_only.append_width == 2, "K0 did not enter with the unequal K7 commits pending");
+    for (int row : {2, 3}) {
+        const int lane = roots[row].lane;
+        Access::append_control_taps(program, Access::verify_taps(program, row, 1), lane, program.position(lane));
     }
-    require(max_delta < 1e-5F, "committed selector probabilities differ from direct ring append");
-    program.resolve_speculation(discard_next);
-    // The retry has no pending features left. Its previously committed ring must be unchanged.
-    const auto retry = program.speculate(actual_rows);
-    require(std::ranges::equal(retry.verified_inputs, actual_ids) && std::ranges::equal(retry.proposal_q, actual_q),
+    constexpr std::array<std::uint32_t, 4> commit_root{1, 1, 1, 1};
+    program.resolve_speculation(commit_root);
+    for (int lane : {2, 3}) Access::set_pending_taps(program, lane, 0);
+    const std::array reentry{q::SpecRow{1, after_root[0], w, sampling}, q::SpecRow{0, after_root[1], w, sampling},
+                             q::SpecRow{3, after_root[2], w, sampling}, q::SpecRow{2, after_root[3], w, sampling}};
+    const auto resumed = program.speculate(reentry);
+    require(resumed.width == w && std::ranges::equal(resumed.verified_inputs.first(2 * w),
+            resumed.verified_inputs.last(2 * w)), "K7 after K0 changed mirror proposal IDs");
+    float max_delta = 0;
+    for (std::size_t i = 0; i < 2 * q_stride; ++i)
+        max_delta = std::max(max_delta, std::abs(resumed.proposal_q[i] - resumed.proposal_q[i + 2 * q_stride]));
+    require(max_delta < 1e-5F, "K7 after K0 lost a committed tap");
+    const std::vector ids_after_root(resumed.verified_inputs.begin(), resumed.verified_inputs.end());
+    const std::vector q_after_root(resumed.proposal_q.begin(), resumed.proposal_q.end());
+    program.resolve_speculation(discard);
+    const auto retry = program.speculate(reentry);
+    require(std::ranges::equal(retry.verified_inputs, ids_after_root) && std::ranges::equal(retry.proposal_q, q_after_root),
             "discard changed the wrapped ring's positive-extent retry");
-    program.resolve_speculation(discard_next);
-    std::cout << "wrapped ring frontiers=" << program.position(0) << ',' << program.position(1)
+    program.resolve_speculation(discard);
+    std::cout << "wrapped ring K7->K0->K7 frontiers=" << program.position(0) << ',' << program.position(1)
               << " commits=1,2 extents=7,7 proposal_q_max_delta=" << max_delta
               << " stale_min_row_max_delta=" << stale_delta << '\n';
     for (int lane = 0; lane < 4; ++lane) program.close(lane);

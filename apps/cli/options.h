@@ -58,7 +58,8 @@ struct Options {
 };
 
 [[nodiscard]] Options parse_options(int argc, char** argv,
-                                    targets::TargetKind target = targets::TargetKind::Qwen3_8_27B);
+                                    targets::TargetKind target = targets::TargetKind::Qwen3_8_27B,
+                                    bool qwen4_companion_present = false);
 [[nodiscard]] std::string usage_text(const char* argv0);
 
 } // namespace ninfer::cli

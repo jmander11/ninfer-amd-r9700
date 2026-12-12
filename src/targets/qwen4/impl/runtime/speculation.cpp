@@ -15,6 +15,12 @@
 #include <numeric>
 
 namespace ninfer::targets::qwen4 {
+namespace {
+GdnReplayRecordLayout plan_records(LayoutBuilder& l, int width, int lanes) {
+    return plan_gdn_replay_records(l, {kGdnLayers, lanes, width, kGdnConvChannels,
+                                      kGdnKeyHeads, kGdnValueHeads, kGdnHeadDim, kGdnHeadDim});
+}
+} // namespace
 
 Forward::Speculation::Layout::Layout(int lanes, int width, int chunk) {
     LayoutBuilder l;
@@ -24,13 +30,14 @@ Forward::Speculation::Layout::Layout(int lanes, int width, int chunk) {
     const int t = lanes * width, k = width - 1, prefill = std::min(chunk, kDflashWindow);
     in = l.add(sizeof(Ingress), 256, "DFlash ingress");
     out = l.add(sizeof(Egress), 256, "DFlash egress");
-    const auto scratch = k ? ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(
-        kTokenDomain, k, k, 1, lanes) : ops::sampling_workspace_capacity_bytes(kTokenDomain, 1, lanes);
+    const auto scratch = std::max(ops::sampling_workspace_capacity_bytes(kTokenDomain, 1, lanes),
+        k ? ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(kTokenDomain, k, k, 1, lanes)
+          : std::size_t{0});
     work = l.add(scratch, 256, "DFlash acceptance workspace");
     if (k) {
         taps = tensor(DType::BF16, {kDflashFeatures, std::max(t, prefill)}, "DFlash next-mixer reads");
         saved_taps = tensor(DType::BF16, {kDflashFeatures, width, lanes}, "committed DFlash taps");
-        context_taps = tensor(DType::BF16, {kDflashFeatures, width, lanes}, "compact DFlash append");
+        context_taps = tensor(DType::BF16, {kDflashFeatures, t}, "compact DFlash append");
         prefill_positions = tensor(DType::I32, {prefill}, "DFlash prefill positions");
         prefill_count = tensor(DType::I32, {1}, "DFlash prefill count");
     }
@@ -40,24 +47,31 @@ Forward::Speculation::Layout::Layout(int lanes, int width, int chunk) {
     lengths = tensor(DType::I32, {lanes}, "DFlash acceptance lengths");
     anchors = tensor(DType::I32, {lanes}, "DFlash acceptance anchors");
     if (k) {
-        draft_ids = tensor(DType::I32, {k, lanes}, "DFlash draft IDs");
-        selector_ids = tensor(DType::I32, {Candidates, k, lanes}, "DFlash proposal support");
-        selector_q = tensor(DType::FP32, {Candidates, k, lanes}, "DFlash proposal probability");
+        draft_ids = tensor(DType::I32, {k * lanes}, "DFlash draft IDs");
+        selector_ids = tensor(DType::I32, {Candidates, k * lanes}, "DFlash proposal support");
+        selector_q = tensor(DType::FP32, {Candidates, k * lanes}, "DFlash proposal probability");
     }
-    records = plan_gdn_replay_records(l, {kGdnLayers, lanes, width, kGdnConvChannels,
-                                         kGdnKeyHeads, kGdnValueHeads, kGdnHeadDim, kGdnHeadDim});
+    LayoutBuilder bank;
+    (void)plan_records(bank, width, lanes);
+    records = l.add(bank.finish(256), 256, "DFlash GDN replay records");
     bytes = l.finish(256);
 }
 
 Forward::Speculation::Speculation(const ModelView& model, int lanes, int context, int chunk,
-                                  int w, hipStream_t stream, bool proposal_q, bool calibration)
-    : width(w), calibrate(calibration), layout(lanes, w, chunk), backing(layout.bytes),
-      work(layout.work.bind(storage())),
-      records(storage(), layout.records), host_in(sizeof(Ingress)), host_out(sizeof(Egress)),
+                                  int w, hipStream_t stream, bool proposal_q, bool calibration,
+                                  bool adaptive_draft)
+    : max_width(w), calibrate(calibration), adaptive(adaptive_draft), layout(lanes, w, chunk),
+      backing(layout.bytes), work(layout.work.bind(storage())),
+      host_in(sizeof(Ingress)), host_out(sizeof(Egress)),
       host_drafts(lanes * w * sizeof(int)), host_ple(lanes * w * kNgramTokenBytes),
       host_masks(layout.masks.region.bytes), host_selection(lanes * sizeof(ops::SamplingConfig)),
       prefill_positions((std::min(chunk, kDflashWindow) + 1) * sizeof(int)) {
     if (!model.dflash) throw std::invalid_argument("Qwen4 DFlash requires the complete companion");
+    for (int width = 1; width <= w; ++width) {
+        if (width != 1 && width != w && !adaptive) continue;
+        LayoutBuilder bank;
+        records[width - 1].emplace(layout.records.bind(storage()), plan_records(bank, width, lanes));
+    }
     if (w > 1) drafter.emplace(model, lanes, context, chunk, w, stream);
     if (proposal_q && w > 1) host_q.emplace(layout.selector_q.region.bytes);
     std::construct_at(static_cast<Ingress*>(host_in.data()));
@@ -68,7 +82,8 @@ Forward::Speculation::Speculation(const ModelView& model, int lanes, int context
 }
 
 Forward::Speculation::~Speculation() {
-    graphs.clear();
+    for (auto& arm : graphs) arm.clear();
+    for (auto& width : context_graphs) width.clear();
     (void)hipEventDestroy(ids_ready);
 }
 
@@ -103,24 +118,19 @@ void Forward::append_prefill_taps(int first, int count) {
     s.drafter->append(s.feature_panel(count).view({kDflashFeatures, count, 1}), pos, n, state_slots(1));
 }
 
-void Forward::enqueue_proposal(int b) {
+void Forward::enqueue_proposal(int w, int b) {
     using S = Speculation;
     auto& s = *spec_;
-    const int w = s.width, k = w - 1;
-    HIP_CHECK(hipMemcpyAsync(s.layout.in.bind(s.storage()).data, s.host_in.data(), sizeof(S::Ingress),
-                            hipMemcpyHostToDevice, stream_));
+    const int k = w - 1;
     const auto anchors = s.in(offsetof(S::Ingress, anchors), {b});
     const auto frontiers = s.in(offsetof(S::Ingress, frontiers), {b});
     const auto valid = s.in(offsetof(S::Ingress, valid), {b});
     const auto lanes = s.in(offsetof(S::Ingress, lanes), {b});
     auto verify = s.layout.verify_ids.bind(s.storage()).slice(0, 0, w * b).view({w, b});
     if (k) {
-        const Tensor packed = s.layout.context_taps.bind(s.storage()).slice(2, 0, b);
-        s.drafter->append(packed, s.in(offsetof(S::Ingress, pending_pos), {w, b}),
-                         s.in(offsetof(S::Ingress, pending), {b}), lanes);
-        auto drafts = s.layout.draft_ids.bind(s.storage()).slice(1, 0, b);
-        auto ids = s.layout.selector_ids.bind(s.storage()).slice(2, 0, b);
-        auto q = s.layout.selector_q.bind(s.storage()).slice(2, 0, b);
+        auto drafts = s.layout.draft_ids.bind(s.storage()).slice(0, 0, k * b).view({k, b});
+        auto ids = s.layout.selector_ids.bind(s.storage()).slice(1, 0, k * b).view({S::Candidates, k, b});
+        auto q = s.layout.selector_q.bind(s.storage()).slice(1, 0, k * b).view({S::Candidates, k, b});
         s.drafter->propose(anchors, frontiers, valid, lanes, s.configs(), drafts, ids, q);
         ops::speculative_prepare_verify_ids(anchors, drafts, s.in(offsetof(S::Ingress, extents), {b}),
                                            verify, stream_);
@@ -139,24 +149,25 @@ void Forward::enqueue_proposal(int b) {
     enqueue_layers(c, 0, kPleLayer, {}, nullptr, {}, state_.context_, 0, nullptr);
 }
 
-void Forward::enqueue_verify(int b, QsaAppendBatch& append, const ops::QsaAppendPanel& panel) {
+void Forward::enqueue_verify(int w, int b, QsaAppendBatch& append,
+                             const ops::QsaAppendPanel& panel) {
     using S = Speculation;
     auto& s = *spec_;
-    const int w = s.width, k = w - 1, t = w * b;
+    const int t = w * b;
     auto c = chunk(w, b, -1);
     c.valid = s.in(offsetof(S::Ingress, valid), {b});
     c.ple_slots = s.in(offsetof(S::Ingress, ple), {b});
-    if (k) c.taps = s.feature_panel(t);
+    if (s.drafter) c.taps = s.feature_panel(t);
     auto ple_rows = layout_.ple_rows.bind(storage()).slice(2, 0, t);
     HIP_CHECK(hipMemcpyAsync(ple_rows.data, s.host_ple.data(), ple_rows.bytes(), hipMemcpyHostToDevice, stream_));
     enqueue_layers(c, kPleLayer, kLayers, ple_rows, &append, panel, state_.context_, 0, nullptr);
     (void)head(c.residual, 0, t);
 }
 
-void Forward::enqueue_selection(int b) {
+void Forward::enqueue_selection(int w, int b) {
     using S = Speculation;
     auto& s = *spec_;
-    const int w = s.width, k = w - 1, t = w * b;
+    const int k = w - 1, t = w * b;
     const auto logits = layout_.logits.bind(storage()).slice(1, 0, t);
     const auto packed = logits.view({kVocabRows, w, b});
     auto status = s.out(offsetof(S::Egress, status), DType::I32, {w, b});
@@ -169,11 +180,11 @@ void Forward::enqueue_selection(int b) {
         auto target = s.layout.target.bind(s.storage()).slice(0, 0, t);
         ops::argmax(logits, target, kTokenDomain, s.configs(), w, stream_);
         auto anchors = s.layout.anchors.bind(s.storage()).slice(0, 0, b);
-        auto ids = s.layout.selector_ids.bind(s.storage()).slice(2, 0, b);
-        auto q = s.layout.selector_q.bind(s.storage()).slice(2, 0, b);
+        auto ids = s.layout.selector_ids.bind(s.storage()).slice(1, 0, k * b).view({S::Candidates, k, b});
+        auto q = s.layout.selector_q.bind(s.storage()).slice(1, 0, k * b).view({S::Candidates, k, b});
         auto calibration = s.out(offsetof(S::Egress, calibration), DType::FP32, {S::Grid, k, b});
         ops::speculative_accept_greedy_drafts(target.view({w, b}), packed,
-            s.layout.draft_ids.bind(s.storage()).slice(1, 0, b),
+            s.layout.draft_ids.bind(s.storage()).slice(0, 0, k * b).view({k, b}),
             s.in(offsetof(S::Ingress, extents), {b}), lengths, anchors, tokens, counts, accepted,
             kTokenDomain, s.configs(), s.work, stream_, &ids, &q, s.calibrate ? &calibration : nullptr);
         if (s.host_q) {
@@ -203,24 +214,40 @@ void Forward::capture_spec_graphs() {
         lanes[b - 1].emplace(*state_.qsa_, 1);
         lanes[b - 1]->bind_row(b - 1);
         requests[b - 1] = {&*lanes[b - 1], 0};
-        auto& graphs = s.graphs.emplace_back();
-        DecodeGraphDefinition def;
-        def.capture(stream_, [&] { enqueue_proposal(b); });
-        graphs.proposal.instantiate(def);
-        graphs.proposal.upload(stream_);
-        const auto work = append_workspace(s.width, b);
-        graphs.verify_unmasked = std::make_unique<QsaAppendGraph>(
-            *state_.qsa_, std::span(requests).first(b), work, [&](QsaAppendBatch& a) {
-                enqueue_verify(b, a, work.panel);
-                enqueue_selection(b);
-            });
-        graphs.verify_masked = std::make_unique<QsaAppendGraph>(
-            *state_.qsa_, std::span(requests).first(b), work,
-            [&](QsaAppendBatch& a) { enqueue_verify(b, a, work.panel); });
-        DecodeGraphDefinition selection;
-        selection.capture(stream_, [&] { enqueue_selection(b); });
-        graphs.select_masked.instantiate(selection);
-        graphs.select_masked.upload(stream_);
+        for (int w = 1; w <= s.max_width; ++w) {
+            if (s.drafter) {
+                using In = Speculation::Ingress;
+                auto& context = s.context_graphs[w - 1].emplace_back();
+                DecodeGraphDefinition append;
+                append.capture(stream_, [&] {
+                    const auto taps = s.layout.context_taps.bind(s.storage()).slice(1, 0, w * b);
+                    s.drafter->append(taps.view({kDflashFeatures, w, b}),
+                                      s.in(offsetof(In, pending_pos), {w, b}),
+                                      s.in(offsetof(In, pending), {b}), s.in(offsetof(In, lanes), {b}));
+                });
+                context.instantiate(append);
+                context.upload(stream_);
+            }
+            if (!s.records[w - 1]) continue;
+            auto& graphs = s.graphs[w - 1].emplace_back();
+            DecodeGraphDefinition def;
+            def.capture(stream_, [&] { enqueue_proposal(w, b); });
+            graphs.proposal.instantiate(def);
+            graphs.proposal.upload(stream_);
+            const auto work = append_workspace(w, b);
+            graphs.verify_unmasked = std::make_unique<QsaAppendGraph>(
+                *state_.qsa_, std::span(requests).first(b), work, [&](QsaAppendBatch& a) {
+                    enqueue_verify(w, b, a, work.panel);
+                    enqueue_selection(w, b);
+                });
+            graphs.verify_masked = std::make_unique<QsaAppendGraph>(
+                *state_.qsa_, std::span(requests).first(b), work,
+                [&](QsaAppendBatch& a) { enqueue_verify(w, b, a, work.panel); });
+            DecodeGraphDefinition selection;
+            selection.capture(stream_, [&] { enqueue_selection(w, b); });
+            graphs.select_masked.instantiate(selection);
+            graphs.select_masked.upload(stream_);
+        }
     }
 }
 
@@ -241,11 +268,10 @@ bool eligible_mask(std::span<const std::uint32_t> words, const ops::SamplingConf
 }
 } // namespace
 
-void Forward::upload_spec_masks(std::span<const SpecRow> rows, std::span<const TokenId> ids,
-                                std::span<int> safe) {
+void Forward::upload_spec_masks(int w, std::span<const SpecRow> rows,
+                                std::span<const TokenId> ids, std::span<int> safe) {
     using S = Speculation;
     auto& s = *spec_;
-    const int w = s.width;
     auto* host = static_cast<std::uint32_t*>(s.host_masks.data());
     auto* device = static_cast<std::uint32_t*>(s.layout.masks.bind(s.storage()).data);
     auto* configs = static_cast<ops::SamplingConfig*>(s.host_selection.data());
@@ -331,16 +357,19 @@ void Forward::upload_spec_masks(std::span<const SpecRow> rows, std::span<const T
                             rows.size() * sizeof(*configs), hipMemcpyHostToDevice, stream_));
 }
 
-SpecResult Forward::speculate(std::span<const SpecRow> rows) {
+SpecResult Forward::speculate(std::span<const SpecRow> rows, int w,
+                              std::span<const std::uint32_t> draft_caps, DeviceEventTimer* timer) {
     using S = Speculation;
-    if (!spec_ || spec_->pending_rows || rows.empty() || rows.size() > spec_->graphs.size())
-        throw std::logic_error("Qwen4: invalid speculative membership or unresolved round");
+    if (!spec_ || spec_->pending_rows || w < 1 || w > spec_->max_width || rows.empty() ||
+        rows.size() > spec_->graphs[w - 1].size())
+        throw std::logic_error("Qwen4: invalid speculative membership, width or unresolved round");
     auto& s = *spec_;
-    const int b = static_cast<int>(rows.size()), w = s.width, k = w - 1, t = w * b;
+    const int b = static_cast<int>(rows.size()), k = w - 1, t = w * b;
     auto& in = s.input();
     auto& out = s.output();
     std::array<bool, kMaxLanes> seen{};
     std::array<QsaAppendRequest, kMaxLanes> requests{};
+    int append_width = 0;
     for (int i = 0; i < b; ++i) {
         const auto& row = rows[i];
         state_.check_append(row.lane, 1);
@@ -352,40 +381,26 @@ SpecResult Forward::speculate(std::span<const SpecRow> rows) {
         in.anchors[i] = row.anchor;
         in.frontiers[i] = state_.position(row.lane);
         in.pending[i] = lane.draft_pending;
+        append_width = std::max(append_width, in.pending[i]);
         in.ple[i] = feeder_.committed_conv_slot(row.lane);
         in.report[i] = row.logprobs;
         in.configs[i] = row.sampling;
         in.configs[i].nonfinite_logits = static_cast<std::uint32_t*>(s.out(offsetof(S::Egress, status), DType::I32, {t}).data) + i * w;
-        in.valid[i] = std::min({w, static_cast<int>(std::min(row.output_room, static_cast<std::uint32_t>(w))),
-                               lane.reserve_tokens - in.frontiers[i]});
-        if (row.sampling.allowed_token_words && (!row.output || !row.output->has_token_masks())) {
-            in.valid[i] = 1;
-            in.configs[i].allowed_token_column_stride = 0;
-        }
-        in.extents[i] = in.valid[i] - 1;
-        std::iota(in.pending_pos.begin() + i * w, in.pending_pos.begin() + (i + 1) * w,
-                  in.frontiers[i] - in.pending[i]);
+        in.extents[i] = static_cast<int>(std::min(static_cast<std::uint32_t>(k), draft_caps[i]));
+        in.valid[i] = in.extents[i] + 1;
+        if (draft_caps[i] == 0) in.configs[i].allowed_token_column_stride = 0;
         s.errors[i] = nullptr;
     }
     const auto work = append_workspace(w, b);
     const auto& panel = work.panel;
     auto* slots = static_cast<int*>(positions_stage_.data());
     // One pinned panel stores slot positions; the same row is copied to each text RoPE axis.
-    auto& graphs = s.graphs[b - 1];
+    auto& graphs = s.graphs[w - 1][b - 1];
     const auto upload = [&](const Tensor& dst, const void* src) {
         HIP_CHECK(hipMemcpyAsync(dst.data, src, dst.bytes(), hipMemcpyHostToDevice, stream_));
     };
+    float replay_ms = 0;
     try {
-        if (k) {
-            const auto packed = s.layout.context_taps.bind(s.storage());
-            const auto saved = s.layout.saved_taps.bind(s.storage());
-            for (int i = 0; i < b; ++i) {
-                if (!in.pending[i]) continue;
-                const auto src = saved.slice(2, in.lanes[i], 1).slice(1, 0, in.pending[i]);
-                HIP_CHECK(hipMemcpyAsync(packed.slice(2, i, 1).data, src.data, src.bytes(),
-                                         hipMemcpyDeviceToDevice, stream_));
-            }
-        }
         upload(state_slots(b), in.lanes.data());
         for (int i = 0; i < b; ++i) {
             state_.materialize_append(in.lanes[i], in.valid[i]);
@@ -404,11 +419,28 @@ SpecResult Forward::speculate(std::span<const SpecRow> rows) {
         for (int i = 0; i < b && !k; ++i) ++lengths[i]; // same RNG position as ordinary decode
         upload(s.layout.lengths.bind(s.storage()).slice(0, 0, b), lengths.data());
         upload(s.layout.anchors.bind(s.storage()).slice(0, 0, b), in.anchors.data());
+        if (timer) timer->start();
+        if (append_width) {
+            const auto packed = s.layout.context_taps.bind(s.storage());
+            const auto saved = s.layout.saved_taps.bind(s.storage());
+            for (int i = 0; i < b; ++i) {
+                if (!in.pending[i]) continue;
+                const auto src = saved.slice(2, in.lanes[i], 1).slice(1, 0, in.pending[i]);
+                HIP_CHECK(hipMemcpyAsync(packed.slice(1, i * append_width, in.pending[i]).data,
+                                         src.data, src.bytes(), hipMemcpyDeviceToDevice, stream_));
+                std::iota(in.pending_pos.begin() + i * append_width,
+                          in.pending_pos.begin() + i * append_width + in.pending[i],
+                          in.frontiers[i] - in.pending[i]);
+            }
+        }
+        HIP_CHECK(hipMemcpyAsync(s.layout.in.bind(s.storage()).data, s.host_in.data(),
+                                 sizeof(S::Ingress), hipMemcpyHostToDevice, stream_));
+        if (append_width) s.context_graphs[append_width - 1][b - 1].launch(stream_);
         graphs.proposal.launch(stream_);
         check_hip(hipEventSynchronize(s.ids_ready), "read Qwen4 DFlash proposal IDs");
         // These appends concern only the *previous*, already published target prefix and
         // are idempotent if ingress fails. Rejection never modifies its continuation.
-        if (k) for (int i = 0; i < b; ++i) state_.members_[in.lanes[i]].draft_pending = 0;
+        if (s.drafter) for (int i = 0; i < b; ++i) state_.members_[in.lanes[i]].draft_pending = 0;
         const auto ids = std::span(static_cast<const TokenId*>(s.host_drafts.data()), t);
         s.ple.emplace(feeder_.gather_proposals(std::span(in.lanes).first(b), ids, w,
             {static_cast<std::uint8_t*>(s.host_ple.data()), static_cast<std::size_t>(t) * kNgramTokenBytes}, std::span(in.valid).first(b)));
@@ -422,12 +454,14 @@ SpecResult Forward::speculate(std::span<const SpecRow> rows) {
         if (masked) {
             // Matching uses the existing PLE handoff while graph B evaluates the target.
             // The stream orders selection after the head and the sparse mask uploads.
-            upload_spec_masks(rows, ids, std::span(safe).first(b));
+            upload_spec_masks(w, rows, ids, std::span(safe).first(b));
             graphs.select_masked.launch(stream_);
         }
+        if (timer) timer->record_stop();
         feeder_.settle();
         s.append->enqueue_results();
         s.append->wait_results();
+        if (timer) replay_ms = timer->elapsed_ms();
         for (int i = 0; i < b; ++i) {
             if (!s.append->row_complete(i)) {
                 s.errors[i] = std::make_exception_ptr(RequestError(RequestErrorKind::Unavailable,
@@ -460,13 +494,15 @@ SpecResult Forward::speculate(std::span<const SpecRow> rows) {
         throw;
     }
     s.pending_rows = b;
+    s.pending_width = w;
     const auto span = [](const auto& a, int n) { return std::span(a).first(n); };
     return {w, span(out.tokens, t), std::span(static_cast<const TokenId*>(s.host_drafts.data()), t),
             span(s.licensed, b), span(out.counts, b), span(out.accepted, b),
             span(in.extents, b), span(s.errors, b), span(out.calibration, s.calibrate ? b * k * S::Grid : 0),
             s.host_q ? std::span(static_cast<const float*>(s.host_q->data()), b * k * S::Candidates)
                      : std::span<const float>{},
-            {span(out.logprobs, t), span(out.top_ids, t * S::Top), span(out.top_probs, t * S::Top)}};
+            {span(out.logprobs, t), span(out.top_ids, t * S::Top), span(out.top_probs, t * S::Top)},
+            replay_ms, append_width};
 }
 
 void Forward::resolve_speculation(std::span<const std::uint32_t> counts) {
@@ -474,7 +510,7 @@ void Forward::resolve_speculation(std::span<const std::uint32_t> counts) {
         throw std::logic_error("Qwen4: no matching speculative round");
     auto& s = *spec_;
     auto& in = s.input();
-    const int b = s.pending_rows, w = s.width;
+    const int b = s.pending_rows, w = s.pending_width;
     std::array<ops::GdnReplayFoldRow, kMaxLanes> fold{};
     std::array<PleRowFeeder::ProposalResolution, kMaxLanes> ple{};
     bool any_commit = false;
@@ -487,14 +523,14 @@ void Forward::resolve_speculation(std::span<const std::uint32_t> counts) {
         any_commit |= count != 0;
     }
     if (any_commit) {
-        ops::gdn_replay_fold(s.records, state_.gdn_.all_layers_view(), std::span(fold).first(b), stream_);
+        ops::gdn_replay_fold(s.record_bank(w), state_.gdn_.all_layers_view(), std::span(fold).first(b), stream_);
         for (int i = 0; i < b; ++i) {
             const int count = fold[i].commit_columns, lane = in.lanes[i];
             if (!count) continue;
             const auto logits = layout_.logits.bind(storage()).slice(1, i * w + count - 1, 1);
             HIP_CHECK(hipMemcpyAsync(state_.tail_logits_.slice(1, lane, 1).data, logits.data, logits.bytes(),
                                      hipMemcpyDeviceToDevice, stream_));
-            if (w > 1) {
+            if (s.drafter) {
                 const auto src = s.feature_panel(w * b).slice(1, i * w, count);
                 const auto dst = s.layout.saved_taps.bind(s.storage()).slice(2, lane, 1);
                 HIP_CHECK(hipMemcpyAsync(dst.data, src.data, src.bytes(), hipMemcpyDeviceToDevice, stream_));
@@ -511,7 +547,7 @@ void Forward::resolve_speculation(std::span<const std::uint32_t> counts) {
         if (ple[i].retire) lane.healthy = lane.tail_ready = false;
         if (!counts[i]) continue;
         lane.tail_ready = true;
-        lane.draft_pending = w > 1 ? static_cast<int>(counts[i]) : 0;
+        lane.draft_pending = s.drafter ? static_cast<int>(counts[i]) : 0;
         next_lanes[next] = in.lanes[i];
         next_tokens[next++] = s.output().tokens[i * w + counts[i] - 1];
     }

@@ -88,6 +88,10 @@ target_link_options(ninfer_r9700_qwen4_ple_qual PRIVATE
   -Wl,--wrap=hipEventSynchronize -Wl,--wrap=hipEventDestroy)
 
 # Real public-Qwen4 Engine smoke; explicit artifact, table and S8a panels are required.
+ninfer_add_r9700_test(ninfer_qwen4_draft_round_test
+  SOURCES targets/qwen4_35b_a3b/test_draft_round.cpp)
+set_tests_properties(ninfer_qwen4_draft_round_test PROPERTIES LABELS "host")
+
 add_executable(ninfer_qwen4_engine_real_test targets/qwen4_35b_a3b/test_engine_real.cpp)
 ninfer_r9700_internal_includes(ninfer_qwen4_engine_real_test)
 set_target_properties(ninfer_qwen4_engine_real_test PROPERTIES LINKER_LANGUAGE HIP
