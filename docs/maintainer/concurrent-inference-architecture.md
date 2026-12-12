@@ -2,7 +2,7 @@
 
 This document defines the execution architecture by which NInfer supports a small number of concurrent requests on a single GPU with a single model instance. A typical `max_concurrency` is 2–16.
 
-The design goal is not to let multiple requests execute in turn, but to let all requests in the decode phase form one true batched model execution: one model traversal, one Device Graph replay, and one set of batched operators produce results for multiple requests at the same time.
+The design goal is not to let multiple requests execute in turn, but to let all requests in the decode phase form one true batched model execution: one target traversal and one set of batched operators produce results for multiple requests at the same time. A round may use ordered Device Graph phases, as in Qwen4 DFlash2.
 
 This document defines only decisions that affect module boundaries, scheduling semantics, resource ownership, or execution correctness. Protocol error formats, allocator implementation, kernel organization, target-specific profile values, and test plans belong to the corresponding serving, runtime, operator, and qualification documents.
 
@@ -13,12 +13,12 @@ This document defines only decisions that affect module boundaries, scheduling s
 ### 1.1 Supported workload
 
 - Single GPU, single resident model instance;
-- `max_concurrency=C` is fixed at startup; ordinary and MTP support `C=1..16`, and DFlash supports `C=1..12` (`kDFlashMaximumConcurrency`; speculative option validation rejects a larger `C` at startup); typical `C=2..16`;
+- `max_concurrency=C` is fixed at startup. Qwen3.8-27B supports `C=1..16` with ordinary decode or MTP, `C=1..12` with DFlash. Qwen4-35B-A3B supports `C=1..12` on all routes;
 - `0..C` resident requests at run time; RAM suspension keeps the admitted identity, and the total number of logical requests is still bounded by `C + max_pending_requests`;
-- Text and image/video prompts;
-- ordinary decoding and engine-wide speculative decoding;
+- Text on both targets; image/video only on Vision-enabled Qwen3.8-27B;
+- ordinary and engine-wide DFlash2 decoding on both targets, MTP only on Qwen3.8-27B;
 - streaming and non-streaming output;
-- prefix reuse, plus an optional pinned-host RAM tier for completed bundles and live suspension;
+- exact prefix reuse, optional pinned-host RAM for completed bundles and live suspension, and optional SSD retention for completed bundles only;
 - Different prompt lengths, context lengths, generation limits, and sampling configurations.
 
 ### 1.2 Non-goals
@@ -67,13 +67,13 @@ With RAM off, admission commits GPU capacity for the prompt, the complete effect
 
 ### 2.5 One prefill owner
 
-At most one admitted request owns the prefill/finalization path at a time. Suffix prefill advances in bounded steps: with `mixed_forward=0`, the owner's entire prefill completes contiguously before the next decode round (prefill-first); with `mixed_forward=N>0` and a decode-ready request present, the forward width of each step is N: a separate step advances at most N prompt tokens, and a mixed step advances N minus the round's live verify columns (§8.9); steps interleave with decode rounds or are merged into a mixed round per §7.3. Other waiting requests stay in the host queue and occupy no slot or model state.
+At most one admitted request owns the prefill/finalization path at a time. Qwen4 interleaves whole configured chunks with settled decode rounds when peers are ready, and never merges them into a mixed forward. On Qwen3.8-27B, suffix prefill advances in bounded steps: with `mixed_forward=0`, the owner's entire prefill completes contiguously before the next decode round (prefill-first); with `mixed_forward=N>0` and a decode-ready request present, the forward width of each step is N: a separate step advances at most N prompt tokens, and a mixed step advances N minus the round's live verify columns (§8.9); steps interleave with decode rounds or are merged into a mixed round per §7.3. Other waiting requests stay in the host queue and occupy no slot or model state.
 
 ### 2.6 Single GPU execution owner
 
 One GPU executor serially submits all prefill chunks and decode rounds, and is the only modifier of active slots, sequence state, and the next batch. CPU preparation, request ingress, and output I/O may run in parallel, but they cannot directly advance model state.
 
-The D2H/H2D transfers of the RAM second tier go through an independent copy engine (`DeviceContext::copy_stream`). They are not a GPU scheduling unit and do not occupy the compute owner. A copy may overlap with a legal compute unit of **another** lane; pages that the current PrefillChunk / DecodeRound is reading or writing must not be a copy source or destination. The MTP/DFlash prefill context-checkpoint freeze is the exception: the D2H of the staging GDN (slot `C`, disjoint from the lane's current), the staging hidden, and the DFlash staging cyclic state may overlap with the next prefill chunk of the **same** lane. During the freeze, `C` is borrowed from the turn-rollback occupant, and the H2D after packing restores the rollback; `occupied=false` must happen before the clobber D2D. Rewrite-checkpoint capture likewise borrows the staging: the compute stream first waits for the staging's previous copy (a stream wait that does not block the host), a D2D copies the lane's current GDN and the DFlash local lane into the staging, and `copy_stream` then copies the staging with layer-by-layer linear D2H into that lane's pinned rewrite image, overlapping with subsequent prefill/decode. `synchronize()` on `device.stream` drains only compute, not copy_stream. Checkpoint host images (each lane's rewrite image and the MTP/DFlash context-checkpoint head pool) are carved at startup from one driver-backed HIP/GTT pinned slab and are owned by the Program; a head returns to the pool after it leaves the queue, and the subsequent freeze, turn-rollback, and RAM/disk restore reuse the same image and completion event, so `hipHostMalloc`/`hipHostFree` are not called during serving. The pool capacity is one rollback head per lane, plus the number of ladder heads that all lanes can hold at the same time within the shared KV capacity (marks above `--max-context` are unreachable); when the pool is exhausted, an optional capture or restored head is skipped. Waiting for the previous DMA/host-copy owner before reusing a head is always a stream wait (copy_stream or the compute stream waits on the head fence); the scheduler thread does not host-wait.
+The D2H/H2D transfers of the RAM second tier go through an independent copy engine (`DeviceContext::copy_stream`). They are not a GPU scheduling unit and do not occupy the compute owner. A copy may overlap with a legal compute unit of **another** lane; pages that the current PrefillChunk / DecodeRound is reading or writing must not be a copy source or destination. The Qwen3.8-27B MTP/DFlash prefill context-checkpoint freeze is the exception: the D2H of the staging GDN (slot `C`, disjoint from the lane's current), the staging hidden, and the DFlash staging cyclic state may overlap with the next prefill chunk of the **same** lane. During the freeze, `C` is borrowed from the turn-rollback occupant, and the H2D after packing restores the rollback; `occupied=false` must happen before the clobber D2D. Rewrite-checkpoint capture likewise borrows the staging: the compute stream first waits for the staging's previous copy (a stream wait that does not block the host), a D2D copies the lane's current GDN and the DFlash local lane into the staging, and `copy_stream` then copies the staging with layer-by-layer linear D2H into that lane's pinned rewrite image, overlapping with subsequent prefill/decode. `synchronize()` on `device.stream` drains only compute, not copy_stream. Checkpoint host images (each lane's rewrite image and the MTP/DFlash context-checkpoint head pool) are carved at startup from one driver-backed HIP/GTT pinned slab and are owned by the Program; a head returns to the pool after it leaves the queue, and the subsequent freeze, turn-rollback, and RAM/disk restore reuse the same image and completion event, so `hipHostMalloc`/`hipHostFree` are not called during serving. The pool capacity is one rollback head per lane, plus the number of ladder heads that all lanes can hold at the same time within the shared KV capacity (marks above `--max-context` are unreachable); when the pool is exhausted, an optional capture or restored head is skipped. Waiting for the previous DMA/host-copy owner before reusing a head is always a stream wait (copy_stream or the compute stream waits on the head fence); the scheduler thread does not host-wait.
 
 ### 2.7 Bounded ingress and output
 
@@ -766,7 +766,7 @@ An event that arrives after the boundary begins is left for the next boundary. T
 
 ### 7.3 Decode/prefill policy
 
-The scheduling policy is determined by two startup-fixed parameters: `mixed_forward=N` (the forward width of each prefill step while requests are decode-ready, a multiple of 256, where `0` means prefill-first; when unset, the planner selects it automatically: with DFlash and C>1, `N = min(1024, chunk)`, where chunk is `min(prefill_chunk, max_context)` rounded down to a multiple of 256; if that value is not greater than `(C-1)W`, or for any other backend, it is `0`) and `mixed_forward_rounds=D` (the decode rounds per slice, `D>=1`):
+On Qwen3.8-27B, the scheduling policy is determined by two startup-fixed parameters: `mixed_forward=N` (the forward width of each prefill step while requests are decode-ready, a multiple of 256, where `0` means prefill-first; when unset, the planner selects it automatically: with DFlash and C>1, `N = min(1024, chunk)`, where chunk is `min(prefill_chunk, max_context)` rounded down to a multiple of 256; if that value is not greater than `(C-1)W`, or for any other backend, it is `0`) and `mixed_forward_rounds=D` (the decode rounds per slice, `D>=1`):
 
 ```text
 if a parked copy-hold was cancelled or its restore failed:
@@ -1053,7 +1053,14 @@ Loaded FP8 Linear descriptors must already cover the full prefill chunk, ordinar
 
 Startup materializes the full immutable executable inventory. Smoke is a resource/lifetime check; independent operator tests and real-artifact integration remain the numerical authorities.
 
-### 9.1a `B=1` persistent lowering
+Qwen4 uses the same exact-`B` and fixed-address invariants but its own graph inventory:
+ordinary decode or DFlash stages keyed by exact `B`, captured `K` and phase/mask shape.
+It does not use the Qwen3.8-27B lowering or measured graph allowances below. Qwen4 DFlash's
+causal BF16 ring append, proposal/target split and mask exchange are described in §10.
+The PLE host gather joins between ordered phases; there is no graph mutation to incorporate
+the selected IDs. Device Graph decode is required for Qwen4; eager is a private diagnostic.
+
+### 9.1a Qwen3.8-27B `B=1` persistent lowering
 
 After capture and before instantiation, `ops::persistent_decode_lower` rewrites the `B=1` definition in place: every run of at least two consecutive hosted kernel nodes in the graph (small-T LQ4 / row-scaled FP8 projections, FP8 activation producers, GDN front / pair-conv / record, Q/K norm-RoPE) is replaced by one child graph containing a cooperative persistent kernel. That kernel stays resident with two 384-thread blocks per WGP, treats each captured launch as one phase, and executes it with its original kernel body (for GDN record, a per-(sequence, head) re-tiled body of the same Op; at widths >8 it remains a kernel node), its original arguments, and virtual block/grid indices, with a grid barrier between phases; the output is bitwise identical to that of the original kernel nodes. The remaining nodes (verify attention, drafter, sampling, copies) are unchanged, and the graph remains a single chain.
 
@@ -1074,7 +1081,7 @@ When the active set changes, the runtime publishes a new frame ingress and selec
 [B,C,D]   -> Definition[B=3]
 ```
 
-Runtime selects the already instantiated executable for the exact B/K/context profile and replays it once. Active identity changes only typed ingress data; no request, slot subset or bitmask enters the graph key. Only the GPU Executor launches executables. Serving never calls HIP graph instantiate, update or upload.
+Runtime selects the already instantiated executable(s) for the exact B/K/context profile; Qwen4 DFlash uses the ordered phases in §10. Active identity changes only typed ingress data; no request, slot subset or bitmask enters the graph key. Only the GPU Executor launches executables. Serving never calls HIP graph instantiate, update or upload.
 
 Paged-KV allocation, Linear Attention state ownership, and retained-state reuse change only block-table content or selector values. A graph always binds the pool/table-matrix base, so these ownership transitions do not form a graph key either.
 
@@ -1095,7 +1102,7 @@ All exact definitions reuse:
 - the same set of model/state pool bases;
 - one set of address-stable pinned host ingress/result staging planned for `C`.
 
-A graph-enabled exact-`B` definition contains one batch-level control upload at the start and one batch-level result download at the end. Staging objects may be transferred at the fixed size `C`; only the first `B` rows have semantics for the current round:
+The Qwen3.8-27B single-replay path contains one batch-level control upload at the start and one batch-level result download at the end. Staging objects may be transferred at the fixed size `C`; only the first `B` rows have semantics for the current round:
 
 ```text
 fill pinned ingress rows [0,B)
@@ -1148,7 +1155,8 @@ all pending request anchors
 ```
 
 Qwen4 DFlash uses the same Engine preview/resolve/publication boundary without mixed
-prefill/decode. It uploads graphs for every exact compact B and adaptive arm K0 through the
+prefill/decode. Its [model reference](qwen4-35b-a3b-model.md#causal-dflash2-and-settled-state)
+defines the next-mixer taps and causal ring. It uploads graphs for every exact compact B and adaptive arm K0 through the
 startup ceiling, sharing the widest arm's device backing. Fixed mode uploads its configured
 arm and K0 for root-only rounds. One physical K applies to the whole batch. The picker excludes
 widths beyond the largest funded row, then scores the sum of per-row expected published tokens
@@ -1156,7 +1164,7 @@ widths beyond the largest funded row, then scores the sum of per-row expected pu
 replay interval spans the prior committed-tap append through target verification and selection,
 including the PLE handoff; it excludes Engine resolution. The existing result fence settles the
 event without another wait. Timing is fitted at the original B, K and maximum committed context.
-Timing during retained-prefix RAM transfers is ineligible. Startup brackets with K1
+Timing is ineligible when the KV copy stream is busy, including when a retired copy still owns DMA. Startup brackets with K1
 and the ceiling. Unknown arm costs can borrow from the width fit at the same or nearest B.
 There is no switch penalty or minimum K.
 

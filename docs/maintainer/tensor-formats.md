@@ -27,7 +27,9 @@ The current provisional R9700 recipe uses W8G32 for matrices and preserves direc
 
 ## Row-scaled E4M3
 
-`F8E4M3_ROW_F32S`: one OCP E4M3FN code per element and one finite, nonnegative FP32 multiplier per row; the logical value is `decode_e4m3fn(code) * row_scale`.
+`F8E4M3_ROW_F32S`: one OCP E4M3FN code per element and one finite, nonnegative FP32 multiplier per row; the logical value is `decode_e4m3fn(code) * row_scale`. The Qwen4 AMD RTN recipe derives the row scale by BF16
+rounding before exact FP32 widening. That is a target encoder/binder restriction, not a new
+BF16-scale format or a change to Qwen3.8-27B row scales.
 
 ## Routed experts: `E2M1G16_E4M3FN`
 
@@ -54,4 +56,6 @@ Four-bit sign-magnitude codes (bit 3 sign, bits 0..2 magnitude index `j`), one g
 
 Source conversion (`tools/convert/qwen3_8_27b_r9700/lq4_codec.py`) sets `R = max|row| / 120` and, for every group, chooses `(E, m)` among `E` in `{e0 - 1, e0, e0 + 1}` (e0 from the group maximum) and all eight `m` by minimum decoded squared error, each element taking its nearest magnitude. On the Qwen3.8 BF16 weights this has 0.82x the relative L2 error of Q4G64 absmax at the same 4.25 bits per weight. Given a projection's input second moments it instead rounds column-sequentially with GPTQ error compensation (the group code searched on the error-updated weights, weighted by the inverse-Hessian Cholesky diagonal); the stored format is unchanged. LQ4 Linears consume per-token E4M3 activation images (codes, FP32 token scales, one status word per token; a flagged token's outputs are the canonical BF16 NaN).
 
-The growing attention cache is not a persistent tensor numeric format. It is runtime state with three typed planes: FP8 E4M3FN keys, signed INT4 values, and FP16 value scales, as specified in `paged-kv-cache.md`.
+Growing KV and QSA index sidecars are runtime state, not artifact tensor formats. See
+[paged KV](paged-kv-cache.md) for the runtime NVFP4, TQ-K4-V3 and Qwen3.8-27B-only FP8-K/INT4-V
+codecs. In particular the runtime NVFP4 cache has no per-matrix divisor.

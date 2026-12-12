@@ -1,6 +1,6 @@
 # HTTP serving
 
-`build-r9700/apps/ninfer-serve` loads one R9700 artifact and serves OpenAI- and Anthropic-compatible HTTP endpoints. It accepts Qwen3.8-27B and the text-only Qwen4-35B-A3B preview.
+`build-r9700/apps/ninfer-serve` loads one R9700 artifact and serves OpenAI- and Anthropic-compatible HTTP endpoints. It accepts Qwen3.8-27B and text-only Qwen4-35B-A3B.
 
 ## Start the server
 
@@ -13,7 +13,8 @@
   --max-concurrency 2
 ```
 
-For the Qwen4 preview, launch with the matching external INT8 row table:
+For Qwen4, launch with the [AMD RTN companion bundle](maintainer/qwen4-35b-a3b-artifact.md)
+and its matching external INT8 row table:
 
 ```bash
 ./build-r9700/apps/ninfer-serve /path/to/qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer \
@@ -21,15 +22,24 @@ For the Qwen4 preview, launch with the matching external INT8 row table:
   --host 127.0.0.1 --port 8081 --max-context 8192 --max-concurrency 1
 ```
 
-Qwen4 supports 1–12 resident requests, prefill chunks up to 16,384, and G16 `nvfp4`
-(default) or `tq-k4-v3` KV. `--spec auto` is the Qwen4 default: adaptive full-head DFlash2
+Qwen4 supports 1–12 resident requests, prefill chunks of 1–16,384 (default 2048), and G16
+`nvfp4` (default) or `tq-k4-v3` KV. The server sizes the pool automatically by default, keeping
+all routed experts in VRAM. The native 1,048,576-token per-request limit does not imply that
+all lanes fit that context. See [measured capacity](performance.md#qwen4-capacity-table-io-and-tiers). `--spec auto` is the Qwen4 default: adaptive full-head DFlash2
 through K7 on a companion bundle, or ordinary generation on a base artifact. Use `--spec none`
 to disable speculation or `--spec dflash --draft-tokens N` for fixed K in 0–7. Qwen4 uses
 whole prefill chunks, not mixed forwards. It supports exact prefix reuse and the optional KV RAM
 and disk tiers, including idle expiry; it does not support Vision, MTP, or public context
 checkpoint ladders or capture. A public capture request returns `context_checkpoint_unavailable`.
-See [Qwen4 startup options](cli.md#qwen4-startup-options) for the table RAM subset, QSA budget,
-expert prefill, and idle settings.
+With the server above, a client can use the same Chat endpoint as 27B:
+
+```bash
+curl http://127.0.0.1:8081/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Say hello."}],"max_tokens":128}'
+```
+
+See [Qwen4 startup options](cli.md#qwen4-startup-options) for standalone CLI and scoring.
 
 When `--model-id` is omitted, the server advertises and accepts the loaded container's exact `identity.model_id`. An explicit `--model-id` remains a public HTTP alias override and does not select or alter the artifact.
 
@@ -112,7 +122,7 @@ Chat Completions and Responses accept a strict vendor object:
 { "ninfer": { "capture_context_checkpoint": true } }
 ```
 
-Unknown keys inside `ninfer` return HTTP 400. `true` snapshots the chat’s current resume frontier `E` on an exact-hit / decode-only request into the one-slot turn-rollback head (the same slot automatic occupy-append already writes). A later `true` at a new `E` replaces that pin; ladder heads stay. If a ladder or rollback head already sits at this `E`, the request succeeds with `captured_tokens = 0` and does not fill the rollback slot. A brand-new chat (`E == 0`) is the same quiet no-op. `true` on a server started with `--spec none` or with `--no-prefix-reuse` returns HTTP 400 `context_checkpoint_unavailable` before the request is enqueued. Anthropic Messages does not accept this object. `POST /v1/responses/input_tokens` allows `ninfer` only when omitted or JSON `null`.
+Unknown keys inside `ninfer` return HTTP 400. `true` snapshots the chat’s current resume frontier `E` on an exact-hit / decode-only request into the one-slot turn-rollback head (the same slot automatic occupy-append already writes). A later `true` at a new `E` replaces that pin; ladder heads stay. If a ladder or rollback head already sits at this `E`, the request succeeds with `captured_tokens = 0` and does not fill the rollback slot. A brand-new chat (`E == 0`) is the same quiet no-op. `true` on Qwen4, or on a server started with `--spec none` or `--no-prefix-reuse`, returns HTTP 400 `context_checkpoint_unavailable` before the request is enqueued. Anthropic Messages does not accept this object. `POST /v1/responses/input_tokens` allows `ninfer` only when omitted or JSON `null`.
 
 `ninfer.cache_write` is a strict boolean defaulting to `true`. Set it to `false` for a disposable turn that may read cached state without consuming or overwriting the original chat:
 
@@ -128,13 +138,13 @@ Combining `cache_write: false` with `capture_context_checkpoint: true` returns H
 
 Streaming begins with an assistant-role chunk, sends separate reasoning and content deltas, then a finish-reason chunk, an empty `choices` usage trailer, and `[DONE]`. The finish chunk and trailer both contain the same completed usage, including when `stream_options.include_usage` is false. Non-stream responses and each stream usage/finish chunk place the per-request stats in two OpenAI-standard details sub-objects (no top-level duplicates, no Ollama-compat aliases):
 
-- `usage.prompt_tokens_details` — OpenAI-standard `cached_tokens` (prompt tokens served from prefix reuse, no recompute) plus engine stats under the `ninfer` namespace: `reuse_source` (`none` / `vram_resident` / `host_ram`), `prefix_reuse_path` (`full_reset` / `append_frontier` / `restore_turn_checkpoint` / `restore_response_checkpoint` / `restore_context_checkpoint` / `restore_turn_rollback`), `context_checkpoint` (`restored_tokens` / `captured_tokens`), `ttft_ms`, `prefill` (`tokens`, `ms`, `tok_s`, `ms_per_token`, `tail_tok_s`, `tail_window_s`) and `decode` (`tokens`, `ms`, `tok_s`, `ms_per_token`).
+- `usage.prompt_tokens_details` — OpenAI-standard `cached_tokens` (prompt tokens served from prefix reuse, no recompute) plus engine stats under the `ninfer` namespace: `reuse_source` (`none` / `vram_resident` / `host_ram` / `host_disk`), `prefix_reuse_path` (`full_reset` / `append_frontier` / `restore_turn_checkpoint` / `restore_response_checkpoint` / `restore_context_checkpoint` / `restore_turn_rollback`), `context_checkpoint` (`restored_tokens` / `captured_tokens`), `ttft_ms`, `prefill` (`tokens`, `ms`, `tok_s`, `ms_per_token`, `tail_tok_s`, `tail_window_s`) and `decode` (`tokens`, `ms`, `tok_s`, `ms_per_token`).
 
   `ttft_ms` is the same value as `[req] done` `ttft`: HTTP prepare plus engine time to the first generated token (admission wait, Vision encode, and prefill, including the first-token sample). It is not `prefill.ms`. Prefill `tokens` / rates cover the computed (non-reused) suffix only. `tail_tok_s` is that suffix's throughput over the trailing ≤1s of prefill GPU time and excludes Vision encode (which has its own `vision` phase in the request log).
 
   Decode `tokens` are `max(0, completion_tokens - 1)`: when a first generated token exists it is sampled during prefill (and is in `prefill.ms` / TTFT), so `tok_s = tokens / (ms / 1000)`. Clients that divide `usage.completion_tokens` by `decode.ms` will overstate decode tok/s (2× on a two-token completion). `decode.ms` is the GPU round time after host ingress and Device Graph install; it does not include CPU packing or graph-profile switching. Speculative GDN fold / compact after a round is still in `decode.ms`. Rate and millisecond fields are rounded to three decimal places.
 
-  `cached_tokens` is the reused prefix length for any reuse path. `reuse_source` is where that prefix lived (`vram_resident` vs `host_ram`). `context_checkpoint.restored_tokens` is the absolute staged-checkpoint head frontier this request restored (the same length as `cached_tokens` on `restore_context_checkpoint` / `restore_turn_rollback`). It is 0 when the path is not one of those two. `context_checkpoint.captured_tokens` is the absolute advertised ladder freeze or turn-rollback pin this request wrote, 0 if it did not freeze or pin.
+  `cached_tokens` is the reused prefix length for any reuse path. `reuse_source` is where that prefix lived (resident GPU, RAM, or SSD). `context_checkpoint.restored_tokens` is the absolute staged-checkpoint head frontier this request restored (the same length as `cached_tokens` on `restore_context_checkpoint` / `restore_turn_rollback`). It is 0 when the path is not one of those two. `context_checkpoint.captured_tokens` is the absolute advertised ladder freeze or turn-rollback pin this request wrote, 0 if it did not freeze or pin.
 - `usage.completion_tokens_details` — OpenAI-standard keys: `reasoning_tokens` (thinking portion, 0 when thinking is off) and, when speculation is active, `accepted_prediction_tokens` / `rejected_prediction_tokens`.
 
 When this request copied KV through a host tier, the `ninfer` namespace carries `kv_ram` with this request's HIP D2H/H2D `save_ms` / `load_ms` and/or `kv_disk` with its `save_ms`, SSD-to-host `load_ms`, and post-disk `h2d_ms`. Each object is omitted when the request did not copy through that tier. Process occupancy and lifetime capture/restore/eviction/drop counters are on [`GET /metrics`](#metrics), not on the per-request usage object.
@@ -577,6 +587,12 @@ curl http://127.0.0.1:8080/v1/models \
 | `--dflash-verify-width N` | 27B-only DFlash2 chain verify width `W=k+1`, `2..8` | auto |
 | `--dflash-p-less-draft-temperature T` | Pins the DFlash2 draft temperature `0..2` for p-less requests: drafts are drawn from the 16-candidate path-select softmax at `T` and verified against that proposal, so output stays exactly the p-less target distribution. `0` drafts greedily. Unset, the engine calibrates it online per p-less `--temperature` and draft length: every chain round scores eight candidate temperatures against the verified target distribution and the next round uses the best ([model §8](maintainer/qwen3.8-27b-model.md#8-dflash2-block-diffusion-draft-model)) | calibrated |
 | `--lm-head-draft` / `--no-lm-head-draft` | toggle the 27B optimized proposal head; Qwen4 requires full head | on with 27B DFlash |
+| `--ngram-table FILE` | required matching external INT8 n-gram table on Qwen4 | unset |
+| `--ngram-ram-capacity off\|MiB` | Qwen4 scale-ranked n-gram subset in ordinary RAM, separate from KV RAM | `off` |
+| `--qsa-select-budget 512\|1024\|2048` | Qwen4 selection budget in complete four-token blocks | `512` |
+| `--expert-prefill-activation a16\|a8` | Qwen4 routed-expert prefill activation; decode and verify use A16 | `a16` |
+| `--kv-idle-timeout SECONDS` | Qwen4 retained-lane expiry under whole-extent pressure; `0` disables; positive requires KV RAM | `30` with KV RAM, `0` otherwise |
+| `--kv-idle-headroom TOKENS` | Qwen4 idle-expiry free headroom, rounded up to whole extents | `200000` |
 | `--speculation-log FILE` | Qwen4 DFlash versioned round/request/timing trace | off |
 | `--expert-route-profile STEM` | Qwen4 opt-in expert-job counts and mapped-tail attribution | off |
 | `--default-reasoning-effort template\|low\|medium\|xhigh` | effort when omitted by a thinking request; explicit request effort takes precedence | `template` (Docker: `low`) |
@@ -584,7 +600,7 @@ curl http://127.0.0.1:8080/v1/models \
 | `--vision` | enable 27B media input and load Vision GPU allocations | off |
 | `--no-device-graph` | disable 27B Device Graph decode; Qwen4 requires graphs | graphs on |
 | `--no-prefix-reuse` | disable compatible-prefix caching | prefix reuse on |
-| `--context-checkpoints off\|on\|a,b,c` | automatic prefill ladder: `off` captures none, `on` uses the standard marks (24576, 36864, 53248, 77824, 102400, 151552), and a comma list sets custom marks. `on` and custom lists require `--spec mtp` or `--spec dflash`. Marks at or above `--max-context` stay unused. Advertised freeze `F` is the committed chunk end at or past the mark. | `off` |
+| `--context-checkpoints off\|on\|a,b,c` | Qwen3.8-27B automatic prefill ladder: `off` captures none, `on` uses the standard marks (24576, 36864, 53248, 77824, 102400, 151552), and a comma list sets custom marks. `on` and custom lists require `--spec mtp` or `--spec dflash`. Marks at or above `--max-context` stay unused. Advertised freeze `F` is the committed chunk end at or past the mark. | `off` |
 | `--context-checkpoint-keep N` | cap each lane at its N newest ladder heads to shrink the pinned checkpoint slab: crossing a further mark recycles the lane's oldest ladder head, the startup pool is sized for N per lane, and RAM/disk restores import at most N. A rewrite older than the lane's N-th newest head restores an earlier image or re-prefills. `0` keeps every reached mark. A nonzero N requires an enabled ladder (`--context-checkpoints on\|a,b,c`); startup fails otherwise | `0` |
 | `--no-thinking` | disable thinking by default | thinking on |
 | `--preserve-thinking` | preserve closed-turn assistant reasoning by default | off |
@@ -600,7 +616,7 @@ curl http://127.0.0.1:8080/v1/models \
 | `--greedy` | force exact argmax for all requests | off |
 | `--no-p-less-sampling` | opt out of p-less and use top-p/top-k/min-p/penalties | p-less on |
 
-The configured maximum `--draft-tokens` and adaptive policy are fixed for the server lifetime. Startup captures the required graph set; adaptive DFlash selects live K in `{3..N}` for maximum N>=5. `--no-adaptive-draft` uses the fixed configured length.
+The configured maximum `--draft-tokens` and adaptive policy are fixed for the server lifetime. Startup captures the required graph set; 27B adaptive DFlash selects live K in `{3..N}` for maximum N>=5, and Qwen4 adaptive DFlash selects from `0..N`. `--no-adaptive-draft` uses the fixed configured length.
 
 Engine selects sampling defaults from the loaded model and the request's resolved thinking mode. With the standard sampler (`--no-p-less-sampling`), Qwen3.8-27B uses temperature `2.0` and presence penalty `0` in both modes (`2.0/0.95/20/0/0` thinking, `2.0/0.80/20/0/0` non-thinking). Frequency penalty is `0` for all registered presets. Process flags override registered values, request fields override process flags, and `--greedy` finally forces temperature `0`. P-less is enabled by default with temperature `1.5` unless overridden; it keeps temperature and seed and ignores top-p, top-k, min-p, and presence/frequency penalties from both process flags and request bodies. Startup logs a one-time warning. Ignored request fields must still satisfy their normal input ranges before sampler resolution. `--no-p-less-sampling` opts into the registered production sampler. Combined with `--greedy`, p-less remains exact argmax. P-less membership is `p_v ≥ max(L·exp(-2ε/T), 1/M)` with `ε = 1/16` and `M = 1024`; L is the unperturbed collision probability, and an empty set falls back to the eligible mode. Under MTP or DFlash2, p-less applies at every hop (block verification over the chain with the recorded draft `q`; DFlash2 drafts are sampled at the calibrated or pinned `--dflash-p-less-draft-temperature`) and to the bonus. A thinking-cycle exclusion affects only the next token, not later hops in the same speculative round. There is no OpenAI or Anthropic schema field for this mode.
 
@@ -713,13 +729,13 @@ The preparation line is emitted after JSON/protocol parsing and, for Responses, 
 
 ## Execution behavior
 
-The server owns one resident Engine with a startup-fixed capacity of `1..16` 27B requests (`1..12` with DFlash), or `1..12` Qwen4 requests. The server binds before opening the artifact; the startup watchdog covers artifact inspection, loading and warmup. At each decode boundary, every decode-ready request is compacted into one batch and processed by one model traversal and, when graphs are enabled, one exact-batch Device Graph replay. A request joins that batch only after its single-request prefill finishes; when it completes or is cancelled, the next boundary rebuilds the batch without an empty row.
+The server owns one resident Engine with a startup-fixed capacity of `1..16` 27B requests (`1..12` with DFlash), or `1..12` Qwen4 requests. The server binds before opening the artifact; the startup watchdog covers artifact inspection, loading and warmup. At each decode boundary, every decode-ready request is compacted into one batch and processed by one batched target traversal. Device Graph paths use exact-batch captures; Qwen4 DFlash splits proposal, PLE handoff, and verification into ordered graphs. A request joins that batch only after its single-request prefill finishes; when it completes or is cancelled, the next boundary rebuilds the batch without an empty row.
 
 `--max-pending-requests` bounds the requests waiting behind the active set. The total generation request lifetime capacity is `max_concurrency + max_pending_requests`, including requests still in CPU/media preparation and completed model results whose response has not yet been released. A full capacity returns HTTP 429 with code `server_overloaded`. The absolute `--pending-timeout-ms` deadline starts before preparation, covers media acquisition and Engine FIFO waiting, and returns HTTP 503 with code `request_queue_timeout` if admission does not occur in time. There is no admission ETA or unbounded overflow queue. The HTTP layer keeps 32 workers beyond this capacity, so up to 32 additional connections (`/health`, `/metrics`, 429 rejections and idle keep-alive connections) stay served while it is full.
 
 Input memory is bounded by the outstanding-request count and the per-request `--max-request-mib` limit. Media requests additionally share one preparation permit, so a waiting media request retains the same cancellation and timeout deadline. Model output is bounded by the same finite request count and each request's effective output-token limit; output callbacks and network serialization run outside the GPU executor and do not delay formation of the next batch.
 
-`--max-context` and the resolved `--kv-capacity` are independent limits. The former is each sequence's logical ceiling; the latter sizes the shared Main Text KV pool used by all active requests and retained prefixes. Both are represented with 64-token pages internally, while a sequence can never cross the exact `--max-context` frontier. `--kv-capacity N` requests an explicit capacity; `--kv-capacity auto` chooses the largest legal capacity that fits the memory remaining after weights are loaded, leaving `--kv-capacity-headroom` MiB free (default 32; raise it when a desktop or another process shares the GPU). The token embedding is held in pinned host memory, not VRAM. Omitting `--kv-capacity` selects automatic sizing; `--max-context` remains the per-request ceiling. The growing Text/MTP cache defaults to NVFP4 E2M1 K/V with E4M3 scales per 16 features. NVFP4 and opt-in TQ require the CMake-default G16 value-group build; G32 evaluation must explicitly select `--kv-cache fp8-int4`, otherwise startup fails with that fix rather than falling back. The shared pool is fixed at startup and is not divided evenly among request lanes.
+`--max-context` and the resolved `--kv-capacity` are independent limits. The former is each sequence's logical ceiling; the latter sizes the shared Main Text KV pool used by all active requests and retained prefixes. Both are represented with 64-token pages internally, while a sequence can never cross the exact `--max-context` frontier. `--kv-capacity N` requests an explicit capacity; `--kv-capacity auto` chooses the largest legal capacity that fits the memory remaining after weights are loaded, leaving `--kv-capacity-headroom` MiB free (default 32; raise it when a desktop or another process shares the GPU). The token embedding is held in pinned host memory, not VRAM. Omitting `--kv-capacity` selects automatic sizing; `--max-context` remains the per-request ceiling. Growing KV defaults to NVFP4 E2M1 K/V with E4M3 scales per 16 features. NVFP4 and opt-in TQ require the CMake-default G16 value-group build; G32 evaluation is 27B-only and must explicitly select `--kv-cache fp8-int4`. The shared pool is fixed at startup and is not divided evenly among request lanes.
 
 `--kv-ram-capacity` is a separate pinned-host budget in MiB shared by completed prefix bundles and secured live continuation images; it does not change GPU pool sizing. Enabling it automatically uses output reservations of at most 8192 tokens with full prompt and backend headroom covered; RAM off retains full-lifetime GPU reservation. The client output/context limit is unchanged. A resident that cannot grow beside others suspends the most recently admitted residents newer than itself, one capture at a time, until its growth fits; with no newer resident it waits, and a lone resident is never suspended for its own growth. Capture/restore preserves committed state, output buffering, RNG and recovery, so the response may pause but never replays streamed content or reruns prefill. Suspended requests remain admitted and do not expire on a pre-admission queue timeout. Live images are not optional cache entries and never spill to disk. Window-end RAM credits for ordinary residents and a completion cohort preserve a feasible completion path. The cohort's target-produced lifetime envelopes jointly fit GPU capacity, including bounded native suffix growth only for enabled internal retry paths; those envelopes are future proofs rather than upfront allocations. Raw, disabled-recovery and public capped-Close requests acquire no speculative retry charge. Unused future window entitlement may be reclaimed before suspension while preserving current state and a useful next output window. Inadequate backing can still lower resident concurrency. Fresh ingress waits while any request is suspended, and the oldest suspended request resumes first. Under the earlier pressure policy, a matched C8 DFlash raw-token completion workload measured 28.0% higher aggregate decode throughput and 21.9% shorter makespan with windowed reservations; see the windowed KV results in `docs/performance.md` for the workload, earlier fixed-horizon negative result and limits. This does not establish a universal or useful-action speedup. One long MTP chat with five context-checkpoint heads is about 6 GiB in that FIFO; `off` still keeps same-lane GDN rollback on the live pinned log, but other-lane restore after eviction needs the FIFO. `--kv-disk-capacity` is a third-tier SSD budget in allocated pack extents, including retired extents still read by a restore; freed ranges are punched out of the pack files, so the location's filesystem must support hole punching. It requires `--kv-ram-capacity > 0` and `--kv-disk-location`. Disk is inclusive of VRAM/RAM hits; equal reuse length prefers VRAM, then RAM, then disk. `--kv-disk-compress` is not part of the directory fingerprint and affects new GDN/hidden/cyclic writes only. When an admission's captures need RAM and no RAM entry is on disk yet, one is spilled before it is evicted: while other requests decode, the admission stays queued (`queued` phase, bounded by `--pending-timeout-ms`) until that spill commits instead of dropping the entry unsaved, so a disk-bandwidth-bound load trades TTFT for retained prefixes.
 
@@ -727,7 +743,13 @@ Runtime cache capacity or optional capture-allocation failures, including evicti
 
 If a disk cache read or optional RAM/disk restore metadata or HIP-event allocation fails before prefill, the Engine drains the partial restore, excludes that entry from reuse, and recomputes the prompt from an empty KV image. The same request returns through normal capacity admission; its original queue deadline does not expire this already-admitted recovery. This cache fallback does not produce `service_unavailable`.
 
-Disk format v6 fingerprints canonical logical KV pages rather than the current GPU pool capacity, so one location can reopen across `--vision` on/off and automatic resident-capacity changes. Media content remains part of each entry identity. The fingerprint also binds the opened artifact's local file generation (device, inode, byte length, nanosecond modification/change times), not just its shared model/weights names. Replaced or modified artifacts require a fresh cache directory; even a byte-identical copy is conservatively a different file. Artifacts must remain immutable while an Engine is using them. Pre-v6 locations fail startup: select a new directory and retain the old one until its contents are no longer needed. KV dtype, speculative backend, and persistent-state incompatibilities also fail startup.
+Use a separate disk location for each target and compatible computation profile. On 27B, disk
+format v8 uses target-selected tensor content, not the artifact inode or path. Qwen4 uses the
+shared disk transport with its own [continuation fingerprint](maintainer/paged-kv-cache.md#qwen4-continuation-images),
+including the full n-gram table contents, QSA budget and expert prefill activation. Qwen4 can
+save completed prefixes larger than the RAM tier directly to disk in bounded transfers. Keep
+artifacts and tables immutable while serving. A mismatched format or fingerprint fails at
+startup; use a fresh location instead of treating an incompatible image as a hit.
 
 On stop, orderly shutdown copies active chats into the host cache, saves cache entries that are not yet on SSD, and finishes outstanding disk writes. The progress renderer prints `kv-disk` `copy active chats` / `save cache entries` / `finish disk writes` counts while shutdown runs.
 
@@ -743,7 +765,15 @@ Disk `save=` is spill-session wall harvested onto the request; disk `load=` is t
 
 Exact RAM byte occupancy remains in `server_start` and `throughput` JSONL and on `GET /metrics`; set `NINFER_KV_RAM_LOG_BYTES=1` to print those byte values on the human lines. A new capture may still reap or evict while logged `kv-ram=` looks low. An explicit capacity is never silently reduced, and neither policy permits request-time pool growth.
 
-Admission reserves the full prompt-plus-effective-output page entitlement, so an admitted request can finish within its declared bound. A later request waits in FIFO order when the remaining shared pages cannot satisfy its complete entitlement; the Engine never admits it and later truncates an older request to recover capacity. Startup rejects a KV pool smaller than one sequence, too small to provide one page per configured lane, or larger than all configured lanes could use.
+With RAM off, admission reserves the full prompt-plus-effective-output page entitlement, so an admitted request can finish within its declared bound. A later request waits in FIFO order when the remaining shared pages cannot satisfy its complete entitlement; the Engine never admits it and later truncates an older request to recover capacity. Startup rejects a KV pool smaller than one sequence, too small to provide one page per configured lane, or larger than all configured lanes could use.
+
+Qwen4 reuses the exact committed text frontier or a typed rewrite/rollback checkpoint; it can
+interleave whole prefill chunks with decode rounds, but never merges them into a single forward.
+System anchors and suspended live images are RAM-only. With KV RAM enabled, idle maintenance
+can release a non-newest retained lane after a safe full-image save under whole-extent pressure.
+See the [Qwen4 continuation contract](maintainer/paged-kv-cache.md#qwen4-continuation-images).
+
+### Qwen3.8-27B checkpoint details
 
 Compatible resident prefixes are reused for both text and multimodal histories unless the server is started with `--no-prefix-reuse`, which also disables prefill context-checkpoint capture and the turn-rollback pin. The automatic ladder is off unless `--context-checkpoints on|a,b,c` enables it. Turn (rewrite) checkpoints do not depend on it; occupy-append rollback and exact-hit `ninfer.capture_context_checkpoint` still pin when MTP/DFlash and prefix reuse are on. A multimodal hit requires matching token types, three-axis MRoPE positions, encoded-media digest, grid, and consumer spans; changing an earlier image or video therefore resets the prefix instead of reusing placeholder-token KV. Media wholly inside a matched prefix skips Vision execution, while new suffix media is encoded normally. The completion log reports the reused token count as `cache=`. When a prefill context-checkpoint head is restored or this request freezes one, the same line also carries `context_ckpt=restored:F` and/or `captured:F`, the absolute head frontiers.
 

@@ -1,6 +1,6 @@
 # NInfer CLI
 
-`build-r9700/apps/ninfer` runs one request with a registered R9700 `.ninfer` artifact. Follow the [project README](../README.md) to build the engine and see [model-artifact.md](model-artifact.md) for Qwen3.8-27B weights or [Qwen4 startup options](#qwen4-startup-options) for the Qwen4-35B-A3B preview.
+`build-r9700/apps/ninfer` runs one request with a registered R9700 `.ninfer` artifact. Follow the [project README](../README.md) to build the engine and see [model-artifact.md](model-artifact.md) for Qwen3.8-27B weights or [Qwen4 startup options](#qwen4-startup-options) for Qwen4-35B-A3B.
 
 ## Text input
 
@@ -25,7 +25,7 @@ Thinking is enabled by default. If the chat template embedded in the loaded arti
 
 ## Startup memory profile
 
-Weights and buffers are selected when the Engine starts:
+These Qwen3.8-27B weights and buffers are selected when the Engine starts (see [Qwen4 startup options](#qwen4-startup-options) for the other target):
 
 - the default loads DFlash2 and its optimized proposal head;
 - `--spec none` omits speculative weights, state, and the optimized proposal head;
@@ -72,7 +72,7 @@ Local media paths resolve relative to the messages JSON file, independently of t
   --vision
 ```
 
-Supported roles are `system`, `developer`, `user`, `assistant`, and `tool`. System and developer messages retain their array positions; the Qwen family frontend renders both as system-class ChatML turns rather than moving later instructions to the beginning.
+Supported roles are `system`, `developer`, `user`, `assistant`, and `tool`. System and developer messages retain their array positions; Qwen3.8-27B renders both as system-class ChatML turns, and Qwen4 uses its native instruction and turn framing rather than the 27B template.
 
 Message content may be a string or an ordered array containing:
 
@@ -117,10 +117,18 @@ For DFlash, K describes the physical captured graph. Per-request output and cont
 
 For [`qwen4-35b-a3b/nvfp4-fp8`](maintainer/qwen4-35b-a3b-artifact.md), pass `--ngram-table FILE`
 with the checkpoint's [external INT8 table](maintainer/qwen4-35b-a3b-ngram-table.md).
+
+```bash
+./build-r9700/apps/ninfer /path/to/qwen4-35b-a3b-nvfp4-fp8.ninfer \
+  --ngram-table /path/to/ngram_table.int8.bin \
+  --prompt 'Give one example of a sparse attention mask.' --no-thinking \
+  --max-context 8192 --max-new 128
+```
+
 `--ngram-ram-capacity off|MiB` optionally puts a scale-ranked subset in ordinary host RAM
 (default off; independent of pinned KV RAM). `--qsa-select-budget 512|1024|2048` defaults to
 512 blocks; `--expert-prefill-activation a16|a8` defaults to `a16` (decode remains A16).
-`--prefill-chunk` accepts 1–16,384 tokens. The G16 build supports `--kv-cache nvfp4`
+`--prefill-chunk` accepts 1–16,384 tokens and defaults to 2048. The G16 build supports `--kv-cache nvfp4`
 (default) or `tq-k4-v3`, not `fp8-int4`. Qwen4 supports exact resident prefix reuse and the
 optional RAM and persistent SSD completed-prefix caches. The SSD tier requires KV RAM and a
 separate `--kv-disk-location` for each computation profile; a mismatch is rejected on open.
@@ -161,11 +169,9 @@ to automatic capacity.
 2048-token chunks (upstream A8 and 4096) and the CLI defaults to the explicit pool above
 (upstream automatic). Match activation, chunk, KV capacity/codec, QSA budget and sampling when
 comparing runs rather than comparing defaults. `--kv-cache nvfp4` replaces `--kv-dtype nvfp4`;
-BF16 growing KV is not supported. HIP Device Graph controls replace CUDA Graph controls on paths
-that support them; the Qwen4 product requires graphs. The port excludes `--sage`, `--keep-frac`,
-`--xattn-tau`, scorer `--s3-tma`, serve `--mixed-forward-min-tokens`, `--expert-helper-pci`, and
-`--expert-residency` and its `gate`, `gen5-rate`, `half-life`, `hysteresis`, and `x4-rate` controls.
-The mapped host tail is fixed at startup, not an expert cache.
+BF16 growing KV is not supported. The mapped host tail is fixed at startup, not an expert cache.
+See [upstream dispositions](maintainer/upstream-sync.md#qwen4-35b-a3b-partial-port) for omitted
+NVIDIA paths and options.
 
 ## Common options
 
@@ -190,10 +196,10 @@ The mapped host tail is fixed at startup, not an expert cache.
 | `--dflash-verify-width N` | Qwen3.8-27B only: DFlash2 chain verify width `W=k+1`, `2..8` | auto |
 | `--dflash-p-less-draft-temperature T` | Pins the DFlash2 draft temperature `0..2` for p-less requests: drafts are drawn from the 16-candidate path-select softmax at `T` and verified against that proposal, so output stays exactly the p-less target distribution. `0` drafts greedily. Unset, the engine calibrates it online per p-less `--temperature` and draft length: every chain round scores eight candidate temperatures against the verified target distribution and the next round uses the best ([model §8](maintainer/qwen3.8-27b-model.md#8-dflash2-block-diffusion-draft-model)) | calibrated |
 | `--lm-head-draft` / `--no-lm-head-draft` | enable or disable the optimized proposal head; Qwen4 only supports the full head | optimized with Qwen3.8-27B DFlash |
-| `--vision` | enable image/video input and load Vision GPU allocations | off |
-| `--no-device-graph` | disable Device Graph decode | graphs on |
-| `--context-checkpoints off\|on\|a,b,c` | automatic prefill ladder: `off` captures none, `on` uses the standard marks (24576, 36864, 53248, 77824, 102400, 151552), and a comma list sets custom marks. `on` and custom lists require `--spec mtp` or `--spec dflash`. Marks at or above `--max-context` stay unused. Advertised freeze `F` is the committed chunk end at or past the mark, not the raw named size. Turn-rollback and turn (rewrite) checkpoints do not depend on the ladder. | `off` |
-| `--capture-context-checkpoint` | pin the current resume frontier `E` on an exact-hit / decode-only request (the same one-slot turn-rollback head automatic occupy-append already writes). A fresh one-shot run has `E == 0`, so this is a no-op unless a retained lane already exists in the process. | off |
+| `--vision` | Qwen3.8-27B only: enable image/video input and load Vision GPU allocations | off |
+| `--no-device-graph` | Qwen3.8-27B only: disable Device Graph decode | graphs on |
+| `--context-checkpoints off\|on\|a,b,c` | Qwen3.8-27B only when enabled: automatic prefill ladder: `off` captures none, `on` uses the standard marks (24576, 36864, 53248, 77824, 102400, 151552), and a comma list sets custom marks. `on` and custom lists require `--spec mtp` or `--spec dflash`. Marks at or above `--max-context` stay unused. Advertised freeze `F` is the committed chunk end at or past the mark, not the raw named size. Turn-rollback and turn (rewrite) checkpoints do not depend on the ladder. | `off` |
+| `--capture-context-checkpoint` | Qwen3.8-27B only: pin the current resume frontier `E` on an exact-hit / decode-only request (the same one-slot turn-rollback head automatic occupy-append already writes). A fresh one-shot run has `E == 0`, so this is a no-op unless a retained lane already exists in the process. | off |
 | `--no-thinking` | disable thinking in prompt rendering | thinking on |
 | `--reasoning-effort low\|medium\|xhigh` | select an effort exposed by the loaded chat template | template default |
 | `--greedy` | exact argmax decoding | off |
@@ -255,9 +261,17 @@ Live-image credit metadata allocation failure follows the unfunded-capacity poli
   --max-context 1024 --score-last-message --out-json /tmp/reply-score.json
 ```
 
-For Qwen4 scoring, add `--ngram-table FILE` and use `--schedule prefill`; decode scoring is not
-supported. `--encode` is host-only and does not need a table. For an aligned BF16-source
-comparison on a named Qwen4 sequence, see the [paired PPL gate](../tools/ppl/README.md#qwen4-paired-prefill-gate).
+Qwen4 supports only teacher-forced prefill scoring, with either IDs or messages. The table is
+required for scoring but not for host-only `--encode`. For example, score a named token stream
+with the base artifact:
+
+```bash
+./build-r9700/apps/ninfer-ppl --weights /path/to/qwen4-35b-a3b-nvfp4-fp8.ninfer \
+  --ngram-table /path/to/ngram_table.int8.bin --ids /path/to/corpus.ids \
+  --schedule prefill --skip 1 --out-json /tmp/qwen4-score.json
+```
+
+For an aligned BF16-source comparison on a named Qwen4 sequence, see the [paired PPL gate](../tools/ppl/README.md#qwen4-paired-prefill-gate).
 
 ## Context and memory
 
@@ -285,7 +299,13 @@ Qwen4 keeps two fixed device checkpoint images per lane (rewrite and occupied-tu
 
 On both targets, `--kv-disk-capacity N` is a third-tier SSD budget in MiB of allocated pack extents, including retired extents still read by a restore; freed ranges are punched out of the pack files, so the location's filesystem must support hole punching (ext4, XFS and ZFS do). It requires `--kv-ram-capacity > 0` and `--kv-disk-location PATH`. Location without capacity is an error. `--kv-disk-compress zstd` compresses new continuation-state objects only; KV pages are never application-compressed. Disk is inclusive: a VRAM or RAM hit does not delete the committed SSD generation. Equal reuse prefers VRAM, then RAM, then disk.
 
-Disk format v8 fingerprints canonical logical KV pages and persistent-state dimensions, excluding GPU pool and DFlash cyclic lane capacities. A compatible directory can reopen across `--vision` on/off and automatic capacity changes. Media content remains part of each entry identity. The artifact fingerprint is SHA-256 over selected tensor descriptors and payload ranges: Text state producers and Vision, the complete native MTP block when enabled, and DFlash context feature projection, normalization and K/V rows when enabled. Output/proposal-only weights and file location/inode/timestamps do not affect reuse; copied artifacts with identical selected tensors share a fingerprint. Artifacts remain immutable while an Engine uses them. Pre-v8 locations fail startup: select a fresh directory. Model/weights identity, fixed codec, speculative backend and persistent-state incompatibilities also fail startup.
+On Qwen3.8-27B, disk format v8 fingerprints canonical logical KV pages and persistent-state dimensions, excluding GPU pool and DFlash cyclic lane capacities. A compatible directory can reopen across `--vision` on/off and automatic capacity changes. Media content remains part of each entry identity. The artifact fingerprint is SHA-256 over selected tensor descriptors and payload ranges: Text state producers and Vision, the complete native MTP block when enabled, and DFlash context feature projection, normalization and K/V rows when enabled. Output/proposal-only weights and file location/inode/timestamps do not affect reuse; copied artifacts with identical selected tensors share a fingerprint. Artifacts remain immutable while an Engine uses them. Pre-v8 locations fail startup: select a fresh directory. Model/weights identity, fixed codec, speculative backend and persistent-state incompatibilities also fail startup.
+
+Qwen4 uses the shared pack/journal transport with a separate fingerprint. It includes the
+selected artifact/companion and frontend, full n-gram table content, codec, QSA budget and
+expert prefill activation. See [Qwen4 continuation images](maintainer/paged-kv-cache.md#qwen4-continuation-images).
+A completed prefix that cannot fit in the RAM arena can be saved directly to SSD in bounded
+page batches; this path is not available to system anchors or suspended live requests.
 
 The disk worker reuses coalesced holes before appending and trims free tails. It performs bounded idle defragmentation only with Engine idle permission, moving toward lower offsets in paced 1 MiB chunks and yielding when work arrives. A durable location journal and reader extent leases preserve restart and in-flight read correctness. Metadata and filesystem headroom are additional to the configured pack-file budget.
 

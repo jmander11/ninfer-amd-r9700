@@ -4,12 +4,14 @@ This document defines the AMD base artifact's identity, inventory, row order, so
 quantization and validation. It is not byte-compatible with upstream's same-named artifact:
 every dense FP8 multiplier uses the existing R9700 FP32 row-scale layout, but represents exactly
 the same value as upstream's BF16 multiplier. The routed expert bytes use the upstream tile
-layout. The artifacts support offline conversion and standalone C++ binding, not Engine loading.
+layout. Both the base artifact and the complete DFlash2 bundle are registered with the Engine
+under the same identity.
 
 Common framing is defined in [`artifact-container.md`](artifact-container.md), numeric semantics
 in [`tensor-formats.md`](tensor-formats.md), and byte layouts in
-[`storage-layouts.md`](storage-layouts.md). The target's design, stages and qualification status
-are in the [target plan](../../plans/qwen4-35b-a3b-amd-port.md).
+[`storage-layouts.md`](storage-layouts.md). See the [model reference](qwen4-35b-a3b-model.md)
+for execution semantics and the [qualification summary](../performance.md#qwen4-35b-a3b-admission)
+for measured quality and capacity.
 
 ## 1. Identity
 
@@ -261,8 +263,11 @@ additional matrix multipliers; the artifact does not store that triple.
 
 ## 8. Conversion and validation
 
-From the repository root, use a Python 3.11 environment with CPU PyTorch, NumPy and
-`safetensors`. Use explicit checkpoint and artifact paths. For example:
+Use the local original BF16 checkpoint (qualified snapshot `c93e56b88723044caa5fb44d752795e41f7a0cc8`)
+and explicit artifact paths. `--quant rtn` is the supported AMD recipe; upstream's GPTQ study
+input mode and private calibration data are not part of conversion. The local Qwen4 Python 3.11
+environment uses CPU PyTorch 2.15, NumPy and safetensors; reference tools use Transformers
+5.27.1 with `qwen4_moe`. From the repository root:
 
 ```bash
 export HIP_VISIBLE_DEVICES= ROCR_VISIBLE_DEVICES= OMP_NUM_THREADS=8 OPENBLAS_NUM_THREADS=8
@@ -319,9 +324,18 @@ to the base path and `NINFER_QWEN4_35B_A3B_DFLASH_WEIGHTS` to the companion bund
 run under the shared GPU lock. The `ninfer_qwen4_bind_host_test` CTest checks partial companion
 rejection without a GPU or external artifacts.
 
-The [placement-prior generator](../../tools/convert/qwen4_35b_a3b/generate_expert_placement_prior.py)
-produces the C++ table of route counts for choosing a fixed mapped-host tail in a later stage.
-Its output is placement policy, not part of the `.ninfer` artifact.
+The Program streams each routed record into a fixed startup slot through bounded aligned
+ordinary-RAM staging. Automatic KV capacity keeps every expert in VRAM and reserves headroom
+beside the full runtime and graphs; if one complete context cannot fit it fails explicitly.
+An explicit pool may require a fixed, mapped pinned-host tail. The
+[placement-prior generator](../../tools/convert/qwen4_35b_a3b/generate_expert_placement_prior.py)
+produces the C++ route-count ranking: choose the coldest records first, breaking ties by record
+order. Its output is placement policy, not part of the artifact. There is no full host mirror,
+expert eviction or per-round refill. Mapped allocations share the driver's GTT budget with the
+embedding, transfer staging and KV RAM; startup does not silently shrink these allocations.
+The external [n-gram table](qwen4-35b-a3b-ngram-table.md) is required for execution and checked
+against the bound hash geometry. Its optional ordinary-RAM subset is not part of expert or KV
+placement. Keep the artifact and table immutable for the lifetime of the Engine.
 
 ## 10. Optional causal DFlash2 companion
 
@@ -330,7 +344,9 @@ It holds all 792 base objects in order with byte-identical payloads, followed by
 in the `dflash/` namespace (32 NVFP4 matrices and 34 BF16 tensors), for 858 objects total.
 The target embedding and full FP8 head are shared; neither is duplicated. The companion is
 all-or-nothing at binding, including validation of E4M3FN scale words and strictly positive,
-finite FP32 matrix divisors before materialization.
+finite FP32 matrix divisors before materialization. Validation is required even with speculation
+off; drafter device weights and fixed state are loaded only when enabled. CLI and server use a
+companion sentinel to choose the default, not as proof of a valid namespace.
 
 The drafter has five causal sliding-attention layers, width 2048, MLP width 6144,
 16 query and two KV heads of width 128, a 2048-token window, full-head NeoX RoPE with theta `1e7`,

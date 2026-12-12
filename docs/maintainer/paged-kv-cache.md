@@ -1,10 +1,10 @@
 # Paged context store: default NVFP4 and opt-in FP8-K/INT4-V and TQ-K4-V3
 
-This document defines growing key/value storage and publication for Qwen3.8-27B and Qwen4-35B-A3B on R9700, including attention access, retained prefixes and live RAM suspension. SSD storage is Qwen3.8-27B-only; Qwen4's QSA and continuation contracts are below. The attention and Op references define kernel arithmetic; `concurrent-inference-architecture.md` defines scheduling.
+This document defines growing key/value storage and publication for Qwen3.8-27B and Qwen4-35B-A3B on R9700, including attention access, retained prefixes and live RAM suspension. Both targets support SSD retention of completed prefixes. Qwen4's QSA and continuation contracts are below. The attention and Op references define kernel arithmetic; `concurrent-inference-architecture.md` defines scheduling.
 
 ## 1. Product contract
 
-The Text and MTP growing caches use one startup-selected codec (`--kv-cache`, `EngineOptions::kv_cache_format`). NVFP4 is the production default and the comparison baseline for KV-cache work. The opt-in FP8-K/INT4-V codec (`--kv-cache fp8-int4`) has exactly three persistent planes:
+The Text and MTP growing caches use one startup-selected codec (`--kv-cache`, `EngineOptions::kv_cache_format`). NVFP4 is the production default and the comparison baseline for KV-cache work. The opt-in FP8-K/INT4-V codec (`--kv-cache fp8-int4`) is Qwen3.8-27B-only and has exactly three persistent planes:
 
 - K: one OCP FP8 E4M3FN byte per feature;
 - V: signed canonical INT4, two codes per byte; and
@@ -28,7 +28,7 @@ The codec is fixed for an Engine's lifetime and requests cannot select it. NVFP4
 
 There is no K mean, homogeneous cache dtype, or per-request cache-format selector. Represented BF16 K/V inputs are quantized only when appended. Attention reads the stored representation directly; it never gathers the cache into a request-contiguous buffer.
 
-The product is one resident model on one `gfx1201` wave32 device with startup-fixed concurrency `C=1..16` (`C=1..12` under DFlash). A single request may consume most of the shared physical page pool. Active, retained, and speculative provisional state use the same entitlement accounting.
+The product is one resident model on one `gfx1201` wave32 device with startup-fixed concurrency: Qwen3.8-27B `C=1..16` (`C=1..12` under DFlash), Qwen4 `C=1..12` on all routes. A single request may consume most of the shared physical page pool. Active, retained, and speculative provisional state use the same entitlement accounting.
 
 The cache owns storage and physical mapping, not model scheduling. It does not interpret request priority, MTP acceptance, DFlash selection, or GDN state. The target runtime owns those semantics and changes the published cache frontier only through the transaction API.
 
@@ -73,7 +73,7 @@ MTP Engine:
 
 Text and MTP are physically separate because they have different layer counts and publication frontiers. Each pool nevertheless uses the same allocator semantics and current codec profile.
 
-The selected DFlash2 target has no DFlash growing full-context layers. Its local and staging state is fixed BF16 cyclic storage with separate ownership; the rewrite checkpoint's cyclic lane lives in a lane-owned pinned host image with the rewrite GDN image. GDN convolution and recurrence state, Vision intermediates, and operator-transient query K/V are also outside this store.
+Neither target has DFlash growing full-context layers. Drafter local and staging state are fixed BF16 cyclic storage with separate ownership. On Qwen3.8-27B, the rewrite checkpoint's cyclic lane lives in a lane-owned pinned host image with the rewrite GDN image; on Qwen4, the fixed rewrite and rollback images are device-resident. GDN convolution and recurrence state, Vision intermediates, and operator-transient query K/V are also outside this store.
 
 ## 4. Capacity resolution
 
@@ -116,6 +116,17 @@ The token embedding is materialized in pinned host memory, not in the device wei
 The runtime reports configured `S`, resolved `M*P`, page counts, reservation bytes, headroom, and planned slack. Tail capacity created by page rounding is storage padding and never permits a sequence frontier beyond `S`.
 
 The MTP pool has `M + C*ceil((K-1)/P)` physical page groups for startup-planned maximum draft window `K` (the configured K without adaptive drafting, otherwise the captured-set storage ceiling). The extra physical headroom supports provisional MTP growth; it does not increase any sequence's logical context ceiling. DFlash adds no growing pool.
+
+### Qwen4 capacity
+
+Qwen4 requires G16 and uses the QSA payload below. Its Program chooses the largest legal
+whole-page pool in `[max(L,C), C*L]` using its own checked allocation sizes, with the complete
+routed bank in VRAM for automatic capacity. It budgets fixed GDN/PLE and continuation images,
+companion rings, QSA and expert workspace, copy/tier storage, uploaded graph inventory and
+lazy driver residency. It fails if the requested one-context minimum cannot fit rather than
+reducing context or moving experts to host. Explicit capacity can place a fixed mapped tail
+and does not reserve automatic headroom. The extent count used for idle expiry does not
+partition the pool or allow loaning its pages to experts. See [capacity evidence](../performance.md#qwen4-capacity-table-io-and-tiers).
 
 ### Historical all-Q4 capacity measurement
 
@@ -169,7 +180,7 @@ The plane layout then maps `(feature-or-group, token_offset, head, physical_page
 
 The layout sweep may instantiate all eight independent plane-order combinations and G16/G32 in qualification tools. Production startup instantiates only one compile-time profile, currently the provisional G16 profile above. After the real model gate, losing groups and layout-dispatch branches must be removed.
 
-### Qwen4 QSA append, index selection, and selected attention (in development)
+### Qwen4 QSA append, index selection, and selected attention
 
 The Qwen4 port uses ten QSA layers in one pool, with two 256-feature KV heads per layer. Its
 core uses the same NVFP4 or TQ G16 planes and orders described above. Three additional planes per
@@ -177,7 +188,9 @@ layer follow the core plane range: BF16 raw index keys `[128,64]`, I32 MRoPE pos
 and FP32 sealed index keys `[128,16]` per physical page (first dimension fastest). Each logical
 page image includes all planes. The payload is 9,720 bytes/token for NVFP4 or 8,520 for TQ before
 alignment and tables (10,192,158,720 or 8,933,867,520 bytes at 1,048,576 tokens, respectively).
-Qwen4 does not use FP8-K/INT4-V.
+The sidecars account for 3,960 bytes/token on either codec. Their checked views use the same
+allocation and mapping generation as the core, never a second table, entitlement or frontier.
+Raw core K and scale order is the R9700 profile, not interchangeable with upstream's QSA views.
 
 A QSA lane owns its allocation and committed frontier. Callers get mapping metadata, not the
 allocation or its upload methods. The cache orders table uploads, appends, and page copies on one
@@ -310,7 +323,7 @@ sigmoid of the raw `attn_input_proj` gate before the output projection.
 exact call envelope, excluding the selection list, counts, and output. The compact B1–12 × W1–8
 scratch is below 2 MiB for all budgets; a 16,384-query prefill panel uses 128 MiB and has no split
 scratch. The same arena range can back selection and attention on the ordered stream. The Op is
-graph-capturable, but this contract alone does not enable Qwen4 product inference.
+graph-capturable; the Qwen4 Program uses the same typed contract for decode and verify.
 
 ## 6. Allocation, entitlement, and mapping
 

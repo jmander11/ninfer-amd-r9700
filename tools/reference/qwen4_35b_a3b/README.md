@@ -4,7 +4,8 @@ This is a separate numerical baseline for the R9700 port, not an Engine backend.
 original BF16 safetensors and trusted local Qwen4 tokenizer, not `.ninfer`, HIP, quantized KV,
 the PLE row-store conversion, or the private upstream study harness. The tools are ported from
 `upstream/experimental` at `c0d8ca63ed14b36343ea062534c986fbfbb51a35`; see the
-[AMD port plan](../../../plans/qwen4-35b-a3b-amd-port.md).
+[upstream dispositions](../../../docs/maintainer/upstream-sync.md#qwen4-35b-a3b-partial-port)
+and [AMD model reference](../../../docs/maintainer/qwen4-35b-a3b-model.md).
 
 `hf_forward` streams one Hugging Face `Qwen4MoeTextDecoderLayer` at a time. It runs each
 unpadded, zero-based text sequence through that layer before releasing its weights. Hugging

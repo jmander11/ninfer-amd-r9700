@@ -80,8 +80,10 @@ specific blocker plainly.
 ## Current product contract
 
 NInfer is a from-scratch C++/HIP inference engine for maximum single-GPU inference performance,
-compiled only for `gfx1201` and tuned on one AMD Radeon AI PRO R9700. The sole supported model is
-Qwen3.8-27B. Its growing Text/MTP cache uses one startup-selected codec. The production default
+compiled only for `gfx1201` and tuned on one AMD Radeon AI PRO R9700. The supported models are
+Qwen3.8-27B and Qwen4-35B-A3B, with one resident model per Engine/GPU.
+
+Qwen3.8-27B's growing Text/MTP cache uses one startup-selected codec. The production default
 is NVFP4: E2M1 keys and values with one E4M3 scale per 16 features of each, in four planes.
 Opt-in `--kv-cache fp8-int4` retains three planes: FP8 E4M3FN keys, signed INT4 values, and FP16
 value scales. NVFP4 is the comparison baseline for KV-cache work. Opt-in `--kv-cache tq-k4-v3`
@@ -99,14 +101,26 @@ matrices. Vision-off binding validates those matrices without placing them on th
 Other `-eval` identities remain evaluation and conversion-base artifacts. DFlash2 keeps its model-specified BF16 selector
 codebook and private fixed BF16 state.
 
-The workload is one R9700, one resident model instance, and a startup-fixed one to sixteen active
-resident requests; DFlash2 admits one to twelve. The Engine forms one compact decode batch per round boundary with bounded FIFO
+Qwen4-35B-A3B is text-only. Its sole weights identity is `qwen4-35b-a3b/nvfp4-fp8`, the AMD
+BF16-source RTN byte contract: dense E4M3FN with exact BF16-derived FP32 row multipliers,
+fixed resident NVFP4 expert records (a fixed mapped-host tail is allowed with an explicit pool),
+and a required external SSD INT8 n-gram table with an independent optional RAM subset. Routed
+expert prefill defaults to A16 with A8 opt-in; ordinary decode and verification remain A16.
+Growing QSA KV uses startup-fixed G16 NVFP4 by default or opt-in TQ-K4-V3, not FP8-K/INT4-V
+or BF16. CLI and server automatically select full-head adaptive DFlash2 through K7 when the
+validated companion is bundled, ordinary decoding otherwise. Qwen4 has 1–12 lanes on all routes,
+whole-chunk prefill without mixed forwards, and requires Device Graph decode. It supports exact
+resident reuse, retained RAM and optional SSD, RAM-only system anchors and secured live suspension;
+there is no Vision, MTP, or public context-checkpoint ladder or capture.
+
+The workload is one R9700, one resident model instance, and for Qwen3.8-27B a startup-fixed one to
+sixteen active resident requests; DFlash2 admits one to twelve. The Engine forms one compact decode batch per round boundary with bounded FIFO
 ingress. With RAM enabled, output reservations grow in windows of at most 8192 tokens and settled
 active continuations may suspend to secured RAM under KV pressure; RAM off retains full-lifetime
 GPU entitlement. A completion cohort whose target-produced lifetime envelopes jointly fit GPU capacity and dynamic
 window-end RAM credits for other residents guarantee a feasible evacuation path; live images are never optional cache or disk-spill victims. Total logical
 requests remain bounded by concurrency plus pending capacity. One prefill owner at a time advances either prefill-first or in startup-fixed
-slices, which under DFlash share a decode round's target forward (mixed round). Large-scale or
+slices, which under Qwen3.8-27B DFlash can share a decode round's target forward (mixed round). Large-scale or
 general preemptive continuous batching, priority/QoS scheduling, additional checkpoint targets, and
 retargeting to another execution platform are outside the current product. This is a trusted local, single-owner project, and requirements from a different
 workload, trust model, or deployment model are out of scope until the contract is explicitly
@@ -131,6 +145,10 @@ routing map, not a mandatory reading list:
   inventory, conversion, and binding;
 - `docs/maintainer/qwen3.8-27b-model.md` (also: family/Variant package structure): model
   mathematics, dimensions, and state semantics;
+- `docs/maintainer/qwen4-35b-a3b-artifact.md`, `qwen4-35b-a3b-ngram-table.md`, and
+  `qwen4-35b-a3b-model.md`: Qwen4 AMD RTN conversion, external table, binding, composition,
+  dimensions, and state semantics; `docs/maintainer/upstream-sync.md`: full baseline and
+  Qwen4-scoped dispositions;
 - `docs/maintainer/op-development.md`: Op admission, contracts, ownership, qualification, and
   performance-evidence rules;
 - `docs/maintainer/kernel-iteration.md`: Layer 0-3 R9700 speed procedure (bound hypothesis,
@@ -165,7 +183,9 @@ them, updating the corresponding authorities and implementation together.
 | `src/artifact` | generic `.ninfer` framing, descriptors, binding primitives, materialization | checkpoint execution semantics |
 | `src/ops` | every semantically closed Op implementation, including fused, fixed-shape, and device-specialized paths; ownership follows the mathematical or state-transition contract, not the first model caller or demonstrated cross-target reuse | |
 | `src/targets/qwen3` | Qwen3-family invariants used by Qwen3.8-27B: tokenizer/template and output semantics, media preprocessing and MRoPE prompt construction, owning prepared-prompt/output-session types, semantic weight-view schemas, passive Vision definitions, and the fixed planning/Program/Text/Vision/speculative/state/workspace/Device-Graph algorithms | target identity, registry entry, artifact binder, target leaf implementation, storage for a live Program instance |
-| `src/targets/<package>` | registered checkpoint identities, storage profiles, binder, `LoadedModel`, configuration, populated family model-view values and private leaf payloads, diagnostics, graph frontier values, and exactly three execution-leaf families (attention projection, GDN projection/control, post-mixer); aliases and instantiates the family runtime types | a copied Program, Text/Vision/speculative schedule, workspace composition, state transaction, or graph-capture algorithm; leaf Ops remain in `src/ops` |
+| `src/targets/qwen3_8_27b` | registered checkpoint identities, storage profiles, binder, `LoadedModel`, configuration, populated family model-view values and private leaf payloads, diagnostics, graph frontier values, and exactly three execution-leaf families (attention projection, GDN projection/control, post-mixer); aliases and instantiates the family runtime types | a copied Program, Text/Vision/speculative schedule, workspace composition, state transaction, or graph-capture algorithm; leaf Ops remain in `src/ops` |
+| `src/targets/qwen4` | Qwen4 model-view schema and fixed Text/Program/workspace/Device Graph schedule, n-gram lookup and PLE feeding, expert range streaming and startup placement mechanism, companion execution, QSA/GDN/PLE state and exact continuations, Engine adapter and target tier/window semantics | checkpoint identity or placement-prior data, transformer frontend dialect implementation, semantic Op kernels, common scheduling or output publication |
+| `src/targets/qwen4_35b_a3b` | checkpoint identity/package, geometry, expert placement prior, closed AMD inventory/binder and `LoadedModel`, startup validation and Program construction | a second family runtime, state or scheduling algorithms, Op kernels |
 | `src/runtime` | common contracts, generated-token transaction/publication policy, public Engine PIMPL | model mathematics or target state |
 | `src/media/decode` | consuming already-owned bytes | URL/path/data acquisition, which belongs to `src/product/media_acquire`, CLI, or serving and is not linked into a target |
 | `src/product/prompt_input` | the shared product-side JSON/message-to-owning-input adapter | |
@@ -219,7 +239,8 @@ every numerical task.
 
 CLI, serve, PPL, Engine A/Bs, and decode-speed work use the default NVFP4 cache unless the
 task concerns an opt-in codec (`--kv-cache fp8-int4` or `--kv-cache tq-k4-v3`). NVFP4 is the
-comparison baseline for KV-cache work; a change to shared route kernels is checked on all three. Independent BF16-reference runs are
+comparison baseline for KV-cache work; shared route changes are checked on the affected target's
+supported codecs (all three on Qwen3.8-27B, NVFP4 and TQ on Qwen4). Independent BF16-reference runs are
 separate executables/artifacts used for numerical comparison, not a mutable Engine option.
 
 Kernel speed work follows [`docs/maintainer/kernel-iteration.md`](docs/maintainer/kernel-iteration.md),
@@ -261,7 +282,10 @@ settings; `docs/maintainer/local-development.md` explains setup.
 
 Python tooling uses an explicitly selected Python 3.11 interpreter. The complete
 18-shard Qwen3.8-27B BF16 source, selected converted artifact and reference
-checkpoints are local prerequisites, never downloaded implicitly. Do not install
+checkpoints are local prerequisites, never downloaded implicitly. Qwen4 conversion uses the local
+Qwen4-35B-A3B BF16 source and optional DFlash2 checkpoint in the designated CPU Python 3.11
+environment; execution needs the converted AMD weights and matching external INT8 row table.
+Do not install
 or upgrade dependencies unless the task requires it. Never select an artifact by
 glob, modification time or an unqualified "latest" name.
 

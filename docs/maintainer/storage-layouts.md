@@ -41,6 +41,10 @@ The selective-protected canonical-Q4 DFlash companion requires this layout for `
 
 This layout accepts rank-two `F8E4M3_ROW_F32S` matrices `[N,K]`. It pads K upward to 128 and stores the row-major E4M3FN code plane `[N][Kpad]` at offset zero (padding codes zero), then the little-endian FP32 row multipliers `[N]` at the next 256-byte boundary. The inter-plane padding is zero, and the payload ends after the last multiplier.
 
+For Qwen4 dense matrices the layout is unchanged: the FP32 row words are exact widenings of
+BF16-rounded source scales, not an alternate BF16 plane. See the
+[Qwen4 dense RTN recipe](qwen4-35b-a3b-artifact.md#32-dense-fp8-rtn-payloads).
+
 ## `r9700-lq4-n16k64-v1`
 
 This layout accepts rank-two `LQ4` matrices `[N,K]` with `N` divisible by 16 and pads K upward to 128. The code and group planes are ordered in N16 x K64 tiles: tile index `(r / 16) * (Kpad / 64) + k / 64`, and within a tile slot `16 * ((k % 64) / 32) + r % 16`.

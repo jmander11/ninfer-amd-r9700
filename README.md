@@ -1,6 +1,6 @@
 # NInfer AMD — Radeon AI PRO R9700
 
-C++/HIP inference on **one AMD Radeon AI PRO R9700**. Qwen3.8-27B supports **1–16 concurrent requests** (1–12 with DFlash2). The **Qwen4-35B-A3B preview** supports text-only CLI, HTTP serving, and teacher-forced scoring, with up to 12 resident requests.
+C++/HIP inference on **one AMD Radeon AI PRO R9700**. Qwen3.8-27B supports **1–16 concurrent requests** (1–12 with DFlash2). **Qwen4-35B-A3B** supports text-only CLI, HTTP serving, and teacher-forced scoring, with **1–12 resident requests**.
 
 An AMD port of [Neroued/NInfer](https://github.com/Neroued/ninfer), distributed under Apache-2.0. Model weights are separate; see `docs/acknowledgements.md` for credits.
 
@@ -8,25 +8,25 @@ An AMD port of [Neroued/NInfer](https://github.com/Neroued/ninfer), distributed 
 
 - **Chat interfaces.** Run from the terminal or connect a client that uses OpenAI Chat Completions, Responses or Anthropic Messages. Answers stream as they are generated, with reasoning kept separate from the answer.
 - **Tools and structured answers.** Let the model choose a tool or require a specific one, with incremental tool-call streams. Constrain answers to JSON, a JSON Schema, an EBNF grammar, a full-match regex or literal choices.
-- **Images and video.** Add `--vision` at startup to accept media alongside text.
-- **Speculative decoding.** DFlash2 proposes tokens for the main model to check together, adapting up to seven drafts. It is the default for up to twelve requests; MTP supports up to sixteen.
+- **Images and video (Qwen3.8-27B).** Add `--vision` at startup to accept media alongside text.
+- **Speculative decoding.** DFlash2 proposes tokens for the main model to check together, adapting up to seven drafts. It is the default with the selected companion bundle. On Qwen3.8-27B, MTP supports up to sixteen requests.
 - **Conversation history.** Cached prefixes avoid processing the same text again. Keep them in GPU memory, add a RAM cache, or save them to SSD for reuse after a restart.
 - **Generation controls and scoring.** Adjust sampling, choose greedy decoding, inspect token probabilities or compare candidate answers. `ninfer-ppl` measures how well the model predicts text.
 - **Server activity.** Prometheus metrics, JSON statistics and request logs report throughput, memory use, cache hits and draft acceptance.
 
 ## Built for the R9700
 
-HIP kernels and Device Graphs are tuned for `gfx1201` (wave32). The engine batches up to sixteen requests with MTP or without speculation, and up to twelve with DFlash. With DFlash, it can process a new prompt while other requests generate. GPU memory is planned at startup, with workspace shared between execution phases.
+HIP kernels and Device Graphs are tuned for `gfx1201` (wave32). On Qwen3.8-27B the engine batches up to sixteen requests with MTP or without speculation, and up to twelve with DFlash. Its DFlash mixed rounds can process a prompt slice in the same target forward as ongoing decode. Qwen4 schedules whole prefill chunks separately. GPU memory is planned at startup, with workspace shared between execution phases.
 
 **LQ4: 4-bit codebook weights decoded to FP8 for computation.** Most Text projections and the output head use LQ4; 21 sensitive projections stay in FP8. The DFlash-enabled artifact, `qwen3.8-27b/r9700-lq4`, is **16.75 GB** on disk. This is a decimal size, not a VRAM requirement. The default paged KV cache uses NVFP4 E2M1 keys and values with E4M3 scales per 16 features. FP8 keys with INT4 values and FP16 scales remain opt-in (`--kv-cache fp8-int4`), as does TQ-K4-V3 (`--kv-cache tq-k4-v3`). DFlash keeps its own BF16 state.
 
-For Qwen4-35B-A3B, use `qwen4-35b-a3b/nvfp4-fp8` and its [external n-gram table](docs/maintainer/qwen4-35b-a3b-ngram-table.md). It supports NVFP4 or TQ-K4-V3 growing KV, and defaults to adaptive DFlash2 when the companion is bundled. See [Qwen4 startup options](docs/cli.md#qwen4-startup-options). The performance tables below describe Qwen3.8-27B, not the Qwen4 preview.
+For Qwen4-35B-A3B, use `qwen4-35b-a3b/nvfp4-fp8` and its [external n-gram table](docs/maintainer/qwen4-35b-a3b-ngram-table.md). The [AMD RTN artifact](docs/maintainer/qwen4-35b-a3b-artifact.md) stores NVFP4 routed experts and FP8 dense projections, and is not interchangeable with upstream's same-named file. Expert prefill defaults to A16 (A8 opt-in), growing KV to NVFP4 (TQ-K4-V3 opt-in), and the optional companion enables adaptive full-head DFlash2 through K7. See [Qwen4 startup options](docs/cli.md#qwen4-startup-options).
 
 For image/video inference, select the **17.42 GB** `qwen3.8-27b/r9700-lq4-vision-bf16` artifact and add `--vision`. It keeps the admitted Text weights byte-exact and uses original BF16 Vision matrices, adding about 640 MiB to storage and Vision-enabled weight memory. Vision-off loading has the same memory plan. Conversion and accuracy/performance evidence are in `docs/maintainer/qwen3.8-27b-artifact.md`.
 
 This port combines NInfer features with AMD-specific kernels, weight/cache formats and memory tuning. Port decisions: `docs/maintainer/upstream-sync.md`.
 
-## Context and capacity
+## Qwen3.8-27B context and capacity
 
 Each request can use up to **262,144 tokens** for prompt and answer combined, subject to the shared GPU cache capacity below.
 
@@ -57,7 +57,7 @@ Shared cache capacity in tokens, measured 2026-11-16 (MTP columns 2026-11-17). S
 
 **TurboQuant trade-offs.** It raises perplexity by 0.2–0.6% against NVFP4 on the 8K and 32K test cells. With only the cache quantized against a BF16 reference, it adds 0.6% (32K) and 1.1% (64K), where NVFP4 adds 0.2% and 0.3%. On a 60-case long-context retrieval suite (32K to 260K), NVFP4 finds all 60 and TurboQuant 59. Its one miss, a multi-value needle at the start of a 260K prompt, also fails on the 5090 NVFP4 build. Speed is about the same; see below. The older `--kv-cache fp8-int4` (FP8 keys, INT4 values) remains available with about 0.69x NVFP4's capacity.
 
-## Performance and quality
+## Qwen3.8-27B performance and quality
 
 Measured 2026-11-16 on one R9700, using the same build for both caches. The prompt-processing table was remeasured on 2026-11-17 after the GDN chunk-record and DFlash prefill changes; the answer-generation tables are unaffected. Settings: Release build, Device Graphs, power `auto`, chunk 2048 and optimized proposal heads. Each cell shows NVFP4 / TQ.
 
@@ -99,6 +99,21 @@ Prompt content and sampling affect draft acceptance and speed. Answer quality is
 
 The stored weight recipe’s original admission cells covered standard 8K/32K prefill and ordinary decode. They measured smaller prediction-loss increases over BF16 than the fixed 5090 NVFP4 reference. The updated verification partitioning changes floating-point rounding. Its separate NLL measurements and 103/103 exact retrieval answers are recorded in `docs/performance.md`. Historical standard and multikey needle retrieval passed through 240K; multikey also passed at 260K. These measurements cover prediction loss and retrieval. Test conditions and limitations are documented with the results.
 
+## Qwen4-35B-A3B performance and quality
+
+On one R9700 (ROCm 10/HIP 7.15, `gfx1201` Release G16), the AMD RTN artifact with A16,
+2048-token prefill chunks passed **27/27 cold server retrieval cases per codec** across the
+three QSA budgets, including 262,144-token prompts at budget 512. Pooled teacher-forced PPL was **18.6561 NVFP4 /
+18.6809 TQ** versus **18.5792** on the independent BF16 source. A separate one-lane startup
+without a drafter or KV tiers fit the full **1,048,576-token** logical context with every routed
+expert in VRAM on both codecs; this is a capacity check, not retrieval at that length.
+
+In the 4K C12 chat benchmark (NVFP4, SSD n-gram table, p-less T1.5), adaptive full-head DFlash2
+measured **517.8 aggregate tok/s** after prefill through drain, versus **414.7** ordinary and
+**531.6** fixed K2. These rates include changing occupancy during drain; they are not saturated
+C12 rates. See the [Qwen4 measurement panel](docs/performance.md#qwen4-35b-a3b-admission) for
+whole-request rates, other workloads, codec and tier comparisons, and qualification scope.
+
 ## Build
 
 On Ubuntu 24.04, after installing the supported ROCm 10 toolchain:
@@ -127,6 +142,8 @@ Only `gfx1201` is supported; Ninja compile/link concurrency is capped at 8 jobs.
 
 ## Run
 
+### Qwen3.8-27B
+
 Use the selected DFlash-enabled production `.ninfer` artifact:
 
 ```sh
@@ -153,6 +170,29 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"qwen3.8-27b","messages":[{"role":"user","content":"Say hello."}],"max_tokens":128}'
 ```
+
+### Qwen4-35B-A3B
+
+Use the AMD companion bundle and its matching external n-gram table (see the
+[conversion recipe](docs/maintainer/qwen4-35b-a3b-artifact.md#8-conversion-and-validation)):
+
+```sh
+build-r9700/apps/ninfer /path/to/qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer \
+  --ngram-table /path/to/ngram_table.int8.bin \
+  --prompt "Explain wave32 matrix instructions." --max-context 8192 --max-new 256
+
+build-r9700/apps/ninfer-serve /path/to/qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer \
+  --ngram-table /path/to/ngram_table.int8.bin \
+  --host 127.0.0.1 --port 8081 --max-context 8192 --max-concurrency 4
+```
+
+Use `qwen4-35b-a3b` as the HTTP model ID. Use the base `.ninfer` for ordinary generation
+without the companion, or pass `--spec none` to disable speculation on the bundle. Server
+pool sizing defaults to `auto`; the CLI defaults to an explicit one-context pool (at least one
+page per selected lane). Both support exact prefix reuse, optional KV RAM and completed-prefix
+SSD storage. Qwen4 does not support Vision or MTP.
+
+### Qwen3.8-27B container
 
 For a localhost container, copy `.env.example` to `.env` and set your model, ROCm and self-contained Python paths, then:
 

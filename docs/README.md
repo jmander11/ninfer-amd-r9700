@@ -6,7 +6,7 @@ Start with the project `README.md` for the current Radeon AI PRO R9700 build, ar
 
 | Document | Purpose |
 |---|---|
-| `model-artifact.md` | selected artifact, availability and checksum |
+| `model-artifact.md` | selected artifacts, availability and Qwen3.8-27B checksum |
 | `acknowledgements.md` | upstream credits, model sources and licenses |
 | `cli.md` | text, structured messages, media, sampling, MTP/DFlash2, context, and memory |
 | `serving.md` | OpenAI/Anthropic HTTP schemas, streaming, state, concurrency, and logging |
@@ -34,7 +34,9 @@ Artifacts and model implementation:
 - `maintainer/qwen3.8-27b-model.md`: shared Qwen3 family mathematics used by Qwen3.8-27B.
 - `maintainer/r9700-integer-artifact-candidate.md`: provisional/evaluation integer artifacts and final recipe-selection contract.
 - `maintainer/qwen3.8-27b-artifact.md`: production target inventory, conversion, and binding contract.
-- `maintainer/qwen4-35b-a3b-artifact.md`: AMD Qwen4 base and DFlash2 artifacts, offline CPU conversion, and standalone C++ binding (not yet supported by the Engine).
+- `maintainer/qwen4-35b-a3b-artifact.md`: registered AMD RTN base and DFlash2 inventories, CPU conversion and Engine binding.
+- `maintainer/qwen4-35b-a3b-ngram-table.md`: external INT8 PLE table, exact offline build and runtime placement.
+- `maintainer/qwen4-35b-a3b-model.md`: Qwen4 Text/companion mathematics, ownership and continuation semantics.
 
 ## Maintainer workflow and evidence
 

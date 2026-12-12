@@ -40,3 +40,22 @@ The builder writes and syncs `<out>.partial`, publishes it atomically without re
 then verifies the header and all body bytes against an independent PyTorch re-encoding of the
 checkpoint. Append `--verify-only` to check an existing file without rebuilding. Both forms write
 `<out>.receipt.json` after successful verification.
+
+## Runtime binding and residency
+
+Pass the local file to `--ngram-table`. The binder checks geometry, file length and all hash
+constants against the artifact; the persistent KV fingerprint includes the complete file
+content, not its path or timestamps. Hash the current token and the previous two with wrapping
+64-bit products XORed together (two terms for bigram, three for trigram). Missing predecessors
+or those at or before the first EOS reset read as EOS (248044). Reinterpret the hash as signed
+int64, take its nonnegative remainder by the head's size, then add that head's offset.
+
+`PagedRowStore` owns aligned batched direct reads, page deduplication and the row cache. Qwen4
+owns token-order lookup, record decoding and feeding PLE at the correct forward boundary.
+Ordinary-RAM I/O staging is distinct from the pinned upload staging fenced against graph use.
+The optional startup `--ngram-ram-capacity` subset keeps exact selected records and their index
+in ordinary host RAM (off by default). It ranks by scale magnitude, with separate bigram and
+trigram quotas; it does not move the table to VRAM or replace the external file. Startup checks
+host and cgroup headroom, including scan scratch. Direct reads were qualified on local ZFS
+2.4.1; the [paired RAM-subset observation](../performance.md#qwen4-capacity-table-io-and-tiers)
+does not establish whole-table RAM or container fit.

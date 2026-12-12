@@ -20,12 +20,12 @@ A tensor entry has exactly `name`, `kind`, `shape`, `format`, `layout`, `offset`
 
 - Numeric formats: `BF16`, `FP32`, `I32`, `Q4G64_F16S`, `Q5G64_F16S`, `Q6G64_F16S`, `W8G32_F16S`, `F8E4M3_ROW_F32S`, and `LQ4`.
 - Tensor layouts: `contiguous-le-v1`, `row-split-k128-v1`, `r9700-q4g64-n16-k16-v1`, `r9700-w8g32-n16-k16-v1`, `row-scaled-k128-v1`, and `r9700-lq4-n16k64-v1`.
-- `E2M1G16_E4M3FN` / `moe-expert-tiles-v1` serves the [AMD Qwen4 base artifact](qwen4-35b-a3b-artifact.md); `NVFP4` / `blockscale-k16-m128x4-v1` serves its [DFlash2 companion](qwen4-35b-a3b-artifact.md#10-optional-causal-dflash2-companion). Both pairs are available to standalone C++ binding and Python conversion; Qwen4 is not yet registered with the Engine.
+- `E2M1G16_E4M3FN` / `moe-expert-tiles-v1` serves the [AMD Qwen4 base artifact](qwen4-35b-a3b-artifact.md); `NVFP4` / `blockscale-k16-m128x4-v1` serves its [DFlash2 companion](qwen4-35b-a3b-artifact.md#10-optional-causal-dflash2-companion). Both pairs are registered in the AMD C++ binder and Python conversion tools.
 - Resource encoding: `raw-bytes-v1`.
-- Production identity: `qwen3.8-27b/r9700-lq4`.
+- Production identities: Qwen3.8-27B `r9700-lq4` (or `r9700-lq4-vision-bf16` for original BF16 Vision), and Qwen4-35B-A3B `nvfp4-fp8` (AMD RTN, with or without the appended DFlash2 companion).
 - Provisional evaluation identities: `qwen3.8-27b/r9700-int-candidate`, `qwen3.8-27b/r9700-w8g32-mse-eval`, `qwen3.8-27b/r9700-q4g64-n16k16-eval`, `qwen3.8-27b/r9700-q4-w8-n16k16-eval`, `qwen3.8-27b/r9700-q4-w8-mse-n16k16-eval`, `qwen3.8-27b/r9700-w8-bf16-embed-eval`, `qwen3.8-27b/r9700-w8-bf16-attn-qk-eval`, `qwen3.8-27b/r9700-w8-bf16-attn-vo-eval`, and `qwen3.8-27b/r9700-w8-bf16-gdn-qk-eval`.
 
-There is no compatibility format registry or runtime weight repacking. The R9700 target binds its encoded weights directly to the HIP kernels. The production LQ4 recipe and its admission gates are defined in `qwen3.8-27b-artifact.md`; evaluation identities remain conversion and qualification artifacts.
+There is no compatibility format registry or runtime weight repacking. The R9700 targets bind encoded weights directly to HIP kernels. Production recipes and their admission gates are defined in [Qwen3.8-27B](qwen3.8-27b-artifact.md) and [Qwen4-35B-A3B](qwen4-35b-a3b-artifact.md); evaluation identities remain conversion and qualification artifacts.
 
 The LQ4 naming change affects identifiers only; the numerical format, packing, and weight payloads are unchanged.
 

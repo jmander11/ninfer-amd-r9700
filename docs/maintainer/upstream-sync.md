@@ -6,6 +6,45 @@ Upstream is the RTX 5090/CUDA `dylanbrodiefafard/ninfer` repository’s `experim
 
 Reconciled through upstream `4d5c4f22bf146eeadbfb7d42ed3f141f5bf6131b` (2026-11-07), with the 2026-11-08 AMD ports below. The next sync reviews upstream changes after `4d5c4f22` against current AMD behavior. The fetched `experimental` history was force-updated after the previous `c88d194f` baseline, which remains its ancestor. Upstream previously rewrote the history containing the former `7142d4280123d9df507f863c1ae3d16f50e6476e` baseline; the 2026-10-28 reconciliation below maps its dispositions onto the current history without an ancestry merge.
 
+## Qwen4-35B-A3B partial port
+
+Source: `upstream/experimental` at `c0d8ca63ed14b36343ea062534c986fbfbb51a35`. Reviewed from
+`4d5c4f22` for the Qwen4 product and its consumers only. **The full-sync baseline is unchanged.**
+The entries below group upstream source changes (not AMD cherry-picks); a disposition of a
+shared commit applies only to its Qwen4 behavior. The 27B adaptive policy and mixed-forward
+contract are unchanged. Neither unrelated upstream commits nor the Flash-Next family are
+reconciled by this entry.
+
+| Upstream source | Qwen4 disposition on AMD |
+|---|---|
+| `238922992` HF reference and route profiles | Port the layer-streamed BF16 teacher, causal drafter oracle, panel and route tools; add represented AMD weights/PLE and matched codec controls. No upstream GPU results or Flash-Next reference thresholds. |
+| `5960f9008`, `5c615e2de`, `de5ae80e5`, `76fdb2169`, `36656c7ff`, `a4202c42e` base, table, bind and RTN preflight | Port closed inventory, offline table, RTN and exact binding. Dense FP8 reuses `F8E4M3_ROW_F32S` with BF16-derived multipliers, not `FP8_E4M3FN_ROW_BF16S`; routed expert tile words remain upstream RTN. Same string identity, **different AMD bytes**. Exclude the GPTQ study input mode and private calibration/records (`e33f56d71`, `5e7c08994`); RTN has no study dependency. |
+| `2da0e0cc2`, `e55eaf1d9`, `d06209bd3`, `cea902805` companion | Port causal companion append and complete binding; retain exact NVFP4 tile/scale/divisor layout and BF16 codebooks. Use the AMD FP8 full head and HIP causal SWA. Validate all `dflash/` objects even when execution is off. |
+| `0132b4c8e`, `20470d4d8`, `47c20d859`, `cd91a92d4`, `e6eb5cc08`, `d2e36da0d`, `842217a42`, `57ccec9ca`, `3ce4b6f6d`, `a7a7a4313`, `fd0679bb2`, `b78c9686f`, `0d35be78e` Text and companion Ops | Port active model geometries and state semantics, with native wave32 HIP schedules and represented-input oracles. The final attention input is FP8, not the earlier NVFP4 parent. Preserve FP32 split SWA accumulation. Core QSA uses AMD page order and NVFP4 or TQ; selected attention uses native codecs. Stream-mean drafter tap is not a product path. Do not port CUDA MMA layouts, PDL, capture machinery, split thresholds, or 5090 tuning. |
+| `187ea684d`, `ff5ad820a`, `5c56f9a5a`, `8d5dab463` family/leaf and startup | Port the fixed model composition and family/leaf ownership to a closed two-target Engine variant over the native scheduler. Do not import macro-selected Flash-Next leaves. Keep AMD Engine/CLI ownership, bounded ingress and registered read-only binding. |
+| `4b77fd82b`, `369d794df`, `b90d190e6`, `24a365182`, `7f6245fae` table and resident placement | Port aligned direct reads, deterministic scale-ranked RAM subset and cgroup checks; keep HIP/GTT and ordinary host I/O staging. Auto pool keeps the entire expert bank resident; explicit pool may use the fixed cold mapped tail. No moving/evicting experts. |
+| `02bb2f43d`, `44ae1b4b3`, `6dc26de78` frontend | Port tokenizer/template admission and native Qwen4 rendering and FunctionTags; reuse the AMD owning frontend, constraint grammar, transactional mask walk and Engine publication. Protocol adapters and exact numeric input handling remain common. |
+| `27031ab6d`, `fc735d840`, `a05e704fe`, `4edae571d`, `6cbf9379d`, `52cf11000`, `3bb4ce52f`, `dc64e2ea1`, `676c09555` DFlash tap, picker and continuation | Port next-mixer reads and the online adaptive law for Qwen4, with physical K0–7, fixed AMD captures, initialized sampling laws, request-local evidence, eligible probe pooling and copy-overlap timing exclusion. Version AMD continuations independently. New requests don't inherit request-local evidence from retained checkpoints; actual live resume does. Earlier upstream fixed tables/K3 default (`c41db35b4`, `1f5186522`) are superseded; exclude FX1 warm-start/table/helper code (`f59e8ee65`, `d55128618`, `351d0db25`). |
+| `7dd43af05`, `1cd81b812`, `d20e29c05`, `97de2048f`, `1e5239df4`, `1cb25f433`, `d4aa3fa68`, `fdfe442b2` tiers and pressure | Port Qwen4 exact reuse, idle preservation and bounded direct oversize retention on the AMD cache transport; reuse native ownership, claims, window credits and suspension. Use separate continuation/fingerprint metadata and preserve the 27B disk profile. Idle whole-extent accounting is for expiry only, not expert lending. This disposition doesn't assert wholesale upstream scheduler or cache-policy equivalence. |
+| `206801658`, `e8f95fb9c`, `b391884cc`, `58c435f6f`, `52dc6ef7b` parity and real modes | Port Qwen4-relevant diagnostics and Engine benchmark/scoring, with gfx1201 oracles, real integration on both codecs, and the native device checks. Exclude CUDA profiling, remote mailbox/helper fixtures, and Flash-Next lane thresholds. Upstream had no Qwen4 `tools/ppl` campaign; AMD scores named BF16-source panels. |
+| `e5ff45380`, `cbd24ed16`, `7804ac59d`, `f3860b8db`, `ab7ebefea`, `2cf644880`, `cddf6e0a1` expert-cache/helper and FX1 integrations | Excluded: Flash-Next, dual-card CUDA/HIP, F3 banks, mailbox, helper routing, runtime expert partitions/cache/eviction/refill, and KV flex borrowing. Only the bounded record read and fixed mapped-tail placement mechanisms serve this product. No NVIDIA memory constants, CUDA profilers or upstream publishes of speed/capacity. |
+
+**Startup and protocol decisions:** AMD defaults to A16 expert prefill (A8 opt-in), 2048-token
+chunks and an explicit minimum CLI pool, versus upstream A8, 4096 and automatic CLI sizing.
+Serve defaults to auto. For comparisons pin the activation, chunk, pool, codec, QSA budget and
+sampler. AMD exposes `--kv-cache nvfp4`/`tq-k4-v3` instead of `--kv-dtype`; BF16 growing KV is
+excluded. HIP graph controls apply only where supported; Qwen4 product decode requires graphs.
+No Vision, MTP, explicit verify width, optimized proposal head, public context checkpoints or
+mixed-forward Qwen4 path; no `--sage`, `--keep-frac`, `--xattn-tau`, scorer `--s3-tma`, serve
+`--mixed-forward-min-tokens`, `--expert-helper-pci`, or `--expert-residency` (`gate`, `gen5-rate`,
+`half-life`, `hysteresis`, `x4-rate`). Route counts, memory placement and numeric speculation
+logs measure the native resident route, not any helper or residency policy. Anthropic stop
+strings are honored; `stop_sequence` remains null as upstream and on 27B.
+
+See the [model and ownership contract](qwen4-35b-a3b-model.md) and
+[AMD admission evidence](../performance.md#qwen4-35b-a3b-admission). This is only a partial
+source port and no merge ancestry is asserted.
+
 ## Ladder off by default (2026-12-10)
 
 Ported ahead of the next full sync; the baseline is not advanced.

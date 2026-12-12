@@ -13,13 +13,152 @@ NInfer distinguishes four scopes:
 3. runtime phases/rounds;
 4. complete Engine inference at fixed concurrency.
 
-A result is stated only at the scope directly measured. Kernel or Op timings do not establish tokens per second. Final production selection requires a complete model artifact, numerical quality guardrails, same-candidate graph/eager parity, resolved capacity, and end-to-end C=1..16 measurements (C=1..12 under DFlash) on an otherwise idle R9700.
+A result is stated only at the scope directly measured. Kernel or Op timings do not establish tokens per second. Final production selection requires a complete model artifact, numerical quality guardrails, same-candidate graph/eager parity, resolved capacity, and end-to-end measurements over the supported concurrency range on an otherwise idle R9700 (Qwen3.8-27B up to C16, C12 with DFlash; Qwen4 up to C12).
 
 Benchmark schema 21 sums each request's active prepare, Vision and prefill service time across lanes. Aggregate prefill throughput divides all prompt tokens by that summed prefill service time. Batched decode retains the maximum shared lane duration; complete inference separately measures elapsed wall time. Service costs are not an additive wall-time decomposition. Schema 20 instead used the maximum lane prefill duration and overstated aggregate C>1 prefill throughput. Those concurrent prefill fields are ineligible for selection; retained C1, capacity, decode and independently measured whole-wall evidence remain valid in their respective scopes. The stopped attempt and valid raw results are retained in `profiles/bench/r9700-terminal-base-fp8-context-recovery-20260921/whole/closure.json` as historical evidence. The FP8 shared-context resource bridge and the benchmark-reporting bridge that re-admitted the hipBLASLt-era four-role hybrid evaluation artifact were retired with hipBLASLt (438f6a89): their bound runtime sources and qualifier no longer exist, and the Pareto, cutover, and DFlash-selection tools now reject any authority that binds either bridge.
 
-## Platform
+## Qwen4-35B-A3B admission
 
-The latest measurements use:
+These are AMD measurements from the local `profiles/qwen4/s15a/report.md` (quality and native
+capacity), `s15b/report.md` (Engine and device checks), and `s15c/report.md` (performance and 27B
+regression); the latter two paths are relative to `profiles/qwen4/`. They are not the 27B tables
+below or upstream 5090 results, and are not a substitute for the full master-promotion gates.
+Target: `qwen4-35b-a3b/nvfp4-fp8` AMD RTN base or its DFlash2
+bundle, with the matching external INT8 n-gram table. One Radeon AI PRO R9700, `gfx1201` wave32,
+ROCm 10/HIP 7.15.26333, Release G16. The speed runs used power `auto` and O_DIRECT on ZFS.
+
+### Qwen4 quality and exact execution
+
+A16, 2048-token chunks, C1/QSA512 unless varied, no DFlash in teacher/retrieval cells. The CPU
+reference streams the original BF16 checkpoint via HF; exact token IDs align all comparisons.
+The prose, code, chat and deep-QSA panels include 1,280 full-domain KL rows and 5,616 labeled
+NLL rows. An independent represented-weight control also decodes AMD weights and PLE rows,
+with HF KV. This isolates a weight/PLE substitution without forcing the GPU's private staging.
+
+| A16 profile | Pooled PPL | Mean KL vs BF16 | Pooled top-1 vs BF16 |
+|---|---:|---:|---:|
+| Original BF16 teacher | 18.5792 | — | — |
+| NVFP4 KV | 18.6561 | 0.1022 | 85.78% |
+| TQ-K4-V3 KV | 18.6809 | 0.1203 | 85.23% |
+
+Against the represented-weight control the mean KLs are 0.0542 and 0.0708, respectively. The
+TQ chat outlier localized to represented KV on an independent Hadamard/codec control; the
+A8 NVFP4 chat outlier diverged before the first QSA layer. Both opt-ins passed their gates;
+A16 and NVFP4 remain defaults. No matched 5090 quality comparison is claimed.
+
+`ninfer-ppl` scored 32,767 labeled rows of the 32K forced-ID panel (BF16 QSA512 PPL 10.6842):
+NVFP4/TQ PPL **10.7760/10.8114** at 512 blocks, **10.8090/10.8390** at 1024, and
+**10.8786/10.8858** at 2048. Each codec returned **4/4** exact raw answers at 8K/32K and **27/27**
+exact cold `ninfer-serve` answers: five depths each at 32,768/131,072/262,144 tokens with
+QSA512, five depths at 131,072 with each wider budget, one 131,072-token multi-needle case,
+and one 262,144-token block-selection case with 32 same-form distractors.
+
+The `qwen4-real` CTest label passed **26/26** cells (13 modes × two codecs), including placement,
+compact verify, fixed/adaptive DFlash, prefix/cancel reuse, SSD restart, and exact live RAM
+resume on a different lane. Per codec, K0/K7/adaptive matched ordinary on **174/174** greedy IDs,
+and graph/eager matched all 40 forced-step BF16 head rows. Nine host frontend/wire tests passed.
+Focused gfx1201 `memcheck`, `initcheck` and `racecheck` passed for QSA append/rollback, staged
+disk transport, drafter ring/tap append and wrap, and live RAM pressure/cancellation fixtures.
+These are targeted guard, poison and instrumented hazard checks, not full device tracing.
+
+### Qwen4 whole-Engine speed
+
+`ninfer-qwen4-parity lanes-bench` Engine workloads, A16 / chunk 2048 / QSA512 / NVFP4, auto pool,
+SSD table only, no KV retention. Paired fixed token inputs and output limits within each cell;
+p-less T1.5, seed 1729 plus lane index. Rates are aggregate wall tokens/s **after the last
+prefill through drain**, with end-to-end generation wall rate (including prefill, excluding load)
+in parentheses. These are not full-width decode-only rates or an exhaustive C × context grid.
+
+| Prompt | C | Ordinary | Fixed K (rate) | Adaptive |
+|---|---:|---:|---:|---:|
+| 4K prose | 1 | 91.9 (51.2) | K3: 110.1 (56.9) | 107.7 (57.1) |
+| 4K code | 2 | 154.7 (58.3) | K3: 299.9 (70.5) | 346.2 (68.1) |
+| 4K code | 4 | 228.1 (72.6) | K3: 425.4 (83.3) | 443.4 (81.1) |
+| 4K prose | 8 | 312.5 (85.2) | K2: 370.8 (85.5) | 385.8 (94.7) |
+| 4K chat | 12 | 414.7 (100.7) | K2: 531.6 (108.1) | 517.8 (107.7) |
+| 32K code | 2 | 149.1 (16.4) | K3: 263.4 (16.8) | 210.9 (16.2) |
+| 32K prose | 4 | 197.1 (9.4) | K2: 295.5 (10.4) | 271.0 (10.8) |
+| 128K prose | 1 | 87.6 (1.8) | K3: 114.8 (1.8) | 87.7 (1.8) |
+| 128K prose | 2 | 99.7 (2.0) | K3: 154.7 (2.2) | 114.9 (2.2) |
+| 256K prose | 1 | 83.6 (1.0) | K3: 99.3 (1.0) | 92.1 (1.1) |
+
+In the 4K C12 chat cell, ordinary / fixed K2 / adaptive max TTFT was **23.28 / 22.89 /
+22.84 s**; active prefill service was **23.01 / 22.48 / 22.48 s**. The respective decode-round
+counts were **266 / 138 / 129** (all rounds), with mean occupancy **11.50 / 9.33 / 8.98**.
+Adaptive accepted **1,902/3,252** proposed tokens on that cell. Earlier completion of some
+lanes can lower realized occupancy even when startup C is unchanged.
+
+The 128K C2 cell decoded at mostly or entirely C1. The complete 256K cell used the frozen
+repetitive retrieval prompt; ordinary TTFT was 90.79 s there versus 144.00 s on a separate
+prose prompt. Only the 4K C1 prose and C12 chat workloads screened every fixed K; the other
+arms are nominees. Each cell used one build, with the selected T1 GDN Op in the C8, C12,
+32K prose and C2 128K cells. Fixed and adaptive arms do not necessarily generate the same
+sampled tokens. Adaptive did not consistently beat fixed; no picker change was selected.
+
+The selected fused T1 GDN input/conv directly widens the represented FP8 words to FP32 pairs
+without the intermediate BF16 pack/unpack. In the five-layer cold-weight Op ring, HIP event
+medians fell **54.139→50.727 µs** (snapshot) and **53.683→50.315 µs** (replay record), with
+independent FP64 oracle and exact history checks. Paired ordinary 4K C1 greedy code runs kept
+**1,536/1,536** generated IDs and improved directionally; the ~6.3% gain is for the Op, not
+whole-model throughput. Expert bandwidth, full-head scans, QSA index cost and PLE host waits
+are distinct limits; a kernel-only timing cannot predict Engine speed.
+
+For a comparable 4K C4 run, supply four consecutive, distinct 4,096-token windows in a
+little-endian I32 file. Use the [shared GPU lock](maintainer/local-development.md) for actual
+inference and a fresh output directory for each arm:
+
+```bash
+source .ninfer-local.env
+flock --exclusive "$NINFER_GPU_LOCK" build-r9700/apps/ninfer-qwen4-parity lanes-bench \
+  --artifact /path/to/qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer \
+  --ngram-table /path/to/ngram_table.int8.bin --tokens /path/to/code.i32 \
+  --prompt-tokens 4096 --decode-tokens 256 --lanes 4 --prefill-chunk 2048 \
+  --kv-capacity auto --kv-cache nvfp4 --spec dflash --draft-tokens 3 \
+  --sampler p-less --temperature 1.5 --seed 1729 --allow-drain --out profiles/qwen4/lanes-k3
+```
+
+Use `--spec none` without `--draft-tokens` for ordinary decode, or `--spec auto` without
+`--draft-tokens` for adaptive DFlash2 on this bundle. These are reproduction examples, not
+additional measured cells. The qualification inputs and exact per-cell argv are named in S15c.
+
+### Qwen4 capacity, table I/O, and tiers
+
+- **Native C1 fit:** `ninfer-serve` auto pool, ordinary C1, QSA512/A16/chunk 2048, 32 MiB headroom,
+  RAM/disk off. Both codecs allocated **16,384 pages / 1,048,576 tokens**, leaving **2.52 GiB
+  NVFP4 / 3.69 GiB TQ** free after startup. All **16.88 GiB** routed weights were in VRAM, no
+  mapped tail. Startup warmed and reached ready; full-model retrieval stopped at 262,144.
+- **Shared pool:** `automatic-pool` real mode at C8 × 262,144 resolved **1,099,456 NVFP4 /
+  1,254,336 TQ** tokens with all experts resident, kept configured headroom and ran a request.
+  An explicit-pool `resident-tail` cell with about 512 MiB mapped matched all-resident greedy
+  IDs; it is not a mapped-tail speed claim. Whole-lane capacity is not `C × max_context` by default.
+  In 4K C12 NVFP4 chat, observed uploaded graphs used **6.02 / 185.13 / 881.13 MiB** for
+  ordinary / K2 / adaptive. The adaptive runtime reported **491.2 MiB** QSA payload and
+  **7,914 MiB** free at ready. Graph and payload fields are not additive memory totals.
+- **Codec A/B, 4K C4 code:** NVFP4→TQ shrank the QSA payload by **12.4%**; ordinary was
+  **228.1→227.7**, fixed K3 **425.4→419.5**, adaptive **443.4→360.1 tok/s** after prefill. The
+  adaptive run also changed committed width **4.37→3.08 tokens/row-round**; this is not an
+  isolated KV-kernel timing.
+- **N-gram subset:** a separate 4K C4 NVFP4 adaptive observation with the 256 MiB subset versus
+  SSD-only changed max TTFT **7.77→7.59 s**, post-prefill **443.4→452.7 tok/s**, and startup
+  **20.45→25.06 s**. This does not establish a general speedup or qualify whole-table RAM or
+  Docker memory fit. The external table remains required on SSD.
+- **Retained tiers:** the adaptive NVFP4 raw SSD restart test reused **16,399** tokens from each
+  host tier; cold / RAM / restarted-SSD TTFT was **4.824 / 0.065 / 0.205 s**, with exact output.
+  This is a retained-prefix observation; suspended live images never go to disk.
+
+### Qwen3.8-27B regression check for Qwen4 admission
+
+Matched Release G16 A/B against the AMD branch point with `qwen3.8-27b/r9700-lq4`, `ninfer_bench`
+C1/C6 P1024/G96, all three codecs, one warmup and three measured repetitions. Ordinary, MTP K3,
+adaptive optimized-head DFlash and resident-prefix cells matched **20,370 greedy IDs**; ordinary
+and adaptive average decode rates were within **0.5%**. C6 mixed DFlash matched **8,192 prefill
+tokens** over **40 mixed rounds** per codec with no slowdown in the matched-work control. The
+C1/C6 resident/RAM tier controls matched **192 greedy IDs** with matching image sizes, work and
+frontiers. These are measured regression cells, not a new 27B speed or backend claim.
+
+## Qwen3.8-27B platform
+
+The Qwen3.8-27B measurements below use:
 
 | Component | Value |
 |---|---|
@@ -3331,10 +3470,11 @@ The fixed K256 query/key RMSNorm route likewise assigns one row to each of eight
 
 The exact Text-MLP split view `[17408,T]` with element strides `[1,34816,34816*T,34816*T]` uses a two-dimensional feature-by-token SiLU-multiply grid at T>=128, removing generic coordinate decomposition without changing the FP32 formula or BF16 result. The immutable pre-promotion report `profiles/bench/r9700-silu-mul-split17408-2d-ab-20260904.json` (SHA-256 `a561f8b7981b836b2a5a582d093d67d087f2841efede95791aa5969a13b7bc10`) passed exact incumbent and independent FP64 checks and won every measured row. P2048 fell from 1.009159 to 0.374680 ms (2.6934x). Other layouts and T<128 retain the generic strided route; the selected gfx1201 kernel uses 9 VGPR, occupancy 16, and zero LDS/private/scratch.
 
-The whole-product benchmark builds as `build-r9700/bench/ninfer_bench`; it requires a real accepted artifact. Run its `--help` output for the exact workload options.
+The Qwen3.8-27B whole-product benchmark builds as `build-r9700/bench/ninfer_bench`; it requires a real accepted artifact. Run its `--help` output for the exact workload options.
 
-## Missing final evidence
+## Historical Qwen3.8-27B candidate gate notes
 
+This records the pre-selection campaign, not outstanding product requirements or Qwen4 gates.
 The complete 18-shard Qwen3.8-27B BF16 source and matched 8K/32K dual-A8 candidate sidecars are present. The localized deterministic scorer route is now mandatory in the implementation: hipBLAS/no rocBLAS atomics are fixed before PyTorch import, strict deterministic algorithms are enabled before backend construction, conflicts fail, and ordinary results bind the complete implementation/runtime provenance. Two fresh-process campaigns are byte-exact at 8K and 32K and therefore close the BF16 numerical authority; the unchanged dense all-Q4 sidecars have also passed offline gate recomputation against it. Its greedy argmax is diagnostic rather than an admission condition. The following remain explicitly unproven before Pareto classification:
 
 - fresh current sparse all-Q4 and mixed dense/sparse quality acquisition against that authority;
