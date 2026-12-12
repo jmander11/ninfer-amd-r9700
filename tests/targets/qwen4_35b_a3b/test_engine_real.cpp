@@ -25,17 +25,17 @@
 namespace ninfer::targets::qwen4 {
 class ProgramParityAccess {
 public:
-    using Egress = Forward::Speculation::Egress;
+    using Egress  = Forward::Speculation::Egress;
     using Ingress = Forward::Speculation::Ingress;
 };
 } // namespace ninfer::targets::qwen4
 
 namespace {
-using SpecEgress = ninfer::targets::qwen4::ProgramParityAccess::Egress;
-using SpecIngress = ninfer::targets::qwen4::ProgramParityAccess::Ingress;
+using SpecEgress                = ninfer::targets::qwen4::ProgramParityAccess::Egress;
+using SpecIngress               = ninfer::targets::qwen4::ProgramParityAccess::Ingress;
 const SpecIngress* spec_ingress = nullptr;
 std::atomic<bool> scripted_dflash{false};
-SpecEgress* spec_egress = nullptr;
+SpecEgress* spec_egress         = nullptr;
 bool speculative_graph_launched = false; // Engine worker only
 std::atomic<bool> inject_qsa_failure{false};
 std::atomic<bool> inject_sampler_failure{false};
@@ -44,27 +44,32 @@ std::atomic<std::size_t> scripted_position{0};
 std::vector<ninfer::TokenId> scripted_samples;
 // Sampler readback ABI: IDs and status first, then selected and alternative logprobs.
 constexpr auto kLanes = ninfer::targets::qwen4::kMaxLanes;
-constexpr auto kSamplerBytes = kLanes * (sizeof(ninfer::TokenId) + sizeof(std::uint32_t) +
-    sizeof(float) + ninfer::kMaximumTopLogprobs * (sizeof(ninfer::TokenId) + sizeof(float)));
+constexpr auto kSamplerBytes =
+    kLanes * (sizeof(ninfer::TokenId) + sizeof(std::uint32_t) + sizeof(float) +
+              ninfer::kMaximumTopLogprobs * (sizeof(ninfer::TokenId) + sizeof(float)));
 bool poison_sampler = false;
+
 struct RamCopyGate {
     std::atomic<bool> armed{false}, entered{false}, released{true};
 
     void arm() {
-        entered = false;
+        entered  = false;
         released = false;
-        armed = true;
+        armed    = true;
     }
+
     void release() {
-        armed = false;
+        armed    = false;
         released = true;
     }
+
     static void wait_at_copy(void* arg) {
-        auto& gate = *static_cast<RamCopyGate*>(arg);
+        auto& gate   = *static_cast<RamCopyGate*>(arg);
         gate.entered = true;
         while (!gate.released.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 };
+
 RamCopyGate save_gate, load_gate, direct_gate;
 std::atomic<std::uint64_t> restore_copies{0};
 constexpr auto kSavedCounts = ninfer::targets::qwen4::kTokenDomain;
@@ -75,18 +80,19 @@ void poison_padding_status(void* arg) {
 }
 
 void poison_late_status(void* arg) {
-    auto& result = *static_cast<SpecEgress*>(arg);
+    auto& result    = *static_cast<SpecEgress*>(arg);
     constexpr int w = ninfer::targets::qwen4::kDflashWidth;
     // Fixed K7, but the licensed physical columns can be clipped per request.
     // Only inject into a real column that was not part of the sampled walk.
     if (spec_ingress && result.counts[1] < spec_ingress->valid[1] &&
-        inject_late_spec_status.exchange(false)) result.status[w + spec_ingress->valid[1] - 1] = 1;
+        inject_late_spec_status.exchange(false))
+        result.status[w + spec_ingress->valid[1] - 1] = 1;
 }
 
 void script_spec_egress(void* arg) {
-    auto& result = *static_cast<SpecEgress*>(arg);
+    auto& result     = *static_cast<SpecEgress*>(arg);
     const auto first = scripted_position.load();
-    int n = 0;
+    int n            = 0;
     while (n < result.counts[0] && first + n < scripted_samples.size()) {
         const auto id = scripted_samples[first + n];
         // Only repeated reasoning-body words may occupy multiple columns. In
@@ -96,23 +102,30 @@ void script_spec_egress(void* arg) {
         if (id != scripted_samples.front()) break;
     }
     scripted_position.fetch_add(n);
-    if (n == 0) { result.status[0] = 1; return; }
-    result.counts[0] = n;
+    if (n == 0) {
+        result.status[0] = 1;
+        return;
+    }
+    result.counts[0]   = n;
     result.accepted[0] = n - 1;
 }
-}
+} // namespace
 
 extern "C" hipError_t __real_hipGraphLaunch(hipGraphExec_t, hipStream_t);
+
 extern "C" hipError_t __wrap_hipGraphLaunch(hipGraphExec_t graph, hipStream_t stream) {
     if (scripted_dflash) speculative_graph_launched = true;
     return __real_hipGraphLaunch(graph, stream);
 }
 
-extern "C" hipError_t __real_hipMemcpyAsync(void*, const void*, std::size_t, hipMemcpyKind, hipStream_t);
+extern "C" hipError_t __real_hipMemcpyAsync(void*, const void*, std::size_t, hipMemcpyKind,
+                                            hipStream_t);
+
 extern "C" hipError_t __wrap_hipMemcpyAsync(void* dst, const void* src, std::size_t size,
-                                           hipMemcpyKind kind, hipStream_t stream) {
+                                            hipMemcpyKind kind, hipStream_t stream) {
     using Result = ninfer::ops::QsaAppendResult;
-    if (kind == hipMemcpyDeviceToHost && size > 60U * 1024U * 1024U && direct_gate.armed.exchange(false)) {
+    if (kind == hipMemcpyDeviceToHost && size > 60U * 1024U * 1024U &&
+        direct_gate.armed.exchange(false)) {
         const auto error = hipLaunchHostFunc(stream, RamCopyGate::wait_at_copy, &direct_gate);
         if (error != hipSuccess) return error;
     }
@@ -148,12 +161,13 @@ extern "C" hipError_t __wrap_hipMemcpyAsync(void* dst, const void* src, std::siz
     // After a four-row graph has run, simulate a failed status only for its second row.
     if (kind == hipMemcpyDeviceToHost && size == 4 * sizeof(Result)) {
         if (inject_qsa_failure.exchange(false)) {
-            auto* status = const_cast<std::byte*>(static_cast<const std::byte*>(src)) +
-                           sizeof(Result) + offsetof(Result, status);
+            auto* status     = const_cast<std::byte*>(static_cast<const std::byte*>(src)) +
+                               sizeof(Result) + offsetof(Result, status);
             const auto error = hipMemsetAsync(status, 1, sizeof(Result::status), stream);
             if (error != hipSuccess) return error;
             if (spec_egress) {
-                const auto status_error = hipLaunchHostFunc(stream, poison_padding_status, spec_egress);
+                const auto status_error =
+                    hipLaunchHostFunc(stream, poison_padding_status, spec_egress);
                 if (status_error != hipSuccess) return status_error;
             }
         }
@@ -165,7 +179,7 @@ extern "C" hipError_t __wrap_hipMemcpyAsync(void* dst, const void* src, std::siz
     } else if (kind == hipMemcpyDeviceToHost && size == kSamplerBytes) {
         auto* base = const_cast<std::byte*>(static_cast<const std::byte*>(src));
         if (std::exchange(poison_sampler, false)) {
-            auto* status = base + (kLanes + 1) * sizeof(ninfer::TokenId);
+            auto* status     = base + (kLanes + 1) * sizeof(ninfer::TokenId);
             const auto error = hipMemsetD32Async(status, 1, 1, stream);
             if (error != hipSuccess) return error;
         }
@@ -196,7 +210,8 @@ PromptInput chat(const char* text, bool thinking = false) {
 RequestOptions request(std::uint32_t n, bool greedy = true) {
     RequestOptions out;
     out.execution.requested_output_tokens = n;
-    out.execution.allow_prefix_reuse = false; // ordinary parity modes explicitly request a cold route
+    out.execution.allow_prefix_reuse =
+        false; // ordinary parity modes explicitly request a cold route
     out.execution.sampling.p_less = false;
     if (greedy) out.execution.sampling.temperature = 0.0F;
     return out;
@@ -208,7 +223,8 @@ std::vector<T> read_panel(const std::filesystem::path& path) {
     check(bytes > 0 && bytes % sizeof(T) == 0, "bad panel size");
     std::vector<T> out(bytes / sizeof(T));
     std::ifstream stream(path, std::ios::binary);
-    check(static_cast<bool>(stream.read(reinterpret_cast<char*>(out.data()), bytes)), "bad panel read");
+    check(static_cast<bool>(stream.read(reinterpret_cast<char*>(out.data()), bytes)),
+          "bad panel read");
     return out;
 }
 
@@ -217,12 +233,13 @@ std::vector<TokenId> read_s8_top1(const std::filesystem::path& path, std::size_t
     std::array<unsigned char, 10> prefix{};
     stream.read(reinterpret_cast<char*>(prefix.data()), prefix.size());
     constexpr std::array<unsigned char, 8> magic{0x93, 'N', 'U', 'M', 'P', 'Y', 1, 0};
-    check(stream && std::ranges::equal(magic, std::span(prefix).first(8)), "expected S8a NPY v1 panel");
+    check(stream && std::ranges::equal(magic, std::span(prefix).first(8)),
+          "expected S8a NPY v1 panel");
     std::string header(prefix[8] + 256 * prefix[9], '\0');
     stream.read(header.data(), header.size());
     check(stream && header.find("'<i4'") != std::string::npos &&
-          header.find("'fortran_order': False") != std::string::npos &&
-          header.find("(" + std::to_string(positions) + ", 64)") != std::string::npos,
+              header.find("'fortran_order': False") != std::string::npos &&
+              header.find("(" + std::to_string(positions) + ", 64)") != std::string::npos,
           "bad S8a top-k panel header");
     std::vector<TokenId> top1;
     std::array<TokenId, 64> ids{};
@@ -235,74 +252,89 @@ std::vector<TokenId> read_s8_top1(const std::filesystem::path& path, std::size_t
 }
 
 struct CancelAfterDelta : OutputSink {
-    void publish(OutputDelta delta) override { if (!delta.text.empty()) ++deltas; }
+    void publish(OutputDelta delta) override {
+        if (!delta.text.empty()) ++deltas;
+    }
+
     int deltas = 0;
 };
 
 void smoke(Engine& engine, const std::filesystem::path& s8) {
     const auto defaults = engine.sampling_defaults();
     check(defaults.thinking.temperature == 1.0F && defaults.thinking.top_p == 0.95F &&
-          defaults.thinking.presence_penalty == 0.0F && defaults.non_thinking.temperature == 0.7F &&
-          defaults.non_thinking.top_k == 20 && defaults.non_thinking.top_p == 0.8F &&
-          defaults.non_thinking.presence_penalty == 1.5F, "wrong checkpoint presets");
-    auto greedy = request(8);
+              defaults.thinking.presence_penalty == 0.0F &&
+              defaults.non_thinking.temperature == 0.7F && defaults.non_thinking.top_k == 20 &&
+              defaults.non_thinking.top_p == 0.8F && defaults.non_thinking.presence_penalty == 1.5F,
+          "wrong checkpoint presets");
+    auto greedy                = request(8);
     greedy.output.top_logprobs = 5;
-    const auto result = engine.generate(engine.prepare(chat("What is the capital of France? Answer in one word.")), greedy);
+    const auto result          = engine.generate(
+        engine.prepare(chat("What is the capital of France? Answer in one word.")), greedy);
     check(result.content == "Paris" && result.finish_reason == FinishReason::StopToken,
           "wrong greedy answer or stop");
     check(result.content_logprobs.size() == 1 && result.content_logprobs.front().top_count == 5 &&
-          result.content_logprobs.front().token == result.generated_token_ids.front() &&
-          result.content_logprobs.front().top[0].token == result.content_logprobs.front().token &&
-          std::isfinite(result.content_logprobs.front().logprob), "missing or misaligned logprobs");
+              result.content_logprobs.front().token == result.generated_token_ids.front() &&
+              result.content_logprobs.front().top[0].token ==
+                  result.content_logprobs.front().token &&
+              std::isfinite(result.content_logprobs.front().logprob),
+          "missing or misaligned logprobs");
 
-    auto sampled = request(8, false);
+    auto sampled                    = request(8, false);
     sampled.execution.sampling.seed = 832;
-    auto draw = engine.submit(engine.prepare(chat("Name a color.")), sampled, OutputDelivery::TerminalOnly);
-    check(draw.resolved_sampling().temperature == 0.7F && draw.resolved_sampling().presence_penalty == 1.5F,
+    auto draw =
+        engine.submit(engine.prepare(chat("Name a color.")), sampled, OutputDelivery::TerminalOnly);
+    check(draw.resolved_sampling().temperature == 0.7F &&
+              draw.resolved_sampling().presence_penalty == 1.5F,
           "non-thinking preset not applied");
     const auto first = draw.wait();
     const auto again = engine.generate(engine.prepare(chat("Name a color.")), sampled);
-    check(!first.generated_token_ids.empty() && first.generated_token_ids == again.generated_token_ids,
+    check(!first.generated_token_ids.empty() &&
+              first.generated_token_ids == again.generated_token_ids,
           "seeded sampling is not repeatable across cold lanes");
 
-    auto p_less = request(8, false);
+    auto p_less                      = request(8, false);
     p_less.execution.sampling.p_less = true;
     auto typical = engine.submit(engine.prepare(chat("What is 2 + 3?", true)), p_less,
                                  OutputDelivery::TerminalOnly);
     check(typical.resolved_sampling().temperature == 1.5F && typical.resolved_sampling().p_less &&
-          !typical.wait().generated_token_ids.empty(), "p-less sampling failed");
+              !typical.wait().generated_token_ids.empty(),
+          "p-less sampling failed");
 
     auto constrained = chat("Reply with red or blue.");
-    constrained.options.output_constraint = OutputConstraint{.kind = OutputConstraintKind::Choice,
-                                                               .choices = {"red", "blue"}};
+    constrained.options.output_constraint =
+        OutputConstraint{.kind = OutputConstraintKind::Choice, .choices = {"red", "blue"}};
     const auto choice = engine.generate(engine.prepare(std::move(constrained)), request(8));
     check((choice.content == "red" || choice.content == "blue") && choice.constraint.mask_calls > 0,
           "compiled output mask did not constrain generation");
 
     auto prefix = read_panel<TokenId>(s8 / "input/prose.i32");
     prefix.resize(32);
-    auto raw = request(6);
-    raw.output.raw = true;
+    auto raw                        = request(6);
+    raw.output.raw                  = true;
     raw.stop.include_model_defaults = false;
     const auto raw_result = engine.generate(engine.prepare_tokens(std::move(prefix)), raw);
-    check(raw_result.generated_token_ids.size() == 6 && raw_result.finish_reason == FinishReason::OutputLimit,
+    check(raw_result.generated_token_ids.size() == 6 &&
+              raw_result.finish_reason == FinishReason::OutputLimit,
           "raw prompt did not reach its exact budget");
 
     std::vector<PreparedPrompt> panels;
     for (const auto* name : {"prose", "code", "chat"}) {
-        panels.push_back(engine.prepare_tokens(read_panel<TokenId>(s8 / "input" / (std::string(name) + ".i32"))));
+        panels.push_back(engine.prepare_tokens(
+            read_panel<TokenId>(s8 / "input" / (std::string(name) + ".i32"))));
     }
-    const auto scores = engine.score_many(std::move(panels),
-                                          {{.skip_tokens = 0}, {.skip_tokens = 0}, {.skip_tokens = 17}});
+    const auto scores = engine.score_many(
+        std::move(panels), {{.skip_tokens = 0}, {.skip_tokens = 0}, {.skip_tokens = 17}});
     std::size_t i = 0;
     for (const auto* name : {"prose", "code", "chat"}) {
-        const auto nll = read_panel<float>(s8 / name / "one/nll.f32");
-        const auto top1 = read_s8_top1(s8 / name / "one/topk_ids.npy", nll.size() + 1);
-        const auto skip = i == 2 ? 17U : 0U;
+        const auto nll    = read_panel<float>(s8 / name / "one/nll.f32");
+        const auto top1   = read_s8_top1(s8 / name / "one/topk_ids.npy", nll.size() + 1);
+        const auto skip   = i == 2 ? 17U : 0U;
         const auto& score = scores[i++];
         check(score.skip_tokens == skip && score.token_nlls.size() == nll.size() - skip &&
-              score.non_finite == 0, "teacher-forced panel extent differs from S8a");
-        check(std::ranges::equal(score.argmax_token_ids, std::span(top1).subspan(skip, nll.size() - skip)),
+                  score.non_finite == 0,
+              "teacher-forced panel extent differs from S8a");
+        check(std::ranges::equal(score.argmax_token_ids,
+                                 std::span(top1).subspan(skip, nll.size() - skip)),
               "teacher-forced argmax IDs differ from the corresponding S8a positions");
         float max_abs = 0;
         for (std::size_t p = skip; p < nll.size(); ++p)
@@ -322,14 +354,14 @@ void smoke(Engine& engine, const std::filesystem::path& s8) {
         input.options.preserve_thinking = true;
         return engine.prepare(std::move(input));
     };
-    auto tracked = request(24);
-    tracked.output.raw = true;
+    auto tracked                = request(24);
+    tracked.output.raw          = true;
     tracked.output.top_logprobs = 5;
-    const auto reference_start = engine.runtime_stats();
+    const auto reference_start  = engine.runtime_stats();
     for (std::size_t row = 0; row < handles.size(); ++row) {
-        auto opts = row == 2 ? tracked : request(2);
+        auto opts                              = row == 2 ? tracked : request(2);
         opts.execution.requested_output_tokens = 2;
-        handles[row] = engine.submit(prepare_fault_prompt(row), opts);
+        handles[row]                           = engine.submit(prepare_fault_prompt(row), opts);
     }
     GenerationResult compact_reference;
     for (std::size_t row = 0; row < handles.size(); ++row) {
@@ -338,65 +370,83 @@ void smoke(Engine& engine, const std::filesystem::path& s8) {
     }
     const auto before = engine.runtime_stats();
     check(before.decode_rounds - reference_start.decode_rounds == 1 &&
-          before.decode_row_rounds - reference_start.decode_row_rounds == 4 &&
-          compact_reference.content_logprobs.size() == 2, "missing matched C4 decode reference");
+              before.decode_row_rounds - reference_start.decode_row_rounds == 4 &&
+              compact_reference.content_logprobs.size() == 2,
+          "missing matched C4 decode reference");
     inject_qsa_failure = true;
     for (std::size_t row = 0; row < handles.size(); ++row) {
         auto opts = row == 2 ? tracked : request(row == 3 ? 128 : 24);
-        handles[row] = engine.submit(prepare_fault_prompt(row), opts,
-                                     row == 3 ? OutputDelivery::Streaming : OutputDelivery::TerminalOnly);
+        handles[row] =
+            engine.submit(prepare_fault_prompt(row), opts,
+                          row == 3 ? OutputDelivery::Streaming : OutputDelivery::TerminalOnly);
     }
     CancelAfterDelta sink;
-    const auto cancelled = handles.back().wait(&sink, CancellationView([&] { return sink.deltas >= 3; }));
-    check(cancelled.finish_reason == FinishReason::Cancelled && !cancelled.generated_token_ids.empty() &&
-          cancelled.generated_token_ids.size() < 128, "active cancellation failed");
+    const auto cancelled =
+        handles.back().wait(&sink, CancellationView([&] { return sink.deltas >= 3; }));
+    check(cancelled.finish_reason == FinishReason::Cancelled &&
+              !cancelled.generated_token_ids.empty() && cancelled.generated_token_ids.size() < 128,
+          "active cancellation failed");
     check(!inject_qsa_failure, "test did not execute a four-row decode");
     bool row_failed = false;
-    try { (void)handles[1].wait(); }
-    catch (const RequestError& e) { row_failed = std::string_view(e.what()).find("QSA append failed") != std::string_view::npos; }
+    try {
+        (void)handles[1].wait();
+    } catch (const RequestError& e) {
+        row_failed = std::string_view(e.what()).find("QSA append failed") != std::string_view::npos;
+    }
     check(row_failed, "QSA failure did not retire exactly the failed row");
     for (const std::size_t row : {0, 2}) {
         const auto concurrent = handles[row].wait();
-        const auto solo = engine.generate(prepare_fault_prompt(row), row == 2 ? tracked : request(24));
+        const auto solo =
+            engine.generate(prepare_fault_prompt(row), row == 2 ? tracked : request(24));
         // Batch-specific BF16 math can change a near-tied draw later in these sequences.
-        const auto ids = std::span(concurrent.generated_token_ids);
+        const auto ids       = std::span(concurrent.generated_token_ids);
         const auto reference = std::span(solo.generated_token_ids);
-        check(ids.size() == 24 && reference.size() >= 8 && std::ranges::equal(ids.first(8), reference.first(8)),
+        check(ids.size() == 24 && reference.size() >= 8 &&
+                  std::ranges::equal(ids.first(8), reference.first(8)),
               "cancellation/row failure changed another row's stable prefix or budget");
         if (row == 2) {
-            check(concurrent.content_logprobs.size() == ids.size() && solo.content_logprobs.size() >= 8,
+            check(concurrent.content_logprobs.size() == ids.size() &&
+                      solo.content_logprobs.size() >= 8,
                   "missing logprobs from the surviving row");
             for (std::size_t p = 1; p < 8; ++p) { // decode, not the prefill sample
                 const auto& compact = concurrent.content_logprobs[p];
-                const auto& single = solo.content_logprobs[p];
+                const auto& single  = solo.content_logprobs[p];
                 if (compact.token != ids[p] || compact.token != single.token ||
-                    compact.top_count != 5 || single.top_count != 5 || compact.top[0].token != compact.token ||
+                    compact.top_count != 5 || single.top_count != 5 ||
+                    compact.top[0].token != compact.token ||
                     std::abs(compact.logprob - single.logprob) >= 0.3F) {
-                    std::cerr << "logprob mismatch at " << p << ": selected=" << ids[p] << " compact="
-                              << compact.token << '/' << compact.top[0].token << '/' << compact.logprob
-                              << " solo=" << single.token << '/' << single.top[0].token << '/' << single.logprob << '\n';
-                    throw std::runtime_error("decode logprobs after row failure do not match the surviving lane");
+                    std::cerr << "logprob mismatch at " << p << ": selected=" << ids[p]
+                              << " compact=" << compact.token << '/' << compact.top[0].token << '/'
+                              << compact.logprob << " solo=" << single.token << '/'
+                              << single.top[0].token << '/' << single.logprob << '\n';
+                    throw std::runtime_error(
+                        "decode logprobs after row failure do not match the surviving lane");
                 }
             }
             // Compare all ranks on the fault-injected round to the same C4 arithmetic route.
-            const auto& actual = concurrent.content_logprobs[1];
+            const auto& actual   = concurrent.content_logprobs[1];
             const auto& expected = compact_reference.content_logprobs[1];
             check(actual.token == expected.token && actual.top_count == expected.top_count &&
-                  std::abs(actual.logprob - expected.logprob) < 2e-5F, "C4 fault changed peer logprob");
+                      std::abs(actual.logprob - expected.logprob) < 2e-5F,
+                  "C4 fault changed peer logprob");
             for (std::size_t rank = 0; rank < expected.top_count; ++rank) {
                 check(actual.top[rank].token == expected.top[rank].token &&
-                      std::abs(actual.top[rank].logprob - expected.top[rank].logprob) < 2e-5F,
+                          std::abs(actual.top[rank].logprob - expected.top[rank].logprob) < 2e-5F,
                       "C4 fault changed peer ranked logprobs");
             }
         }
     }
     const auto after = engine.runtime_stats();
-    check(after.decode_row_rounds - before.decode_row_rounds > after.decode_rounds - before.decode_rounds &&
-          after.gpu_kv_main_entitled_pages == 0 && after.gpu_kv_main_mapped_pages == 0 &&
-          engine.available(), "compact decode or settled lane release missing");
-    std::cout << "greedy/sampled/p-less/structured/raw/logprobs and C4 row failure/cancellation passed; cancelled after "
+    check(after.decode_row_rounds - before.decode_row_rounds >
+                  after.decode_rounds - before.decode_rounds &&
+              after.gpu_kv_main_entitled_pages == 0 && after.gpu_kv_main_mapped_pages == 0 &&
+              engine.available(),
+          "compact decode or settled lane release missing");
+    std::cout << "greedy/sampled/p-less/structured/raw/logprobs and C4 row failure/cancellation "
+                 "passed; cancelled after "
               << cancelled.generated_token_ids.size() << " tokens\n";
 }
+
 void fatal_sampler_failure(Engine& engine) {
     const auto committed_before = engine.runtime_stats().committed_decode_tokens;
     std::array<GenerationHandle, 4> handles;
@@ -408,39 +458,46 @@ void fatal_sampler_failure(Engine& engine) {
     }
     for (auto& handle : handles) {
         bool failed = false;
-        try { (void)handle.wait(); }
-        catch (const std::runtime_error& e) {
-            failed = std::string_view(e.what()).find("sampler produced invalid logits or token") != std::string_view::npos;
+        try {
+            (void)handle.wait();
+        } catch (const std::runtime_error& e) {
+            failed = std::string_view(e.what()).find("sampler produced invalid logits or token") !=
+                     std::string_view::npos;
         }
         check(failed, "sampler integrity error did not fail every request");
     }
     check(!inject_sampler_failure && !engine.available() &&
-          engine.runtime_stats().committed_decode_tokens == committed_before,
+              engine.runtime_stats().committed_decode_tokens == committed_before,
           "sampler failure published a round or left the Engine available");
     std::cout << "sampler integrity failure is Engine-fatal before decode publication\n";
 }
 
 void retry_twice(Engine& engine, bool dflash) {
-    auto input = chat("Find the current status.", true);
-    input.options.tool_jsons = {R"({"type":"function","function":{"name":"status","parameters":{"type":"object","properties":{}}}})"};
+    auto input               = chat("Find the current status.", true);
+    input.options.tool_jsons = {
+        R"({"type":"function","function":{"name":"status","parameters":{"type":"object","properties":{}}}})"};
     const auto word_prompt = engine.prepare(chat(" hello"));
-    const auto word = std::ranges::find_if(word_prompt.token_ids(), [&](TokenId id) {
-        return engine.token_bytes(id) == " hello";
-    });
+    const auto word        = std::ranges::find_if(
+        word_prompt.token_ids(), [&](TokenId id) { return engine.token_bytes(id) == " hello"; });
     check(word != word_prompt.token_ids().end(), "missing fixture reasoning word");
     constexpr int reasoning_tokens = 144; // enough funded output to pay for each splice
     std::string reasoning;
     for (int i = 0; i < reasoning_tokens; ++i) reasoning += " hello";
     for (const auto* id : {"first", "second"}) {
-        input.messages.push_back({.role = ChatRole::Assistant, .reasoning_content = reasoning,
-                                  .tool_calls = {{.id = id, .name = "status", .arguments_json = "{}"}}});
-        input.messages.push_back({.role = ChatRole::Tool, .parts = {{.text = "unchanged"}}, .tool_call_id = id});
+        input.messages.push_back(
+            {.role              = ChatRole::Assistant,
+             .reasoning_content = reasoning,
+             .tool_calls        = {{.id = id, .name = "status", .arguments_json = "{}"}}});
+        input.messages.push_back(
+            {.role = ChatRole::Tool, .parts = {{.text = "unchanged"}}, .tool_call_id = id});
     }
-    auto prepared = engine.prepare(input);
-    const auto ids = prepared.token_ids();
+    auto prepared    = engine.prepare(input);
+    const auto ids   = prepared.token_ids();
     const auto close = std::ranges::find(ids | std::views::reverse, 248059).base();
     check(close != ids.begin(), "missing tool close fixture");
-    const auto open = std::ranges::find(std::ranges::subrange(ids.begin(), close) | std::views::reverse, 248058).base();
+    const auto open =
+        std::ranges::find(std::ranges::subrange(ids.begin(), close) | std::views::reverse, 248058)
+            .base();
     check(open != ids.begin(), "missing tool open fixture");
     std::vector<TokenId> attempt(reasoning_tokens, *word);
     attempt.push_back(248069); // </think>
@@ -451,30 +508,31 @@ void retry_twice(Engine& engine, bool dflash) {
     scripted_samples.push_back(248069);
     scripted_samples.push_back(*word);
     scripted_samples.push_back(248046);
-    auto opts = request(static_cast<std::uint32_t>(scripted_samples.size() + 64));
-    const auto before = engine.runtime_stats();
-    scripted_dflash = dflash;
-    const auto result = engine.generate(std::move(prepared), opts);
-    scripted_dflash = false;
-    const auto after = engine.runtime_stats();
+    auto opts                   = request(static_cast<std::uint32_t>(scripted_samples.size() + 64));
+    const auto before           = engine.runtime_stats();
+    scripted_dflash             = dflash;
+    const auto result           = engine.generate(std::move(prepared), opts);
+    scripted_dflash             = false;
+    const auto after            = engine.runtime_stats();
     const auto expected_samples = scripted_samples.size();
     scripted_samples.clear();
-    check(scripted_position == expected_samples && result.finish_reason == FinishReason::StopToken &&
-          result.recovery.attempts == 2 && result.recovery.prefill_samples == 2 &&
-          result.recovery.discarded_tool_calls == 2 && result.tool_calls.empty() &&
-          result.content.find("hello") != std::string::npos,
+    check(scripted_position == expected_samples &&
+              result.finish_reason == FinishReason::StopToken && result.recovery.attempts == 2 &&
+              result.recovery.prefill_samples == 2 && result.recovery.discarded_tool_calls == 2 &&
+              result.tool_calls.empty() && result.content.find("hello") != std::string::npos,
           "two cold retries did not discard the duplicate calls and publish the replacement");
     std::cout << "duplicate tool cycle recovered with two cold re-prefills\n";
     if (dflash) {
-        const auto& stats = result.speculative;
-        const auto rows = after.decode_row_rounds - before.decode_row_rounds;
+        const auto& stats  = result.speculative;
+        const auto rows    = after.decode_row_rounds - before.decode_row_rounds;
         const auto outputs = after.committed_decode_tokens - before.committed_decode_tokens;
         check(stats.enabled && stats.rounds > 10 && stats.rounds + stats.fallback_steps == rows &&
-              stats.accepted_tokens + rows == outputs && stats.accepted_tokens > 0 &&
-              stats.drafted_tokens >= stats.accepted_tokens,
+                  stats.accepted_tokens + rows == outputs && stats.accepted_tokens > 0 &&
+                  stats.drafted_tokens >= stats.accepted_tokens,
               "DFlash recovery lost speculative work from discarded attempts");
-        std::cout << "DFlash retry drafted=" << stats.drafted_tokens << " accepted=" << stats.accepted_tokens
-                  << " rounds=" << stats.rounds << " fallback=" << stats.fallback_steps << '\n';
+        std::cout << "DFlash retry drafted=" << stats.drafted_tokens
+                  << " accepted=" << stats.accepted_tokens << " rounds=" << stats.rounds
+                  << " fallback=" << stats.fallback_steps << '\n';
     }
 }
 
@@ -492,11 +550,11 @@ void dflash_acceptance(Engine& engine) {
         "Please reason step by step, and put your final answer within \\boxed{}.",
     };
     std::uint64_t rounds = 0, accepted = 0;
-    auto opts = request(1024);
+    auto opts                        = request(1024);
     opts.stop.include_model_defaults = true;
     for (const auto* prompt : prompts) {
         const auto result = engine.generate(engine.prepare(chat(prompt, true)), opts);
-        const auto& s = result.speculative;
+        const auto& s     = result.speculative;
         check(s.enabled && s.rounds > 0, "math panel did not use DFlash");
         rounds += s.rounds;
         accepted += s.accepted_tokens;
@@ -511,20 +569,22 @@ void dflash_acceptance(Engine& engine) {
 std::array<PreparedPrompt, 2> prepare_foreign(const char* artifact) {
     EngineOptions opts;
     opts.artifact_path = artifact;
-    opts.max_context = 768;
-    opts.kv_capacity = KvCapacityPolicy::explicit_capacity(768);
+    opts.max_context   = 768;
+    opts.kv_capacity   = KvCapacityPolicy::explicit_capacity(768);
     Engine producer(opts);
     auto input = chat("Reply with red or blue.");
-    input.options.output_constraint = OutputConstraint{.kind = OutputConstraintKind::Choice,
-                                                       .choices = {"red", "blue"}};
+    input.options.output_constraint =
+        OutputConstraint{.kind = OutputConstraintKind::Choice, .choices = {"red", "blue"}};
     return {producer.prepare(input), producer.prepare(std::move(input))};
 }
 
 void reject_foreign(Engine& engine, std::array<PreparedPrompt, 2> foreign) {
     const auto rejects = [](auto fn) {
-        try { fn(); }
-        catch (const std::invalid_argument& e) {
-            return std::string_view(e.what()).find("different target frontend") != std::string_view::npos;
+        try {
+            fn();
+        } catch (const std::invalid_argument& e) {
+            return std::string_view(e.what()).find("different target frontend") !=
+                   std::string_view::npos;
         }
         return false;
     };
@@ -539,13 +599,14 @@ void bench_decode(Engine& engine, const std::filesystem::path& s8, std::uint32_t
     auto ids = read_panel<TokenId>(s8 / "input/prose.i32");
     ids.resize(64);
     for (int run = 0; run < 4; ++run) {
-        const auto before = engine.runtime_stats();
-        auto opts = request(run == 0 ? 16 : 96);
-        opts.output.raw = true;
+        const auto before                = engine.runtime_stats();
+        auto opts                        = request(run == 0 ? 16 : 96);
+        opts.output.raw                  = true;
         opts.stop.include_model_defaults = false;
         std::vector<GenerationHandle> handles;
         for (std::uint32_t i = 0; i < lanes; ++i)
-            handles.push_back(engine.submit(engine.prepare_tokens(ids), opts, OutputDelivery::TerminalOnly));
+            handles.push_back(
+                engine.submit(engine.prepare_tokens(ids), opts, OutputDelivery::TerminalOnly));
         double seconds = 0;
         for (auto& handle : handles) {
             const auto result = handle.wait();
@@ -553,69 +614,83 @@ void bench_decode(Engine& engine, const std::filesystem::path& s8, std::uint32_t
                   "decode benchmark did not reach the exact budget");
             seconds = std::max(seconds, result.timings.decode_seconds);
         }
-        const auto after = engine.runtime_stats();
+        const auto after  = engine.runtime_stats();
         const auto rounds = after.decode_rounds - before.decode_rounds;
-        const auto rows = after.decode_row_rounds - before.decode_row_rounds;
+        const auto rows   = after.decode_row_rounds - before.decode_row_rounds;
         std::cout << "C" << lanes << " run=" << run << " rounds=" << rounds << " rows=" << rows
-                  << " mean_width=" << double(rows) / rounds << " decode_tok/s=" << rows / seconds << '\n';
+                  << " mean_width=" << double(rows) / rounds << " decode_tok/s=" << rows / seconds
+                  << '\n';
     }
 }
+
 void dflash_transaction(Engine& engine, const std::filesystem::path& root) {
     auto ids = read_panel<TokenId>(root / "input/prose.i32");
     ids.resize(128);
-    auto opts = request(20);
-    opts.output.raw = true;
+    auto opts                        = request(20);
+    opts.output.raw                  = true;
     opts.stop.include_model_defaults = false;
-    opts.output.top_logprobs = 2;
-    const auto before = engine.runtime_stats();
+    opts.output.top_logprobs         = 2;
+    const auto before                = engine.runtime_stats();
     std::array<PreparedPrompt, 4> prompts;
     for (auto& prompt : prompts) prompt = engine.prepare_tokens(ids);
-    auto failed_input = ids;
+    auto failed_input    = ids;
     failed_input.front() = 31415;
-    prompts[1] = engine.prepare_tokens(failed_input);
+    prompts[1]           = engine.prepare_tokens(failed_input);
     std::array<GenerationHandle, 4> handles;
     inject_qsa_failure = true;
     for (std::size_t row = 0; row < handles.size(); ++row) {
-        auto row_opts = opts;
+        auto row_opts                         = opts;
         row_opts.execution.allow_prefix_reuse = true;
         if (row == 2) row_opts.execution.requested_output_tokens = 2; // root-only row in a W8 round
         if (row == 3) row_opts.execution.requested_output_tokens = 128;
-        handles[row] = engine.submit(std::move(prompts[row]), row_opts,
-                                     row == 3 ? OutputDelivery::Streaming : OutputDelivery::TerminalOnly);
+        handles[row] =
+            engine.submit(std::move(prompts[row]), row_opts,
+                          row == 3 ? OutputDelivery::Streaming : OutputDelivery::TerminalOnly);
     }
     CancelAfterDelta sink;
-    const auto cancelled = handles[3].wait(&sink, CancellationView([&] { return sink.deltas >= 3; }));
-    check(cancelled.finish_reason == FinishReason::Cancelled && cancelled.generated_token_ids.size() < 128,
+    const auto cancelled =
+        handles[3].wait(&sink, CancellationView([&] { return sink.deltas >= 3; }));
+    check(cancelled.finish_reason == FinishReason::Cancelled &&
+              cancelled.generated_token_ids.size() < 128,
           "DFlash cancellation did not stop publication");
     bool failed = false;
-    try { (void)handles[1].wait(); }
-    catch (const RequestError& e) { failed = std::string_view(e.what()).find("QSA append failed") != std::string_view::npos; }
-    check(failed && !inject_qsa_failure, "DFlash device status was not isolated to its compact row");
-    const auto full = handles[0].wait();
+    try {
+        (void)handles[1].wait();
+    } catch (const RequestError& e) {
+        failed = std::string_view(e.what()).find("QSA append failed") != std::string_view::npos;
+    }
+    check(failed && !inject_qsa_failure,
+          "DFlash device status was not isolated to its compact row");
+    const auto full    = handles[0].wait();
     const auto clipped = handles[2].wait();
     check(full.generated_token_ids.size() == 20 && clipped.generated_token_ids.size() == 2 &&
-          std::ranges::equal(std::span(full.generated_token_ids).first(2), clipped.generated_token_ids),
+              std::ranges::equal(std::span(full.generated_token_ids).first(2),
+                                 clipped.generated_token_ids),
           "DFlash clipped/faulted/cancelled peer changed a stable prefix or output budget");
     for (const auto* result : {&full, &clipped}) {
-        check(result->content_logprobs.size() == result->generated_token_ids.size(), "DFlash lost output logprobs");
+        check(result->content_logprobs.size() == result->generated_token_ids.size(),
+              "DFlash lost output logprobs");
         for (std::size_t i = 0; i < result->generated_token_ids.size(); ++i) {
-            check(result->content_logprobs[i].token == result->generated_token_ids[i], "DFlash logprob column mismatch");
+            check(result->content_logprobs[i].token == result->generated_token_ids[i],
+                  "DFlash logprob column mismatch");
         }
     }
     const auto after = engine.runtime_stats();
     check(after.committed_decode_tokens - before.committed_decode_tokens ==
-          19 + 1 + cancelled.generated_token_ids.size() - 1 && engine.available() &&
-          after.gpu_kv_main_entitled_pages == after.gpu_kv_main_mapped_pages,
+                  19 + 1 + cancelled.generated_token_ids.size() - 1 &&
+              engine.available() &&
+              after.gpu_kv_main_entitled_pages == after.gpu_kv_main_mapped_pages,
           "DFlash publication charged a discarded prefix or left a lifetime entitlement");
-    auto retry = opts;
+    auto retry                              = opts;
     retry.execution.requested_output_tokens = 1;
-    retry.execution.allow_prefix_reuse = true;
+    retry.execution.allow_prefix_reuse      = true;
     const auto after_fault = engine.generate(engine.prepare_tokens(failed_input), retry);
     check(after_fault.reused_prompt_tokens == 0, "unready QSA image ranked as a reusable prefix");
-    std::cout << "DFlash C4: padding status ignored; row-local QSA fault, cancellation and logprob alignment passed\n";
+    std::cout << "DFlash C4: padding status ignored; row-local QSA fault, cancellation and logprob "
+                 "alignment passed\n";
 
     // A bad but real logit column beyond the licensed chain must fail only its row.
-    auto wide = opts;
+    auto wide                              = opts;
     wide.execution.requested_output_tokens = 64;
     for (auto& prompt : prompts) prompt = engine.prepare_tokens(ids);
     inject_late_spec_status = true;
@@ -628,12 +703,14 @@ void dflash_transaction(Engine& engine, const std::filesystem::path& root) {
             check(handle.wait().generated_token_ids.size() == 64,
                   "late verifier failure changed a healthy peer");
         } catch (const RequestError& e) {
-            if (std::string_view(e.what()).find("speculative sampling failed") == std::string_view::npos)
+            if (std::string_view(e.what()).find("speculative sampling failed") ==
+                std::string_view::npos)
                 throw;
             ++late_failures;
         }
     }
-    check(late_failures == 1 && !inject_late_spec_status, "late verifier status was not isolated to one row");
+    check(late_failures == 1 && !inject_late_spec_status,
+          "late verifier status was not isolated to one row");
     check(engine.available(), "late verifier status escaped its row");
     std::cout << "DFlash C4: status after the licensed prefix failed only the affected row\n";
 }
@@ -642,35 +719,38 @@ void mask_overlap_perf(Engine& engine, std::uint32_t lanes, int k) {
     for (bool masked : {false, true}) {
         const auto prepare = [&](bool restricted) {
             auto input = chat("Write a long article about the history and architecture of Paris.");
-            if (restricted) input.options.output_constraint = OutputConstraint{
-                .kind = OutputConstraintKind::Regex, .source = R"([ -~\n]*)"};
+            if (restricted)
+                input.options.output_constraint =
+                    OutputConstraint{.kind = OutputConstraintKind::Regex, .source = R"([ -~\n]*)"};
             return engine.prepare(std::move(input));
         };
-        auto opts = request(128, false);
-        opts.execution.sampling.p_less = true;
-        opts.execution.sampling.temperature = 1.5F;
-        opts.execution.sampling.seed = 1729;
-        opts.stop.include_model_defaults = false;
-        auto warm = opts;
+        auto opts                              = request(128, false);
+        opts.execution.sampling.p_less         = true;
+        opts.execution.sampling.temperature    = 1.5F;
+        opts.execution.sampling.seed           = 1729;
+        opts.stop.include_model_defaults       = false;
+        auto warm                              = opts;
         warm.execution.requested_output_tokens = 16;
         (void)engine.generate(prepare(masked), warm);
         std::vector<PreparedPrompt> prompts;
-        for (std::uint32_t row = 0; row < lanes; ++row) prompts.push_back(prepare(masked && row == 0));
+        for (std::uint32_t row = 0; row < lanes; ++row)
+            prompts.push_back(prepare(masked && row == 0));
         const auto before = engine.runtime_stats();
         std::vector<GenerationHandle> handles;
         for (auto& prompt : prompts)
             handles.push_back(engine.submit(std::move(prompt), opts, OutputDelivery::TerminalOnly));
-        double seconds = 0;
+        double seconds           = 0;
         std::uint64_t mask_bytes = 0;
         for (auto& handle : handles) {
             const auto result = handle.wait();
-            check(result.generated_token_ids.size() == 128, "overlap cohort did not reach the budget");
+            check(result.generated_token_ids.size() == 128,
+                  "overlap cohort did not reach the budget");
             seconds = std::max(seconds, result.timings.decode_seconds);
             mask_bytes += result.constraint.mask_upload_bytes;
         }
-        const auto after = engine.runtime_stats();
+        const auto after  = engine.runtime_stats();
         const auto rounds = after.decode_rounds - before.decode_rounds;
-        const auto rows = after.decode_row_rounds - before.decode_row_rounds;
+        const auto rows   = after.decode_row_rounds - before.decode_row_rounds;
         const auto tokens = after.committed_decode_tokens - before.committed_decode_tokens;
         std::cout << "overlap " << (masked ? "masked" : "unmasked") << " C=" << lanes << " K=" << k
                   << " mean_width=" << double(rows) / rounds << " tokens=" << tokens
@@ -678,8 +758,8 @@ void mask_overlap_perf(Engine& engine, std::uint32_t lanes, int k) {
     }
 }
 
-void fixed_dflash(Engine& engine, const std::filesystem::path& root, std::uint32_t lanes,
-                  int k, bool performance, bool adaptive = false) {
+void fixed_dflash(Engine& engine, const std::filesystem::path& root, std::uint32_t lanes, int k,
+                  bool performance, bool adaptive = false) {
     for (const char* name : {"prose", "code", "chat"}) {
         auto ids = read_panel<TokenId>(root / "input" / (std::string(name) + ".i32"));
         ids.resize(128);
@@ -690,39 +770,45 @@ void fixed_dflash(Engine& engine, const std::filesystem::path& root, std::uint32
             // the same represented token history at every capture width.
             ids.insert(ids.end(), {580, 4561});
         }
-        auto opts = request(performance ? 128 : panel == "prose" ? 20 : panel == "code" ? 16 : 6,
-                            !performance);
-        opts.output.raw = true;
+        auto opts                        = request(performance        ? 128
+                                                   : panel == "prose" ? 20
+                                                   : panel == "code"  ? 16
+                                                                      : 6,
+                                                   !performance);
+        opts.output.raw                  = true;
         opts.stop.include_model_defaults = false;
         if (!performance) opts.output.top_logprobs = 2;
         if (performance) {
-            opts.execution.sampling.p_less = true;
+            opts.execution.sampling.p_less      = true;
             opts.execution.sampling.temperature = 1.5F;
-            opts.execution.sampling.seed = 1729;
+            opts.execution.sampling.seed        = 1729;
         }
         // Warm up the backend and give every cell the same prompt and output budget.
         if (performance) {
-            auto warm = opts;
+            auto warm                              = opts;
             warm.execution.requested_output_tokens = 12;
             (void)engine.generate(engine.prepare_tokens(ids), warm);
         }
         const auto before = engine.runtime_stats();
         std::vector<GenerationHandle> handles;
         for (std::uint32_t lane = 0; lane < lanes; ++lane)
-            handles.push_back(engine.submit(engine.prepare_tokens(ids), opts, OutputDelivery::TerminalOnly));
-        double seconds = 0;
+            handles.push_back(
+                engine.submit(engine.prepare_tokens(ids), opts, OutputDelivery::TerminalOnly));
+        double seconds         = 0;
         std::uint64_t accepted = 0, drafted = 0, rounds = 0, fallback = 0;
         for (std::size_t row = 0; row < handles.size(); ++row) {
             const auto r = handles[row].wait();
-            check(r.generated_token_ids.size() == opts.execution.requested_output_tokens, "fixed-DFlash budget mismatch");
+            check(r.generated_token_ids.size() == opts.execution.requested_output_tokens,
+                  "fixed-DFlash budget mismatch");
             check(r.speculative.enabled == (k >= 0), "wrong backend at publication");
             if (k >= 0) {
                 check(r.speculative.draft_window == static_cast<std::uint32_t>(k) &&
-                    r.speculative.accepted_tokens <= r.speculative.drafted_tokens,
-                    "fixed-DFlash statistics do not describe the published chain");
+                          r.speculative.accepted_tokens <= r.speculative.drafted_tokens,
+                      "fixed-DFlash statistics do not describe the published chain");
                 if (!adaptive) {
                     for (int arm = 1; arm < k; ++arm)
-                        check(r.speculative.rounds_per_draft[arm] == 0, "fixed width unexpectedly changed");
+                        check(r.speculative.rounds_per_draft[arm] == 0,
+                              "fixed width unexpectedly changed");
                 }
             }
             accepted += r.speculative.accepted_tokens;
@@ -734,42 +820,48 @@ void fixed_dflash(Engine& engine, const std::filesystem::path& root, std::uint32
                 std::cout << "tokens " << name << ' ' << row;
                 for (auto token : r.generated_token_ids) std::cout << ' ' << token;
                 std::cout << '\n';
-                check(r.content_logprobs.size() == r.generated_token_ids.size(), "missing fixed-DFlash raw logprobs");
+                check(r.content_logprobs.size() == r.generated_token_ids.size(),
+                      "missing fixed-DFlash raw logprobs");
                 std::cout << "margins " << name << ' ' << row;
                 for (std::size_t at = 0; at < r.content_logprobs.size(); ++at) {
                     const auto& record = r.content_logprobs[at];
-                    check(record.token == r.generated_token_ids[at] && record.top[0].token == record.token,
+                    check(record.token == r.generated_token_ids[at] &&
+                              record.top[0].token == record.token,
                           "greedy logprob alignment failed");
                     std::cout << ' ' << record.top[0].logprob - record.top[1].logprob;
                 }
                 std::cout << '\n';
             }
         }
-        const auto after = engine.runtime_stats();
+        const auto after        = engine.runtime_stats();
         const auto batch_rounds = after.decode_rounds - before.decode_rounds;
-        const auto row_rounds = after.decode_row_rounds - before.decode_row_rounds;
-        const auto tokens = after.committed_decode_tokens - before.committed_decode_tokens;
-        check(tokens == lanes * (opts.execution.requested_output_tokens - 1), "decode publication counter mismatch");
-        if (k >= 0) check(rounds + fallback == row_rounds && accepted + rounds + fallback == tokens,
-                          "speculative stats disagree with the executor's published token count");
-        std::cout << "fixed " << name << " C=" << lanes << " K=" << k << " row_rounds=" << row_rounds
+        const auto row_rounds   = after.decode_row_rounds - before.decode_row_rounds;
+        const auto tokens       = after.committed_decode_tokens - before.committed_decode_tokens;
+        check(tokens == lanes * (opts.execution.requested_output_tokens - 1),
+              "decode publication counter mismatch");
+        if (k >= 0)
+            check(rounds + fallback == row_rounds && accepted + rounds + fallback == tokens,
+                  "speculative stats disagree with the executor's published token count");
+        std::cout << "fixed " << name << " C=" << lanes << " K=" << k
+                  << " row_rounds=" << row_rounds
                   << " mean_width=" << double(row_rounds) / batch_rounds << " accepted=" << accepted
                   << " drafted=" << drafted << " length=" << double(tokens) / row_rounds
                   << " decode_tok/s=" << tokens / seconds << '\n';
     }
     if (!performance) {
-        auto input = chat("Answer with a JSON object: {\"city\":\"Paris\"}.");
-        input.options.output_constraint = OutputConstraint{.kind = OutputConstraintKind::Regex,
-            .source = R"(\{"city":"Paris"\})"};
-        auto opts = request(32);
-        opts.output.top_logprobs = 5;
-        const auto result = engine.generate(engine.prepare(std::move(input)), opts);
+        auto input                      = chat("Answer with a JSON object: {\"city\":\"Paris\"}.");
+        input.options.output_constraint = OutputConstraint{.kind   = OutputConstraintKind::Regex,
+                                                           .source = R"(\{"city":"Paris"\})"};
+        auto opts                       = request(32);
+        opts.output.top_logprobs        = 5;
+        const auto result               = engine.generate(engine.prepare(std::move(input)), opts);
         check(result.content == R"({"city":"Paris"})", "masked fixed-DFlash decode failed");
         std::cout << "masked";
         for (auto id : result.generated_token_ids) std::cout << ' ' << id;
         std::cout << '\n';
     }
 }
+
 void lanes_bench(Engine& engine, const std::filesystem::path& root, std::uint32_t lanes,
                  std::string_view arm, std::uint64_t seed, bool trace = false) {
     constexpr std::uint32_t prefix = 256, outputs = 256;
@@ -777,22 +869,23 @@ void lanes_bench(Engine& engine, const std::filesystem::path& root, std::uint32_
     check(memory.mapped_host_expert_bytes == 0, "lanes-bench requires fully resident experts");
     std::cout << "graphs_bytes=" << memory.device_graph_observed_bytes << "\n";
     const auto warm_ids = read_panel<TokenId>(root / "input/prose.i32");
-    (void)engine.generate(engine.prepare_tokens({warm_ids.begin(), warm_ids.begin() + prefix}), request(1));
+    (void)engine.generate(engine.prepare_tokens({warm_ids.begin(), warm_ids.begin() + prefix}),
+                          request(1));
     for (const std::string_view panel : {"prose", "code", "chat"}) {
         const auto ids = read_panel<TokenId>(root / "input" / (std::string(panel) + ".i32"));
         for (const bool greedy : {true, false}) {
-            auto opts = request(outputs, greedy);
-            opts.output.raw = true;
+            auto opts                        = request(outputs, greedy);
+            opts.output.raw                  = true;
             opts.stop.include_model_defaults = false;
             if (!greedy) {
-                opts.execution.sampling.p_less = true;
+                opts.execution.sampling.p_less      = true;
                 opts.execution.sampling.temperature = 1.5F;
             }
             const auto before = engine.runtime_stats();
             std::vector<GenerationHandle> handles;
             for (std::uint32_t row = 0; row < lanes; ++row) {
                 opts.execution.sampling.seed = seed + row;
-                const auto begin = ids.begin() + 16 * row;
+                const auto begin             = ids.begin() + 16 * row;
                 handles.push_back(engine.submit(engine.prepare_tokens({begin, begin + prefix}),
                                                 opts, OutputDelivery::TerminalOnly));
             }
@@ -801,9 +894,11 @@ void lanes_bench(Engine& engine, const std::filesystem::path& root, std::uint32_
             std::uint64_t accepted = 0, drafted = 0;
             for (std::size_t row = 0; row < handles.size(); ++row) {
                 const auto result = handles[row].wait();
-                check(result.generated_token_ids.size() == outputs, "lanes-bench output extent mismatch");
+                check(result.generated_token_ids.size() == outputs,
+                      "lanes-bench output extent mismatch");
                 if (trace) {
-                    std::cout << "trace-tokens " << panel << ' ' << (greedy ? "greedy" : "pless") << ' ' << row;
+                    std::cout << "trace-tokens " << panel << ' ' << (greedy ? "greedy" : "pless")
+                              << ' ' << row;
                     for (auto token : result.generated_token_ids) std::cout << ' ' << token;
                     std::cout << '\n';
                 }
@@ -814,28 +909,30 @@ void lanes_bench(Engine& engine, const std::filesystem::path& root, std::uint32_
                 for (std::size_t k = 0; k < result.speculative.rounds_per_draft.size(); ++k)
                     hist[k] += result.speculative.rounds_per_draft[k];
             }
-            const auto after = engine.runtime_stats();
+            const auto after  = engine.runtime_stats();
             const auto rounds = after.decode_rounds - before.decode_rounds;
-            const auto rows = after.decode_row_rounds - before.decode_row_rounds;
+            const auto rows   = after.decode_row_rounds - before.decode_row_rounds;
             const auto tokens = after.committed_decode_tokens - before.committed_decode_tokens;
             check(tokens == lanes * (outputs - 1), "lanes-bench publication counter mismatch");
             if (arm != "-1") {
                 check(std::accumulate(hist.begin(), hist.end(), std::uint64_t{0}) == rows &&
-                      accepted + rows == tokens && accepted <= drafted,
+                          accepted + rows == tokens && accepted <= drafted,
                       "lanes-bench speculative stats disagree with the published batch");
             }
-            std::cout << "bench " << panel << ' ' << (greedy ? "greedy" : "pless")
-                      << " C=" << lanes << " arm=" << arm << " seed=" << seed
-                      << " decode_tok/s=" << tokens / seconds << " mean_width=" << double(rows) / rounds
-                      << " accepted=" << accepted << " drafted=" << drafted << " K_hist=";
+            std::cout << "bench " << panel << ' ' << (greedy ? "greedy" : "pless") << " C=" << lanes
+                      << " arm=" << arm << " seed=" << seed << " decode_tok/s=" << tokens / seconds
+                      << " mean_width=" << double(rows) / rounds << " accepted=" << accepted
+                      << " drafted=" << drafted << " K_hist=";
             for (std::size_t k = 0; k < hist.size(); ++k) std::cout << (k ? "," : "") << hist[k];
             std::cout << std::endl;
         }
     }
 }
+
 std::pair<PromptInput, std::uint32_t> system_chat(Engine& engine, int target, const char* user) {
     auto input = chat(user);
-    input.messages.insert(input.messages.begin(), ChatMessage{.role = ChatRole::System, .parts = {{}}});
+    input.messages.insert(input.messages.begin(),
+                          ChatMessage{.role = ChatRole::System, .parts = {{}}});
     int repeats = target - 5;
     for (int attempt = 0; attempt < 4; ++attempt) {
         auto& text = input.messages[0].parts[0].text;
@@ -849,7 +946,7 @@ std::pair<PromptInput, std::uint32_t> system_chat(Engine& engine, int target, co
             rendered += engine.token_bytes(token);
         }
         const auto boundary = rendered.find("<|im_start|>user\n");
-        const auto found = std::ranges::find(offsets, boundary);
+        const auto found    = std::ranges::find(offsets, boundary);
         check(found != offsets.end(), "renderer did not end the system prompt at a token boundary");
         const auto actual = static_cast<int>(found - offsets.begin());
         if (actual == target) return {std::move(input), static_cast<std::uint32_t>(actual)};
@@ -859,31 +956,33 @@ std::pair<PromptInput, std::uint32_t> system_chat(Engine& engine, int target, co
 }
 
 RequestOptions reuse_request(std::uint32_t output = 1, bool read = true, bool write = true) {
-    auto opts = request(output);
+    auto opts                         = request(output);
     opts.execution.allow_prefix_reuse = read;
-    opts.execution.cache_write = write;
-    opts.output.raw = true;
-    opts.stop.include_model_defaults = false;
+    opts.execution.cache_write        = write;
+    opts.output.raw                   = true;
+    opts.stop.include_model_defaults  = false;
     return opts;
 }
 
 void require_hit(const GenerationResult& hit, const GenerationResult& cold, std::uint32_t count,
-                 PrefixReuseSource source, PrefixReusePath path = PrefixReusePath::AppendAtFrontier) {
+                 PrefixReuseSource source,
+                 PrefixReusePath path = PrefixReusePath::AppendAtFrontier) {
     if (!(hit.reused_prompt_tokens == count && hit.prefix_reuse_source == source &&
           hit.prefix_reuse_path == path && hit.generated_token_ids == cold.generated_token_ids)) {
         std::cerr << "prefix challenge expected=" << count << ',' << int(source) << ',' << int(path)
-                  << " got=" << hit.reused_prompt_tokens << ',' << int(hit.prefix_reuse_source) << ','
-                  << int(hit.prefix_reuse_path) << " next=" << hit.generated_token_ids.front()
+                  << " got=" << hit.reused_prompt_tokens << ',' << int(hit.prefix_reuse_source)
+                  << ',' << int(hit.prefix_reuse_path)
+                  << " next=" << hit.generated_token_ids.front()
                   << " cold=" << cold.generated_token_ids.front() << '\n';
         throw std::runtime_error("Qwen4 exact continuation challenge failed");
     }
 }
 
 void replay_at_reused_frontier(Engine& engine) {
-    auto input = chat("Name two prime numbers.");
+    auto input                      = chat("Name two prime numbers.");
     input.options.preserve_thinking = true;
-    const auto prompt = engine.prepare(input);
-    const auto ids = prompt.token_ids();
+    const auto prompt               = engine.prepare(input);
+    const auto ids                  = prompt.token_ids();
     const auto cold = engine.generate(engine.prepare(input), reuse_request(5, false, false));
     (void)engine.generate(engine.prepare_tokens({ids.begin(), ids.end()}), reuse_request());
     const auto typed = engine.generate(engine.prepare(input), reuse_request(5));
@@ -899,14 +998,16 @@ void retained_parity(Engine& engine, const std::filesystem::path& root) {
     for (const auto n : {3u, 4u, 5u, 63u, 64u, 65u}) {
         std::vector<TokenId> prefix(ids.begin(), ids.begin() + n);
         prefix.front() = 2000 + n; // independent prefixes across cases
-        auto extended = prefix;
+        auto extended  = prefix;
         extended.insert(extended.end(), ids.begin() + n, ids.begin() + n + 5);
-        const auto cold = engine.generate(engine.prepare_tokens(extended), reuse_request(4, false, false));
-        const auto seed = engine.generate(engine.prepare_tokens(prefix), reuse_request());
+        const auto cold =
+            engine.generate(engine.prepare_tokens(extended), reuse_request(4, false, false));
+        const auto seed  = engine.generate(engine.prepare_tokens(prefix), reuse_request());
         const auto exact = engine.generate(engine.prepare_tokens(prefix), reuse_request());
         require_hit(exact, seed, n, PrefixReuseSource::VramResident);
         // A fork must be able to cross a page/index block without changing the source image.
-        const auto fork = engine.generate(engine.prepare_tokens(extended), reuse_request(4, true, false));
+        const auto fork =
+            engine.generate(engine.prepare_tokens(extended), reuse_request(4, true, false));
         require_hit(fork, cold, n, PrefixReuseSource::VramResident);
         const auto again = engine.generate(engine.prepare_tokens(prefix), reuse_request());
         require_hit(again, seed, n, PrefixReuseSource::VramResident);
@@ -919,65 +1020,84 @@ void retained_parity(Engine& engine, const std::filesystem::path& root) {
         const auto occupy = engine.generate(engine.prepare_tokens(extended), reuse_request(4));
         require_hit(occupy, cold, n, PrefixReuseSource::VramResident);
         const auto rollback = engine.generate(engine.prepare_tokens(prefix), reuse_request());
-        require_hit(rollback, seed, n, PrefixReuseSource::VramResident, PrefixReusePath::RestoreTurnRollback);
+        require_hit(rollback, seed, n, PrefixReuseSource::VramResident,
+                    PrefixReusePath::RestoreTurnRollback);
     }
     // A newer disposable is still the victim ahead of an older original.
     std::vector<TokenId> original_for_reclaim(ids.begin() + 100, ids.begin() + 116);
     auto branch = original_for_reclaim;
     branch.push_back(ids[116]);
-    const auto reclaim_seed = engine.generate(engine.prepare_tokens(original_for_reclaim), reuse_request());
+    const auto reclaim_seed =
+        engine.generate(engine.prepare_tokens(original_for_reclaim), reuse_request());
     (void)engine.generate(engine.prepare_tokens(branch), reuse_request(1, true, false));
     (void)engine.generate(engine.prepare_tokens({1888}), reuse_request());
-    const auto reclaim_survivor = engine.generate(engine.prepare_tokens(original_for_reclaim), reuse_request());
-    require_hit(reclaim_survivor, reclaim_seed, original_for_reclaim.size(), PrefixReuseSource::VramResident);
+    const auto reclaim_survivor =
+        engine.generate(engine.prepare_tokens(original_for_reclaim), reuse_request());
+    require_hit(reclaim_survivor, reclaim_seed, original_for_reclaim.size(),
+                PrefixReuseSource::VramResident);
     check(engine.generate(engine.prepare_tokens(branch), reuse_request()).reused_prompt_tokens ==
-              original_for_reclaim.size(), "newer disposable was not evicted first");
+              original_for_reclaim.size(),
+          "newer disposable was not evicted first");
 
     const auto input = chat("Name two prime numbers.");
-    const auto cold = engine.generate(engine.prepare(input), reuse_request(4, false, false));
+    const auto cold  = engine.generate(engine.prepare(input), reuse_request(4, false, false));
     (void)engine.generate(engine.prepare(input), reuse_request(4));
     const auto rewrite = engine.generate(engine.prepare(input), reuse_request(4));
     require_hit(rewrite, cold, engine.prepare(input).summary().prompt_tokens - 1,
                 PrefixReuseSource::VramResident, PrefixReusePath::RestoreTurnCheckpoint);
     // Occupied retained slots are not a score destination without explicit reclamation.
     const auto scored = engine.score(engine.prepare(input), ScoreOptions{});
-    check(scored.tokens_scored != 0 && engine.available(), "scoring could not acquire a retained lane");
+    check(scored.tokens_scored != 0 && engine.available(),
+          "scoring could not acquire a retained lane");
     std::vector<TokenId> recorded(ids.begin() + 200, ids.begin() + 265);
     const auto walk = engine.generate(engine.prepare_tokens(recorded), reuse_request(9));
-    recorded.insert(recorded.end(), walk.generated_token_ids.begin(), walk.generated_token_ids.end());
+    recorded.insert(recorded.end(), walk.generated_token_ids.begin(),
+                    walk.generated_token_ids.end());
     const auto next_turn = engine.generate(engine.prepare_tokens(recorded), reuse_request());
-    check(next_turn.reused_prompt_tokens + 1 == recorded.size(), "sampled anchor entered the committed ledger");
+    check(next_turn.reused_prompt_tokens + 1 == recorded.size(),
+          "sampled anchor entered the committed ledger");
 
     std::vector<TokenId> original(ids.begin() + 300, ids.begin() + 365);
-    const auto seed = engine.generate(engine.prepare_tokens(original), reuse_request());
+    const auto seed  = engine.generate(engine.prepare_tokens(original), reuse_request());
     auto long_suffix = original;
     long_suffix.insert(long_suffix.end(), ids.begin(), ids.begin() + 150);
-    const auto computed = engine.runtime_stats().computed_prefill_tokens;
-    const auto cancelled = engine.generate(engine.prepare_tokens(long_suffix), reuse_request(4), nullptr,
-        CancellationView([&] { return engine.runtime_stats().computed_prefill_tokens > computed + 4; }));
-    check(cancelled.finish_reason == FinishReason::Cancelled && cancelled.generated_token_ids.empty() &&
-              cancelled.timings.prefill_seconds > 0,
+    const auto computed  = engine.runtime_stats().computed_prefill_tokens;
+    const auto cancelled = engine.generate(
+        engine.prepare_tokens(long_suffix), reuse_request(4), nullptr, CancellationView([&] {
+            return engine.runtime_stats().computed_prefill_tokens > computed + 4;
+        }));
+    check(cancelled.finish_reason == FinishReason::Cancelled &&
+              cancelled.generated_token_ids.empty() && cancelled.timings.prefill_seconds > 0,
           "occupied suffix prefill cancellation lost its target timing or published a sample");
     const auto rolled_back = engine.generate(engine.prepare_tokens(original), reuse_request());
     require_hit(rolled_back, seed, original.size(), PrefixReuseSource::VramResident);
-    std::cout << "VRAM exact/strict/fork/rollback 3/4/5/63/64/65; rewrite, input ledger, cancellation and idle scoring passed\n";
+    std::cout << "VRAM exact/strict/fork/rollback 3/4/5/63/64/65; rewrite, input ledger, "
+                 "cancellation and idle scoring passed\n";
 }
 
 GenerationResult cancel_at_copy(Engine& engine, std::vector<TokenId> ids, RequestOptions options,
                                 RamCopyGate& gate) {
     gate.arm();
-    struct ReleaseGate { RamCopyGate& gate; ~ReleaseGate() { gate.release(); } } release{gate};
-    auto pending = engine.submit(engine.prepare_tokens(std::move(ids)), options);
+
+    struct ReleaseGate {
+        RamCopyGate& gate;
+
+        ~ReleaseGate() { gate.release(); }
+    } release{gate};
+
+    auto pending          = engine.submit(engine.prepare_tokens(std::move(ids)), options);
     unsigned cancel_polls = 0;
-    auto result = pending.wait(nullptr, CancellationView([&] {
-        if (!gate.entered) return false;
-        // The first true return publishes cancellation. Only unblock the stream on
-        // the next poll, which is sequenced after that store in GenerationHandle::wait.
-        if (++cancel_polls == 2) gate.release();
-        return true;
-    }));
+    auto result           = pending.wait(nullptr, CancellationView([&] {
+                                   if (!gate.entered) return false;
+                                   // The first true return publishes cancellation. Only unblock the
+                                   // stream on the next poll, which is sequenced after that store
+                                   // in GenerationHandle::wait.
+                                   if (++cancel_polls == 2) gate.release();
+                                   return true;
+                                         }));
     check(cancel_polls >= 2 && result.finish_reason == FinishReason::Cancelled &&
-              result.generated_token_ids.empty(), "request did not cancel while the copy was held");
+              result.generated_token_ids.empty(),
+          "request did not cancel while the copy was held");
     return result;
 }
 
@@ -992,14 +1112,16 @@ void cancel_resident(Engine& engine, const std::filesystem::path& root) {
     const auto ids = read_panel<TokenId>(root / "input/prose.i32");
     std::vector<TokenId> source(ids.begin(), ids.begin() + 16);
     const auto seed = engine.generate(engine.prepare_tokens(source), reuse_request(7));
-    check(seed.timings.decode_seconds > 0 && seed.speculative.rounds + seed.speculative.fallback_steps > 0,
+    check(seed.timings.decode_seconds > 0 &&
+              seed.speculative.rounds + seed.speculative.fallback_steps > 0,
           "cancellation fixture needs a retained DFlash occupant with completed work");
-    source.insert(source.end(), seed.generated_token_ids.begin(), seed.generated_token_ids.end() - 1);
+    source.insert(source.end(), seed.generated_token_ids.begin(),
+                  seed.generated_token_ids.end() - 1);
     (void)engine.generate(engine.prepare_tokens({9017}), reuse_request());
     // Reserving two pages for this exact hit forces a save of the peer's page, but
     // must leave the target resident source and its old counters intact until prefill starts.
     const auto load_count = restore_copies.load();
-    const auto cancelled = cancel_at_copy(engine, source, reuse_request(100), save_gate);
+    const auto cancelled  = cancel_at_copy(engine, source, reuse_request(100), save_gate);
     require_no_target_work(cancelled);
     check(cancelled.kv_ram_save_seconds > 0 && restore_copies == load_count,
           "in-place presampling cancellation unexpectedly restored RAM or lost its victim save");
@@ -1008,14 +1130,17 @@ void cancel_resident(Engine& engine, const std::filesystem::path& root) {
                 source.size(), PrefixReuseSource::VramResident);
 
     const auto committed = engine.runtime_stats().committed_decode_tokens;
-    const auto aborted = engine.generate(engine.prepare_tokens({ids.begin() + 16, ids.begin() + 32}),
-        reuse_request(100, false, false), nullptr,
-        CancellationView([&] { return engine.runtime_stats().committed_decode_tokens >= committed + 2; }));
+    const auto aborted =
+        engine.generate(engine.prepare_tokens({ids.begin() + 16, ids.begin() + 32}),
+                        reuse_request(100, false, false), nullptr, CancellationView([&] {
+                            return engine.runtime_stats().committed_decode_tokens >= committed + 2;
+                        }));
     check(aborted.finish_reason == FinishReason::Cancelled && aborted.timings.prefill_seconds > 0 &&
               aborted.timings.decode_seconds > 0 && aborted.speculative.enabled &&
               aborted.speculative.rounds + aborted.speculative.fallback_steps > 0,
           "aborting a non-retainable executing lane erased its actual work");
-    std::cout << "Cancelled resident reservation reports no target work; cancelled decode keeps DFlash statistics\n";
+    std::cout << "Cancelled resident reservation reports no target work; cancelled decode keeps "
+                 "DFlash statistics\n";
 }
 
 void ram_parity(Engine& engine, const std::filesystem::path& root) {
@@ -1023,30 +1148,35 @@ void ram_parity(Engine& engine, const std::filesystem::path& root) {
     for (const auto n : {3u, 4u, 5u, 63u, 64u, 65u}) {
         std::vector<TokenId> prefix(ids.begin(), ids.begin() + n);
         prefix.front() = 3000 + n;
-        auto suffix = prefix;
+        auto suffix    = prefix;
         suffix.insert(suffix.end(), ids.begin() + n, ids.begin() + n + 5);
-        const auto baseline = engine.generate(engine.prepare_tokens(suffix), reuse_request(4, false, false));
-        const auto first = engine.generate(engine.prepare_tokens(prefix), reuse_request());
+        const auto baseline =
+            engine.generate(engine.prepare_tokens(suffix), reuse_request(4, false, false));
+        const auto first  = engine.generate(engine.prepare_tokens(prefix), reuse_request());
         const auto occupy = engine.generate(engine.prepare_tokens(suffix), reuse_request(4));
         require_hit(occupy, baseline, n, PrefixReuseSource::VramResident);
-        (void)engine.generate(engine.prepare_tokens({1000 + static_cast<TokenId>(n)}), reuse_request());
+        (void)engine.generate(engine.prepare_tokens({1000 + static_cast<TokenId>(n)}),
+                              reuse_request());
         const auto rollback = engine.generate(engine.prepare_tokens(prefix), reuse_request());
-        require_hit(rollback, first, n, PrefixReuseSource::HostRam, PrefixReusePath::RestoreTurnRollback);
-        const auto fork = engine.generate(engine.prepare_tokens(suffix), reuse_request(4, true, false));
+        require_hit(rollback, first, n, PrefixReuseSource::HostRam,
+                    PrefixReusePath::RestoreTurnRollback);
+        const auto fork =
+            engine.generate(engine.prepare_tokens(suffix), reuse_request(4, true, false));
         require_hit(fork, baseline, n, PrefixReuseSource::HostRam);
         const auto again = engine.generate(engine.prepare_tokens(prefix), reuse_request());
         require_hit(again, first, n, PrefixReuseSource::HostRam);
     }
     const auto rewritten = chat("Give an example of a food.");
-    const auto cold_rewrite = engine.generate(engine.prepare(rewritten), reuse_request(4, false, false));
+    const auto cold_rewrite =
+        engine.generate(engine.prepare(rewritten), reuse_request(4, false, false));
     (void)engine.generate(engine.prepare(rewritten), reuse_request(4));
     (void)engine.generate(engine.prepare_tokens({789}), reuse_request());
     const auto rewrite = engine.generate(engine.prepare(rewritten), reuse_request(4));
     require_hit(rewrite, cold_rewrite, engine.prepare(rewritten).summary().prompt_tokens - 1,
                 PrefixReuseSource::HostRam, PrefixReusePath::RestoreTurnCheckpoint);
 
-    const auto [first, system] = system_chat(engine, 65, "Name two prime numbers.");
-    auto branch = first;
+    const auto [first, system]                = system_chat(engine, 65, "Name two prime numbers.");
+    auto branch                               = first;
     branch.messages.back().parts.front().text = "Name one planet.";
     const auto baseline = engine.generate(engine.prepare(branch), reuse_request(5, false, false));
     (void)engine.generate(engine.prepare(first), reuse_request());
@@ -1059,7 +1189,8 @@ void ram_parity(Engine& engine, const std::filesystem::path& root) {
     const auto original = engine.generate(engine.prepare_tokens(preserved), reuse_request());
     for (auto* gate : {&save_gate, &load_gate}) {
         const auto load_count = restore_copies.load();
-        const auto cancelled = cancel_at_copy(engine, preserved, reuse_request(8, true, false), *gate);
+        const auto cancelled =
+            cancel_at_copy(engine, preserved, reuse_request(8, true, false), *gate);
         require_no_target_work(cancelled);
         const bool during_save = gate == &save_gate;
         check((restore_copies == load_count) == during_save && cancelled.kv_ram_save_seconds > 0 &&
@@ -1069,9 +1200,11 @@ void ram_parity(Engine& engine, const std::filesystem::path& root) {
         require_hit(survived, original, preserved.size(), PrefixReuseSource::HostRam);
     }
 
-    const auto fork = engine.generate(engine.prepare_tokens(preserved), reuse_request(4, true, false));
+    const auto fork =
+        engine.generate(engine.prepare_tokens(preserved), reuse_request(4, true, false));
     check(fork.prefix_reuse_source == PrefixReuseSource::HostRam && fork.kv_ram_save_seconds > 0 &&
-              fork.kv_ram_load_seconds > 0, "full-original preservation did not bill both directions");
+              fork.kv_ram_load_seconds > 0,
+          "full-original preservation did not bill both directions");
     const auto captures = engine.runtime_stats().kv_ram_captures;
     const auto restored = engine.generate(engine.prepare_tokens(preserved), reuse_request());
     require_hit(restored, original, preserved.size(), PrefixReuseSource::HostRam);
@@ -1087,7 +1220,8 @@ void ram_parity(Engine& engine, const std::filesystem::path& root) {
             break;
         } catch (const RequestError& e) {
             // Retirement notifies the consumer before the worker leaves its boundary lock.
-            if (e.kind() != RequestErrorKind::Overloaded || std::chrono::steady_clock::now() >= idle_deadline)
+            if (e.kind() != RequestErrorKind::Overloaded ||
+                std::chrono::steady_clock::now() >= idle_deadline)
                 throw;
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
@@ -1096,34 +1230,46 @@ void ram_parity(Engine& engine, const std::filesystem::path& root) {
           "score did not settle its own save");
     const auto unrelated = engine.generate(engine.prepare_tokens({2121}), reuse_request());
     check(unrelated.kv_ram_save_seconds == 0, "scoring save was billed to the next generation");
-    std::cout << "RAM straddles, system LRU, preservation timing and both DMA cancellation boundaries passed\n";
+    std::cout << "RAM straddles, system LRU, preservation timing and both DMA cancellation "
+                 "boundaries passed\n";
 }
 
 void reuse_ttft(Engine& engine) {
     const auto [input, system] = system_chat(engine, 16384, "Name two prime numbers.");
-    const auto cold = engine.generate(engine.prepare(input), reuse_request());
-    check(cold.reused_prompt_tokens == 0 && cold.timings.first_token_seconds > 0, "TTFT cold setup invalid");
+    const auto cold            = engine.generate(engine.prepare(input), reuse_request());
+    check(cold.reused_prompt_tokens == 0 && cold.timings.first_token_seconds > 0,
+          "TTFT cold setup invalid");
     (void)engine.generate(engine.prepare_tokens({330}), reuse_request());
     const auto hit = engine.generate(engine.prepare(input), reuse_request());
     require_hit(hit, cold, system, PrefixReuseSource::HostRam);
     std::cout << "C1 system=16384 cold_ttft_s=" << cold.timings.first_token_seconds
               << " hit_ttft_s=" << hit.timings.first_token_seconds << '\n';
 }
+
 struct TierDirectory {
     std::filesystem::path path;
+
     static std::filesystem::path checked(const std::filesystem::path& dir) {
-        const auto path = std::filesystem::weakly_canonical(std::filesystem::absolute(dir));
-        const auto base = std::filesystem::weakly_canonical("profiles/qwen4");
+        const auto path     = std::filesystem::weakly_canonical(std::filesystem::absolute(dir));
+        const auto base     = std::filesystem::weakly_canonical("profiles/qwen4");
         const auto relative = path.lexically_relative(base);
         check(!relative.empty() && relative != "." && *relative.begin() != "..",
               "tier scratch must be a subdirectory of profiles/qwen4");
         return path;
     }
+
     explicit TierDirectory(std::filesystem::path dir) : path(checked(dir)) {
         check(!std::filesystem::exists(path), "tier test requires a fresh directory");
     }
-    static void clean(const std::filesystem::path& dir) { std::filesystem::remove_all(checked(dir)); }
-    ~TierDirectory() { std::error_code error; std::filesystem::remove_all(path, error); }
+
+    static void clean(const std::filesystem::path& dir) {
+        std::filesystem::remove_all(checked(dir));
+    }
+
+    ~TierDirectory() {
+        std::error_code error;
+        std::filesystem::remove_all(path, error);
+    }
 };
 
 bool wait_for_tier(const auto& predicate, std::chrono::seconds duration = std::chrono::seconds(8)) {
@@ -1139,7 +1285,8 @@ void require_partial_page_branch(const std::filesystem::path& directory) {
         std::ifstream in(entry.path() / "meta.bin", std::ios::binary);
         std::array<char, 8> magic{};
         in.read(magic.data(), magic.size());
-        check(in.good() && std::string_view(magic.data(), magic.size()) == "NIQ4MT01", "wrong Qwen4 disk entry format");
+        check(in.good() && std::string_view(magic.data(), magic.size()) == "NIQ4MT01",
+              "wrong Qwen4 disk entry format");
         // Qwen4 metadata begins with id and three frontiers. The page-id array
         // follows three hashes, the ledger id and three state-object ids.
         in.seekg(25);
@@ -1152,7 +1299,8 @@ void require_partial_page_branch(const std::filesystem::path& directory) {
         check(in.good() && pages[0] && pages[1], "missing branch page records");
         page_pairs.push_back(pages);
     }
-    check(page_pairs.size() == 2 && page_pairs[0][0] == page_pairs[1][0] && page_pairs[0][1] != page_pairs[1][1],
+    check(page_pairs.size() == 2 && page_pairs[0][0] == page_pairs[1][0] &&
+              page_pairs[0][1] != page_pairs[1][1],
           "partial-page branch did not share exactly the complete page");
 }
 
@@ -1166,49 +1314,59 @@ void disk_tiers(EngineOptions o, const std::filesystem::path& root, std::string_
     {
         Engine engine(o);
         cold_right = engine.generate(engine.prepare_tokens(right), reuse_request(4, false, false));
-        cold_cancel = engine.generate(engine.prepare_tokens({18201, 19}), reuse_request(1, false, false));
+        cold_cancel =
+            engine.generate(engine.prepare_tokens({18201, 19}), reuse_request(1, false, false));
         (void)engine.generate(engine.prepare_tokens({18201, 19}), reuse_request());
         (void)engine.generate(engine.prepare_tokens(prefix), reuse_request());
         const auto occupied = engine.generate(engine.prepare_tokens(left), reuse_request(4));
-        check(occupied.reused_prompt_tokens == prefix.size(), "occupy did not save the branch head");
-        cold_failure = engine.generate(engine.prepare_tokens({5701}), reuse_request());
+        check(occupied.reused_prompt_tokens == prefix.size(),
+              "occupy did not save the branch head");
+        cold_failure        = engine.generate(engine.prepare_tokens({5701}), reuse_request());
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while (engine.runtime_stats().kv_disk_captures < 2 && std::chrono::steady_clock::now() < deadline)
+        while (engine.runtime_stats().kv_disk_captures < 2 &&
+               std::chrono::steady_clock::now() < deadline)
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         const auto s = engine.runtime_stats();
-        std::cerr << "disk seed ram=" << s.kv_ram_entry_count << " indexed=" << s.kv_disk_entry_count
-                  << " drops=" << s.kv_disk_drops;
+        std::cerr << "disk seed ram=" << s.kv_ram_entry_count
+                  << " indexed=" << s.kv_disk_entry_count << " drops=" << s.kv_disk_drops;
         for (std::size_t i = 0; i < s.kv_disk_drop_reasons.size(); ++i)
-            if (s.kv_disk_drop_reasons[i]) std::cerr << ' ' << kv_disk_drop_reason_name(static_cast<KvDiskDropReason>(i))
-                << '=' << s.kv_disk_drop_reasons[i];
+            if (s.kv_disk_drop_reasons[i])
+                std::cerr << ' ' << kv_disk_drop_reason_name(static_cast<KvDiskDropReason>(i))
+                          << '=' << s.kv_disk_drop_reasons[i];
         std::cerr << '\n';
         if (scenario == "oversize")
-            check(s.kv_disk_captures >= 2 && s.kv_ram_entry_count == 0, "oversize images not durable before unmap");
+            check(s.kv_disk_captures >= 2 && s.kv_ram_entry_count == 0,
+                  "oversize images not durable before unmap");
     }
     {
         Engine engine(o);
         const auto before = engine.runtime_stats();
         const auto branch = engine.generate(engine.prepare_tokens(right), reuse_request(4));
-        const auto after = engine.runtime_stats();
+        const auto after  = engine.runtime_stats();
         if (branch.prefix_reuse_source != PrefixReuseSource::HostDisk) {
-            std::cerr << "disk restart indexed=" << before.kv_disk_entry_count << " drops=" << before.kv_disk_drops
-                      << " -> " << after.kv_disk_drops;
+            std::cerr << "disk restart indexed=" << before.kv_disk_entry_count
+                      << " drops=" << before.kv_disk_drops << " -> " << after.kv_disk_drops;
             for (std::size_t i = 0; i < after.kv_disk_drop_reasons.size(); ++i)
-                if (after.kv_disk_drop_reasons[i]) std::cerr << ' ' << kv_disk_drop_reason_name(static_cast<KvDiskDropReason>(i))
-                    << '=' << after.kv_disk_drop_reasons[i];
+                if (after.kv_disk_drop_reasons[i])
+                    std::cerr << ' ' << kv_disk_drop_reason_name(static_cast<KvDiskDropReason>(i))
+                              << '=' << after.kv_disk_drop_reasons[i];
             std::cerr << '\n';
         }
-        require_hit(branch, cold_right, prefix.size(), PrefixReuseSource::HostDisk, PrefixReusePath::RestoreTurnRollback);
+        require_hit(branch, cold_right, prefix.size(), PrefixReuseSource::HostDisk,
+                    PrefixReusePath::RestoreTurnRollback);
         (void)engine.generate(engine.prepare_tokens({5702}), reuse_request());
-        check(wait_for_tier([&] { return engine.runtime_stats().kv_disk_captures >= 1; }), "branch was not durable");
+        check(wait_for_tier([&] { return engine.runtime_stats().kv_disk_captures >= 1; }),
+              "branch was not durable");
         require_partial_page_branch(directory.path);
         const auto cancelled = cancel_at_copy(engine, {18201, 19}, reuse_request(), load_gate);
         require_no_target_work(cancelled);
         using Disk = ninfer::targets::qwen3::detail::KVDiskCache;
         Disk::test_fail_next_restore_event_allocation();
-        const auto alloc_fallback = engine.generate(engine.prepare_tokens({18201, 19}), reuse_request(1, true, false));
-        check(!Disk::test_restore_event_allocation_pending() && alloc_fallback.reused_prompt_tokens == 0 &&
-              alloc_fallback.generated_token_ids == cold_cancel.generated_token_ids,
+        const auto alloc_fallback =
+            engine.generate(engine.prepare_tokens({18201, 19}), reuse_request(1, true, false));
+        check(!Disk::test_restore_event_allocation_pending() &&
+                  alloc_fallback.reused_prompt_tokens == 0 &&
+                  alloc_fallback.generated_token_ids == cold_cancel.generated_token_ids,
               "restore event allocation did not fall back cold");
         (void)engine.generate(engine.prepare_tokens({5703}), reuse_request(1, false, false));
         const auto survived = engine.generate(engine.prepare_tokens({18201, 19}), reuse_request());
@@ -1217,15 +1375,19 @@ void disk_tiers(EngineOptions o, const std::filesystem::path& root, std::string_
         // fail closed and the scheduler retry the identical request cold.
         for (const auto& file : std::filesystem::recursive_directory_iterator(directory.path)) {
             if (!file.is_regular_file() || file.path().extension() != ".pack" ||
-                file.path().parent_path().filename() != "state") continue;
+                file.path().parent_path().filename() != "state")
+                continue;
             std::ofstream stream(file.path(), std::ios::binary | std::ios::trunc);
             check(stream.good(), "failed to damage the test state pack");
         }
         const auto fallback = engine.generate(engine.prepare_tokens({5701}), reuse_request());
-        check(fallback.reused_prompt_tokens == 0 && fallback.generated_token_ids == cold_failure.generated_token_ids &&
-              engine.runtime_stats().kv_disk_drops > 0, "failed restore did not establish a cold continuation");
+        check(fallback.reused_prompt_tokens == 0 &&
+                  fallback.generated_token_ids == cold_failure.generated_token_ids &&
+                  engine.runtime_stats().kv_disk_drops > 0,
+              "failed restore did not establish a cold continuation");
     }
-    std::cout << "disk restart, partial-page branch, cancelled restore and damaged-state fallback passed: "
+    std::cout << "disk restart, partial-page branch, cancelled restore and damaged-state fallback "
+                 "passed: "
               << scenario << '\n';
 }
 
@@ -1241,37 +1403,46 @@ void disk_identity(EngineOptions o) {
         return std::string(std::istreambuf_iterator<char>(stream), {});
     };
     const auto fingerprint = directory.path / "FINGERPRINT";
-    const auto manifest = directory.path / "MANIFEST";
-    const auto sentinel = directory.path / "tmp" / "mismatch-must-not-clean";
-    const auto original = read(fingerprint);
-    const auto indexed = read(manifest);
+    const auto manifest    = directory.path / "MANIFEST";
+    const auto sentinel    = directory.path / "tmp" / "mismatch-must-not-clean";
+    const auto original    = read(fingerprint);
+    const auto indexed     = read(manifest);
     std::ofstream(sentinel) << "keep";
     const auto reject = [&](const EngineOptions& changed, std::string_view mismatch) {
         const auto before = read(fingerprint);
-        bool refused = false;
-        try { Engine engine(changed); } catch (const std::runtime_error& e) {
-            refused = std::string_view(e.what()).find("KV disk fingerprint mismatch") != std::string_view::npos;
+        bool refused      = false;
+        try {
+            Engine engine(changed);
+        } catch (const std::runtime_error& e) {
+            refused = std::string_view(e.what()).find("KV disk fingerprint mismatch") !=
+                      std::string_view::npos;
         }
-        check(refused && read(fingerprint) == before && read(manifest) == indexed && read(sentinel) == "keep",
+        check(refused && read(fingerprint) == before && read(manifest) == indexed &&
+                  read(sentinel) == "keep",
               "mismatched disk profile wrote or cleaned the store");
         std::cout << "fingerprint rejected without writes: " << mismatch << '\n' << std::flush;
     };
     auto changed = o;
-    changed.kv_cache_format = o.kv_cache_format == KvCacheFormat::Nvfp4 ? KvCacheFormat::TqK4V3 : KvCacheFormat::Nvfp4;
+    changed.kv_cache_format =
+        o.kv_cache_format == KvCacheFormat::Nvfp4 ? KvCacheFormat::TqK4V3 : KvCacheFormat::Nvfp4;
     reject(changed, "codec");
-    changed = o; changed.qwen4.qsa_select_budget = 1024;
+    changed                         = o;
+    changed.qwen4.qsa_select_budget = 1024;
     reject(changed, "QSA select budget");
-    changed = o; changed.qwen4.expert_prefill_activation = ExpertPrefillActivation::A8;
+    changed                                 = o;
+    changed.qwen4.expert_prefill_activation = ExpertPrefillActivation::A8;
     reject(changed, "A16/A8");
-    changed = o; changed.speculative = {};
+    changed             = o;
+    changed.speculative = {};
     reject(changed, "active companion/backend");
-    auto foreign = original;
+    auto foreign                 = original;
     const std::string_view field = "frontend/chat_template.jinja:";
-    const auto at = foreign.find(field);
+    const auto at                = foreign.find(field);
     check(at != std::string::npos, "template digest missing from durable profile");
     auto& digit = foreign.at(at + field.size());
-    digit = digit == '0' ? '1' : '0';
-    std::ofstream(fingerprint, std::ios::binary | std::ios::trunc).write(foreign.data(), foreign.size());
+    digit       = digit == '0' ? '1' : '0';
+    std::ofstream(fingerprint, std::ios::binary | std::ios::trunc)
+        .write(foreign.data(), foreign.size());
     reject(o, "template resource digest");
 }
 
@@ -1279,24 +1450,33 @@ void disk_overlap(EngineOptions o) {
     const TierDirectory directory(o.kv_disk_location);
     Engine engine(o);
     (void)engine.generate(engine.prepare_tokens(std::vector<TokenId>(65, 501)), reuse_request());
-    auto long_request = reuse_request(200, false, false);
+    auto long_request                        = reuse_request(200, false, false);
     long_request.stop.include_model_defaults = false;
-    long_request.output.raw = true;
-    auto donor = engine.submit(engine.prepare_tokens({441}), long_request, OutputDelivery::TerminalOnly);
-    check(wait_for_tier([&] { return engine.runtime_stats().decode_ready_requests == 1; }), "no decode donor");
+    long_request.output.raw                  = true;
+    auto donor =
+        engine.submit(engine.prepare_tokens({441}), long_request, OutputDelivery::TerminalOnly);
+    check(wait_for_tier([&] { return engine.runtime_stats().decode_ready_requests == 1; }),
+          "no decode donor");
     direct_gate.arm();
-    struct Release { ~Release() { direct_gate.release(); } } release;
+
+    struct Release {
+        ~Release() { direct_gate.release(); }
+    } release;
+
     auto pending = engine.submit(engine.prepare_tokens({442}), reuse_request());
-    check(wait_for_tier([&] { return direct_gate.entered.load(); }), "direct spill never held the immutable source");
+    check(wait_for_tier([&] { return direct_gate.entered.load(); }),
+          "direct spill never held the immutable source");
     const auto before = engine.runtime_stats();
-    const bool moved = wait_for_tier([&] {
+    const bool moved  = wait_for_tier([&] {
         return engine.runtime_stats().committed_decode_tokens > before.committed_decode_tokens + 2;
     });
     direct_gate.release();
     check(moved, "direct spill stalled an unrelated decode lane");
-    check(pending.wait().generated_token_ids.size() == 1 && donor.wait().generated_token_ids.size() == 200,
+    check(pending.wait().generated_token_ids.size() == 1 &&
+              donor.wait().generated_token_ids.size() == 200,
           "oversize copy affected a request lifetime");
-    check(engine.runtime_stats().kv_disk_captures == 1, "oversize ticket was not published exactly once");
+    check(engine.runtime_stats().kv_disk_captures == 1,
+          "oversize ticket was not published exactly once");
     std::cout << "decode progressed while a direct spill D2H was held\n";
 }
 
@@ -1309,36 +1489,52 @@ void idle_tiers(EngineOptions o) {
         const auto spec = plan_paged_kv_pool(b, {2 * e + 3, e + 8, 4, {{DType::BF16, 1, 1}}});
         DeviceBuffer data(b.finish(256));
         PagedKVPool pool({data.data(), data.size()}, spec);
-        auto low = pool.reserve(3); low.materialize_pages(3);
-        auto first = pool.reserve(1); first.materialize_pages(1);
-        auto middle = pool.reserve(e - 1); middle.materialize_pages(e - 1);
-        auto second = pool.reserve(1); second.materialize_pages(1);
+        auto low = pool.reserve(3);
+        low.materialize_pages(3);
+        auto first = pool.reserve(1);
+        first.materialize_pages(1);
+        auto middle = pool.reserve(e - 1);
+        middle.materialize_pages(e - 1);
+        auto second = pool.reserve(1);
+        second.materialize_pages(1);
         middle.release();
         check(pool.free_pages() / e == 1 && !q4::free_whole_extents(pool, o.kv_cache_format),
               "fragmented whole extents counted as lendable");
         first.release();
-        check(q4::free_whole_extents(pool, o.kv_cache_format) == 1, "released extent not discovered");
+        check(q4::free_whole_extents(pool, o.kv_cache_format) == 1,
+              "released extent not discovered");
         second.release();
-        check(q4::free_whole_extents(pool, o.kv_cache_format) == 2, "low remainder shifted extent alignment");
+        check(q4::free_whole_extents(pool, o.kv_cache_format) == 2,
+              "low remainder shifted extent alignment");
         std::cout << "fragmented extent check passed: " << e << " pages\n";
     }
+
     Engine engine(o);
     (void)engine.generate(engine.prepare_tokens({221}), reuse_request(1, true, false));
-    const auto original = engine.generate(engine.prepare_tokens(std::vector<TokenId>(65, 222)), reuse_request());
+    const auto original =
+        engine.generate(engine.prepare_tokens(std::vector<TokenId>(65, 222)), reuse_request());
     check(wait_for_tier([&] { return engine.runtime_stats().gpu_kv_main_mapped_pages == 2; }),
           "disposable idle lane was not released without ingress");
     check(engine.runtime_stats().kv_ram_captures == 0, "disposable lane was captured");
     save_gate.arm();
-    struct Release { ~Release() { save_gate.release(); } } release;
+
+    struct Release {
+        ~Release() { save_gate.release(); }
+    } release;
+
     (void)engine.generate(engine.prepare_tokens({223}), reuse_request());
-    check(wait_for_tier([&] { return save_gate.entered.load(); }), "retained expiry did not start without ingress");
-    check(engine.runtime_stats().gpu_kv_main_mapped_pages == 3, "idle expiry unmapped before D2H completed");
+    check(wait_for_tier([&] { return save_gate.entered.load(); }),
+          "retained expiry did not start without ingress");
+    check(engine.runtime_stats().gpu_kv_main_mapped_pages == 3,
+          "idle expiry unmapped before D2H completed");
     save_gate.release();
     check(wait_for_tier([&] { return engine.runtime_stats().gpu_kv_main_mapped_pages == 1; }),
           "fenced expiry did not release oldest lane or released the newest");
-    const auto restored = engine.generate(engine.prepare_tokens(std::vector<TokenId>(65, 222)), reuse_request());
+    const auto restored =
+        engine.generate(engine.prepare_tokens(std::vector<TokenId>(65, 222)), reuse_request());
     require_hit(restored, original, 65, PrefixReuseSource::HostRam);
-    std::cout << "no-ingress idle expiry, newest exemption, disposable release and fenced unmap passed\n";
+    std::cout
+        << "no-ingress idle expiry, newest exemption, disposable release and fenced unmap passed\n";
 }
 
 void disk_safety(EngineOptions o, std::string_view route) {
@@ -1347,53 +1543,63 @@ void disk_safety(EngineOptions o, std::string_view route) {
     const TierDirectory directory(o.kv_disk_location);
     artifact::Reader reader(o.artifact_path);
     DeviceContext device(o.device);
-    auto loaded = targets::construct_target(o, device, reader, targets::TargetKind::Qwen4_35B_A3B);
+    auto loaded  = targets::construct_target(o, device, reader, targets::TargetKind::Qwen4_35B_A3B);
     auto& target = *std::get<std::unique_ptr<q4::Instance>>(loaded.active);
     auto& program = *target.program;
-    const ResolvedExecutionOptions greedy{.sampling = {.temperature = 0.0F}, .requested_output_tokens = 1};
+    const ResolvedExecutionOptions greedy{.sampling                = {.temperature = 0.0F},
+                                          .requested_output_tokens = 1};
     const auto prepare = [&](TokenId token, std::size_t n = 1) {
         return target.loaded->frontend.prepare_tokens(std::vector<TokenId>(n, token), true);
     };
     const auto open = [&](std::uint32_t lane, auto prompt) {
         const auto base = program.plan_request_base(prompt, greedy);
-        auto plan = program.plan_request_for_lane(lane, prompt, base);
-        auto step = program.start_prefill_lane(lane, std::move(prompt), std::move(plan), {}, nullptr, false);
+        auto plan       = program.plan_request_for_lane(lane, prompt, base);
+        auto step       = program.start_prefill_lane(lane, std::move(prompt), std::move(plan), {},
+                                                     nullptr, false);
         while (!step.complete) step = program.advance_prefill_lane(lane, false);
         program.resolve_prefill_lane(lane, false);
         check(program.retain_reusable_lane(lane), "could not retain disk-safety fixture");
     };
     const auto match = [&](const auto& prompt) {
-        return program.plan_disk_reuse(prompt, program.plan_request_base(prompt, greedy)).summary().disk_entry_id;
+        return program.plan_disk_reuse(prompt, program.plan_request_base(prompt, greedy))
+            .summary()
+            .disk_entry_id;
     };
     const auto stats = [&] {
         return program.try_kv_disk_snapshot().value_or(targets::qwen3::detail::KvDiskSnapshot{});
     };
     const auto expire = [&](std::uint32_t lane) {
         check(wait_for_tier([&] {
-            if (const auto expired = program.expire_idle_lane()) check(*expired == lane, "wrong lane expired");
-            return !program.has_retained_lane(lane);
-        }), "idle maintenance failed to settle its victim");
+                  if (const auto expired = program.expire_idle_lane())
+                      check(*expired == lane, "wrong lane expired");
+                  return !program.has_retained_lane(lane);
+              }),
+              "idle maintenance failed to settle its victim");
     };
     if (route == "oversize") {
         open(0, prepare(501, 65));
         const auto original = prepare(501, 65);
         (void)program.capture_retained_lane(0, nullptr, true, nullptr, {});
         const auto removed = match(original);
-        check(removed && program.has_retained_lane(0), "direct spill did not persist beside its resident source");
+        check(removed && program.has_retained_lane(0),
+              "direct spill did not persist beside its resident source");
         program.invalidate_disk_entry(removed);
-        check(wait_for_tier([&] { return stats().entry_count == 0; }), "persisted entry was not evicted");
+        check(wait_for_tier([&] { return stats().entry_count == 0; }),
+              "persisted entry was not evicted");
 
         // A foreground fork makes the old source the newest idle lane again.
         open(1, prepare(502));
-        auto disposable = greedy;
+        auto disposable        = greedy;
         disposable.cache_write = false;
-        const auto plan = program.plan_request_for_lane(0, original, program.plan_request_base(original, disposable));
+        const auto plan        = program.plan_request_for_lane(
+            0, original, program.plan_request_base(original, disposable));
         check(plan.summary().reusable_prompt_tokens == 65, "fixture did not plan a resident fork");
         program.fork_retained_lane(2, 0, plan);
         program.abort_lane(2);
         check(program.retained_lane_precedes(1, 0), "foreground fork did not refresh the source");
         expire(1);
-        check(program.has_retained_lane(0) && !match(original), "fork source expired at its former deadline");
+        check(program.has_retained_lane(0) && !match(original),
+              "fork source expired at its former deadline");
         open(1, prepare(503));
         expire(0);
         check(match(original) && match(original) != removed,
@@ -1410,8 +1616,11 @@ void disk_safety(EngineOptions o, std::string_view route) {
     if (route == "credit") {
         check(wait_for_tier([&] { return stats().drops > 0; }) && !match(prepare(504)),
               "fixture did not leave a non-durable, spill-eligible ordinary RAM entry");
-        check(wait_for_tier([&] { return program.reserve_suspension_credit(5, o.kv_ram_capacity_bytes - 4096); }) &&
-              program.kv_ram_snapshot().entry_count == 0, "credit did not retire the ordinary RAM entry");
+        check(wait_for_tier([&] {
+                  return program.reserve_suspension_credit(5, o.kv_ram_capacity_bytes - 4096);
+              }) &&
+                  program.kv_ram_snapshot().entry_count == 0,
+              "credit did not retire the ordinary RAM entry");
         program.release_suspension_credit(5);
         bool reported = false;
         program.shutdown_kv_tiers({.callback = [&](std::string_view phase, auto, auto total) {
@@ -1430,12 +1639,18 @@ void disk_safety(EngineOptions o, std::string_view route) {
     open(1, prepare(506));
     program.set_cache_idle(true);
     save_gate.arm();
-    struct Release { ~Release() { save_gate.release(); } } release;
+
+    struct Release {
+        ~Release() { save_gate.release(); }
+    } release;
+
     check(wait_for_tier([&] {
-        (void)program.expire_idle_lane();
-        return save_gate.entered.load();
-    }), "idle write-behind capture did not start");
-    check(!match(prepare(505)) && program.has_retained_lane(0), "idle capture published during held D2H");
+              (void)program.expire_idle_lane();
+              return save_gate.entered.load();
+          }),
+          "idle write-behind capture did not start");
+    check(!match(prepare(505)) && program.has_retained_lane(0),
+          "idle capture published during held D2H");
     save_gate.release();
     expire(0);
     check(wait_for_tier([&] { return match(prepare(505)) != 0; }),
@@ -1443,23 +1658,29 @@ void disk_safety(EngineOptions o, std::string_view route) {
     const auto durable = stats().entry_count;
     check(program.kv_ram_snapshot().entry_count == 1, "anchor fixture lacks its ordinary victim");
     auto input = chat("Name one river.");
-    input.messages.insert(input.messages.begin(), ChatMessage{.role = ChatRole::System,
-        .parts = {{.text = "Reply concisely and give no explanation."}}});
+    input.messages.insert(
+        input.messages.begin(),
+        ChatMessage{.role  = ChatRole::System,
+                    .parts = {{.text = "Reply concisely and give no explanation."}}});
     targets::qwen3::frontend_internal::EncodedHistoryCache history;
-    auto system = targets::qwen3::EncodedHistoryPrepare::prepare(target.loaded->frontend, input, history, true);
+    auto system = targets::qwen3::EncodedHistoryPrepare::prepare(target.loaded->frontend, input,
+                                                                 history, true);
     check(targets::qwen3::PreparedPromptAccess::view(system).system_prompt_frontier.has_value(),
           "fixture has no rendered system frontier");
     open(0, std::move(system));
     program.wait_kv_ram_copies();
-    const auto ram = program.kv_ram_snapshot();
+    const auto ram  = program.kv_ram_snapshot();
     const auto disk = stats();
     if (ram.system_prompt_entries != 1 || ram.entry_count != 1 || disk.entry_count != durable) {
         std::cerr << "anchor ram=" << ram.entry_count << '/' << ram.system_prompt_entries
-                  << " captures=" << ram.captures << " evictions=" << ram.evictions << " drops=" << ram.drops
-                  << " disk=" << disk.entry_count << '/' << durable << '\n';
+                  << " captures=" << ram.captures << " evictions=" << ram.evictions
+                  << " drops=" << ram.drops << " disk=" << disk.entry_count << '/' << durable
+                  << '\n';
     }
-    check(ram.system_prompt_entries == 1 && ram.entry_count == 1 && disk.entry_count == durable && match(prepare(505)),
-          "system anchor did not reclaim the ordinary disk-durable RAM victim or entered the disk index itself");
+    check(ram.system_prompt_entries == 1 && ram.entry_count == 1 && disk.entry_count == durable &&
+              match(prepare(505)),
+          "system anchor did not reclaim the ordinary disk-durable RAM victim or entered the disk "
+          "index itself");
     std::cout << "ordinary and idle write-behind, anchor reclaim of durable ordinary RAM: PASS\n";
 }
 
@@ -1471,22 +1692,29 @@ void disk_ttft(EngineOptions o) {
     {
         Engine engine(o);
         auto fixture = system_chat(engine, 16384, "Name two prime numbers.");
-        input = std::move(fixture.first);
-        system = fixture.second;
-        total = engine.prepare(input).summary().prompt_tokens;
-        cold = engine.generate(engine.prepare(input), reuse_request());
+        input        = std::move(fixture.first);
+        system       = fixture.second;
+        total        = engine.prepare(input).summary().prompt_tokens;
+        cold         = engine.generate(engine.prepare(input), reuse_request());
         (void)engine.generate(engine.prepare_tokens({330}), reuse_request());
         ram = engine.generate(engine.prepare(input), reuse_request());
-        check(ram.prefix_reuse_source == PrefixReuseSource::HostRam && ram.reused_prompt_tokens >= system &&
-              ram.generated_token_ids == cold.generated_token_ids, "16K RAM hit did not preserve output");
+        check(ram.prefix_reuse_source == PrefixReuseSource::HostRam &&
+                  ram.reused_prompt_tokens >= system &&
+                  ram.generated_token_ids == cold.generated_token_ids,
+              "16K RAM hit did not preserve output");
     }
     Engine engine(o);
     const auto disk = engine.generate(engine.prepare(input), reuse_request());
-    check(disk.prefix_reuse_source == PrefixReuseSource::HostDisk && disk.reused_prompt_tokens >= system &&
-          disk.generated_token_ids == cold.generated_token_ids, "16K disk restart hit did not preserve output");
-    std::cout << "system=" << system << " total=" << total << " cold_ttft_s=" << cold.timings.first_token_seconds
-              << " ram_ttft_s=" << ram.timings.first_token_seconds << " disk_ttft_s=" << disk.timings.first_token_seconds
-              << " ram_reused=" << ram.reused_prompt_tokens << " disk_reused=" << disk.reused_prompt_tokens << '\n';
+    check(disk.prefix_reuse_source == PrefixReuseSource::HostDisk &&
+              disk.reused_prompt_tokens >= system &&
+              disk.generated_token_ids == cold.generated_token_ids,
+          "16K disk restart hit did not preserve output");
+    std::cout << "system=" << system << " total=" << total
+              << " cold_ttft_s=" << cold.timings.first_token_seconds
+              << " ram_ttft_s=" << ram.timings.first_token_seconds
+              << " disk_ttft_s=" << disk.timings.first_token_seconds
+              << " ram_reused=" << ram.reused_prompt_tokens
+              << " disk_reused=" << disk.reused_prompt_tokens << '\n';
 }
 
 void require_live_counts(std::span<const TokenId> generated) {
@@ -1505,65 +1733,73 @@ void live_state(const EngineOptions& o, const std::filesystem::path& root) {
     namespace q4 = ninfer::targets::qwen4_35b_a3b;
     artifact::Reader reader(o.artifact_path);
     DeviceContext device(o.device);
-    auto loaded = targets::construct_target(o, device, reader, targets::TargetKind::Qwen4_35B_A3B);
+    auto loaded  = targets::construct_target(o, device, reader, targets::TargetKind::Qwen4_35B_A3B);
     auto& target = *std::get<std::unique_ptr<q4::Instance>>(loaded.active);
-    auto& program = *target.program;
-    const auto ids = read_panel<TokenId>(root / "input/prose.i32");
-    const auto initial = program.kv_gpu_snapshot().main;
+    auto& program       = *target.program;
+    const auto ids      = read_panel<TokenId>(root / "input/prose.i32");
+    const auto initial  = program.kv_gpu_snapshot().main;
     const auto retained = program.kv_ram_snapshot();
     check(program.chunked_execution_enabled() &&
-          !program.reserve_suspension_credit(99, retained.capacity_bytes + 1) &&
-          program.kv_ram_snapshot().used_bytes == retained.used_bytes &&
-          program.kv_gpu_snapshot().main.entitled_pages == initial.entitled_pages,
+              !program.reserve_suspension_credit(99, retained.capacity_bytes + 1) &&
+              program.kv_ram_snapshot().used_bytes == retained.used_bytes &&
+              program.kv_gpu_snapshot().main.entitled_pages == initial.entitled_pages,
           "failed live RAM credit changed ownership");
 
     const bool adaptive = o.speculative.backend == SpeculativeBackend::DFlash;
-    const auto prepare = [&](std::size_t n) {
+    const auto prepare  = [&](std::size_t n) {
         return target.loaded->frontend.prepare_tokens({ids.begin(), ids.begin() + n}, true);
     };
     const auto start = [&](std::uint32_t lane, const ResolvedExecutionOptions& execution,
                            std::uint32_t n = 63, std::uint32_t reuse = 0,
                            PrefixReusePath path = PrefixReusePath::FullReset) {
-        auto prompt = prepare(n);
+        auto prompt     = prepare(n);
         const auto base = program.plan_request_base(prompt, execution);
-        auto plan = program.plan_request_for_lane(lane, prompt, base);
-        check(plan.summary().reusable_prompt_tokens == reuse && plan.summary().disk_reuse_path == path,
+        auto plan       = program.plan_request_for_lane(lane, prompt, base);
+        check(plan.summary().reusable_prompt_tokens == reuse &&
+                  plan.summary().disk_reuse_path == path,
               "live fixture did not select its expected prefix head");
-        const auto prefill = program.start_prefill_lane(lane, std::move(prompt),
-            std::move(plan), {}, nullptr, false);
+        const auto prefill = program.start_prefill_lane(lane, std::move(prompt), std::move(plan),
+                                                        {}, nullptr, false);
         check(prefill.complete && prefill.processed_prompt_tokens == n - reuse &&
-              prefill.round.tokens.size() == 1, "live fixture prefill did not publish exactly one root");
-        const auto sample = std::pair{prefill.round.tokens.front(), prefill.round.logprobs.token_logprobs.front()};
+                  prefill.round.tokens.size() == 1,
+              "live fixture prefill did not publish exactly one root");
+        const auto sample =
+            std::pair{prefill.round.tokens.front(), prefill.round.logprobs.token_logprobs.front()};
         program.resolve_prefill_lane(lane, false);
         return sample;
     };
 
     {
-        ResolvedExecutionOptions execution{.requested_output_tokens = 2, .reservation_window_tokens = 1,
-                                            .token_logprobs = true};
+        ResolvedExecutionOptions execution{
+            .requested_output_tokens = 2, .reservation_window_tokens = 1, .token_logprobs = true};
         execution.sampling.temperature = 0;
         (void)start(0, execution, 62);
         check(program.retain_reusable_lane(0), "could not seed credit fixture");
         const auto exact = prepare(62), longer = prepare(63);
-        const auto base = program.plan_request_base(longer, execution);
+        const auto base       = program.plan_request_base(longer, execution);
         const auto exact_base = program.plan_request_base(exact, execution);
         const auto cold = program.plan_request_for_lane(3, longer, base).summary().suspension_bytes;
-        const auto suffix = program.plan_request_for_lane(0, longer, base).summary().suspension_bytes;
-        check(suffix > cold && program.plan_request_for_lane(0, exact, exact_base).summary().suspension_bytes ==
-              exact_base.summary().suspension_bytes, "resident credit charged the wrong checkpoint heads");
+        const auto suffix =
+            program.plan_request_for_lane(0, longer, base).summary().suspension_bytes;
+        check(suffix > cold &&
+                  program.plan_request_for_lane(0, exact, exact_base).summary().suspension_bytes ==
+                      exact_base.summary().suspension_bytes,
+              "resident credit charged the wrong checkpoint heads");
         std::uint64_t prefix = 0;
-        bool deferred = false;
+        bool deferred        = false;
         check(program.capture_retained_lane(0, &prefix, false, &deferred, {}) && prefix,
               "could not seed RAM credit fixture");
         program.wait_kv_ram_copies();
-        const auto ram_exact = program.plan_ram_reuse(exact, exact_base).summary();
+        const auto ram_exact  = program.plan_ram_reuse(exact, exact_base).summary();
         const auto ram_suffix = program.plan_ram_reuse(longer, base).summary();
         check(ram_exact.ram_entry_id == prefix && ram_suffix.ram_entry_id == prefix &&
-              ram_exact.suspension_bytes == exact_base.summary().suspension_bytes &&
-              ram_suffix.suspension_bytes == suffix, "RAM credit charged the wrong checkpoint heads");
+                  ram_exact.suspension_bytes == exact_base.summary().suspension_bytes &&
+                  ram_suffix.suspension_bytes == suffix,
+              "RAM credit charged the wrong checkpoint heads");
         program.discard_ram_capture(prefix);
         check(program.reserve_suspension_credit(98, retained.capacity_bytes - cold - 4096) &&
-              !program.reserve_suspension_credit(99, suffix) && program.reserve_suspension_credit(99, cold),
+                  !program.reserve_suspension_credit(99, suffix) &&
+                  program.reserve_suspension_credit(99, cold),
               "one-output cold admission required unreachable rollback credit");
         (void)start(3, execution);
         program.abort_lane(3);
@@ -1572,22 +1808,28 @@ void live_state(const EngineOptions& o, const std::filesystem::path& root) {
         program.release_suspension_credit(98);
     }
     for (const bool sampled : {false, true}) {
-        ResolvedExecutionOptions execution{.requested_output_tokens = 130, .allow_prefix_reuse = sampled,
-                                            .token_logprobs = true};
-        execution.sampling = {.temperature = sampled ? 0.7F : 0.0F, .top_k = 20, .top_p = 0.95F,
-                              .presence_penalty = 1.6F, .frequency_penalty = 0.6F, .seed = 1729};
+        ResolvedExecutionOptions execution{
+            .requested_output_tokens = 130, .allow_prefix_reuse = sampled, .token_logprobs = true};
+        execution.sampling = {.temperature       = sampled ? 0.7F : 0.0F,
+                              .top_k             = 20,
+                              .top_p             = 0.95F,
+                              .presence_penalty  = 1.6F,
+                              .frequency_penalty = 0.6F,
+                              .seed              = 1729};
         std::pair<TokenId, float> checkpoint_root{}, cold_root{};
         if (sampled) {
             cold_root = start(3, execution);
             program.abort_lane(3);
             checkpoint_root = start(0, execution, 62);
             check(start(1, execution, 62) == checkpoint_root && program.retain_reusable_lane(0) &&
-                  program.retain_reusable_lane(1), "could not seed writable suffix fixture");
+                      program.retain_reusable_lane(1),
+                  "could not seed writable suffix fixture");
         }
-        const auto path = sampled ? PrefixReusePath::AppendAtFrontier : PrefixReusePath::FullReset;
+        const auto path  = sampled ? PrefixReusePath::AppendAtFrontier : PrefixReusePath::FullReset;
         const auto reuse = sampled ? 62U : 0U;
         const auto root_sample = start(0, execution, 63, reuse, path);
-        check(start(1, execution, 63, reuse, path) == root_sample, "matched lanes disagreed before suspension");
+        check(start(1, execution, 63, reuse, path) == root_sample,
+              "matched lanes disagreed before suspension");
         std::vector<TokenId> generated{root_sample.first};
         std::array<std::uint32_t, 2> members{0, 1};
         const auto step = [&](std::uint32_t budget = 8, bool reject = false) {
@@ -1598,19 +1840,22 @@ void live_state(const EngineOptions& o, const std::filesystem::path& root) {
                   "matched live/control lanes disagreed on verified width");
             for (int i = 0; i < count; ++i) {
                 const auto a = static_cast<std::size_t>(i), b = a + batch.row_stride;
-                check(batch.tokens[a] == batch.tokens[b] && batch.logprobs.token_logprobs[a] == batch.logprobs.token_logprobs[b],
+                check(batch.tokens[a] == batch.tokens[b] &&
+                          batch.logprobs.token_logprobs[a] == batch.logprobs.token_logprobs[b],
                       "live/control token or selected logprob differs on the matched route");
                 if (!reject) generated.push_back(batch.tokens[a]);
             }
             const auto kept = reject ? 0U : std::uint32_t(count);
             const std::array accepted{kept, kept};
             constexpr std::array<std::uint8_t, 2> flags{}, rejected{1, 1};
-            program.resolve_pending_batch(members, accepted, flags, flags, reject ? rejected : flags);
+            program.resolve_pending_batch(members, accepted, flags, flags,
+                                          reject ? rejected : flags);
         };
         AdaptiveDraftState trained;
         if (adaptive && sampled) {
             const auto has_exposure = [](const auto& state) {
-                return std::ranges::any_of(state.hazard_exposure, [](float exposure) { return exposure > 0; });
+                return std::ranges::any_of(state.hazard_exposure,
+                                           [](float exposure) { return exposure > 0; });
             };
             // Resolve complete walks, not just their roots. Compare the request-local
             // posterior itself; a common batch arm cannot establish preservation.
@@ -1628,80 +1873,100 @@ void live_state(const EngineOptions& o, const std::filesystem::path& root) {
               "shrink accepted a window with no room for the unappended anchor");
         const auto small = program.plan_window(0, consumed + 1);
         if (adaptive && !sampled)
-            check(small.admission.main_kv_pages == 2, "speculative verify did not map the second page at frontier 63");
-        check(program.shrink_window(0, small) &&
-              program.kv_gpu_snapshot().main.entitled_pages == 3 + small.admission.main_kv_pages,
+            check(small.admission.main_kv_pages == 2,
+                  "speculative verify did not map the second page at frontier 63");
+        check(program.shrink_window(0, small) && program.kv_gpu_snapshot().main.entitled_pages ==
+                                                     3 + small.admission.main_kv_pages,
               "window shrink did not preserve exactly the mapped-page floor");
-        const auto mapped_before = program.kv_gpu_snapshot().main.mapped_pages;
+        const auto mapped_before  = program.kv_gpu_snapshot().main.mapped_pages;
         const std::uint64_t owner = sampled ? 2 : 1;
         check(program.reserve_suspension_credit(owner, small.suspension_bytes) &&
-              program.start_suspend(0, owner), "could not start funded live capture");
+                  program.start_suspend(0, owner),
+              "could not start funded live capture");
         program.wait_kv_ram_copies();
         if (sampled) require_live_counts(generated);
         program.finish_suspend(0, owner);
         check(program.kv_ram_snapshot().entry_count == retained.entry_count &&
-              program.kv_gpu_snapshot().main.entitled_pages == 3,
+                  program.kv_gpu_snapshot().main.entitled_pages == 3,
               "park did not release GPU entitlement or indexed a live image");
         const auto peer_mapped = program.kv_gpu_snapshot().main.mapped_pages;
-        auto restored = program.plan_suspended_window(owner, consumed + 1);
+        auto restored          = program.plan_suspended_window(owner, consumed + 1);
         check(restored.admission.main_kv_pages == small.admission.main_kv_pages &&
-              program.start_resume(2, owner, restored), "cross-lane resume lost the mapped-page floor");
+                  program.start_resume(2, owner, restored),
+              "cross-lane resume lost the mapped-page floor");
         program.wait_kv_ram_copies();
         program.finish_resume(2, owner);
         const auto mapped_after = program.kv_gpu_snapshot().main.mapped_pages;
-        check(mapped_after == mapped_before && (!adaptive || sampled || mapped_after - peer_mapped == 2),
+        check(mapped_after == mapped_before &&
+                  (!adaptive || sampled || mapped_after - peer_mapped == 2),
               "restore did not materialize the saved mapped-page floor");
         if (adaptive && sampled) {
             const auto evidence = program.adaptive_draft_evidence_lane(2);
-            check(evidence.law == trained.law && evidence.hazard_exposure == trained.hazard_exposure &&
-                  evidence.hazard_failures == trained.hazard_failures, "live restore reset trained draft evidence");
+            check(evidence.law == trained.law &&
+                      evidence.hazard_exposure == trained.hazard_exposure &&
+                      evidence.hazard_failures == trained.hazard_failures,
+                  "live restore reset trained draft evidence");
         }
         program.release_suspension_credit(owner);
         members[0] = 2;
         step(1); // Consume the useful output in the shrunken window before growing it.
-        const auto grown = program.plan_window(2, 130);
+        const auto grown  = program.plan_window(2, 130);
         const auto mapped = program.kv_gpu_snapshot().main.mapped_pages;
-        check(program.grant_window(2, grown) && program.kv_gpu_snapshot().main.mapped_pages == mapped,
+        check(program.grant_window(2, grown) &&
+                  program.kv_gpu_snapshot().main.mapped_pages == mapped,
               "window growth materialized unfunded work");
         for (int i = 0; i < 12; ++i) step();
 
         if (sampled) {
             // Migrate the control too, then prove its restored rollback is usable.
             const std::uint64_t checkpoint_owner = 3;
-            const auto window = program.plan_window(1, 130);
+            const auto window                    = program.plan_window(1, 130);
             check(program.reserve_suspension_credit(checkpoint_owner, window.suspension_bytes) &&
-                  program.start_suspend(1, checkpoint_owner), "could not save writable suffix checkpoint");
+                      program.start_suspend(1, checkpoint_owner),
+                  "could not save writable suffix checkpoint");
             program.wait_kv_ram_copies();
             program.finish_suspend(1, checkpoint_owner);
             const auto resume = program.plan_suspended_window(checkpoint_owner, 130);
-            check(program.start_resume(3, checkpoint_owner, resume), "could not load writable suffix checkpoint");
+            check(program.start_resume(3, checkpoint_owner, resume),
+                  "could not load writable suffix checkpoint");
             program.wait_kv_ram_copies();
             program.finish_resume(3, checkpoint_owner);
             program.release_suspension_credit(checkpoint_owner);
             check(program.retain_reusable_lane(3) &&
-                  start(3, execution, 62, 62, PrefixReusePath::RestoreTurnRollback) == checkpoint_root,
+                      start(3, execution, 62, 62, PrefixReusePath::RestoreTurnRollback) ==
+                          checkpoint_root,
                   "live checkpoint reuse differed from its original token and logprob");
             program.abort_lane(3);
         }
 
         // Exercise both partial-DMA cancellation paths on the already migrated lane.
-        auto& gate = sampled ? load_gate : save_gate;
+        auto& gate       = sampled ? load_gate : save_gate;
         const auto again = program.plan_window(2, 130);
-        check(program.reserve_suspension_credit(owner, again.suspension_bytes), "lost reacquired credit");
+        check(program.reserve_suspension_credit(owner, again.suspension_bytes),
+              "lost reacquired credit");
         gate.arm();
-        struct ReleaseGate { RamCopyGate& gate; ~ReleaseGate() { gate.release(); } } release{gate};
+
+        struct ReleaseGate {
+            RamCopyGate& gate;
+
+            ~ReleaseGate() { gate.release(); }
+        } release{gate};
+
         check(program.start_suspend(2, owner), "second live capture failed");
         if (sampled) {
             program.wait_kv_ram_copies();
-            require_live_counts(generated); // exact counters, now after decoding on the different lane
+            require_live_counts(
+                generated); // exact counters, now after decoding on the different lane
             program.finish_suspend(2, owner);
             restored = program.plan_suspended_window(owner, 130);
-            check(program.start_resume(0, owner, restored), "cancel-load fixture did not start restore");
+            check(program.start_resume(0, owner, restored),
+                  "cancel-load fixture did not start restore");
         }
         const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while (!gate.entered && std::chrono::steady_clock::now() < until)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        check(gate.entered && !(sampled ? program.resume_ready(owner) : program.suspension_ready(owner)),
+        check(gate.entered &&
+                  !(sampled ? program.resume_ready(owner) : program.suspension_ready(owner)),
               "live transfer fence settled while its DMA was held");
         std::jthread unblock([&gate] {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -1711,12 +1976,14 @@ void live_state(const EngineOptions& o, const std::filesystem::path& root) {
         program.release_suspension_credit(owner);
         program.abort_lane(1);
         check(program.kv_ram_snapshot().used_bytes == retained.used_bytes &&
-              program.kv_gpu_snapshot().main.entitled_pages == initial.entitled_pages &&
-              program.kv_gpu_snapshot().main.mapped_pages == initial.mapped_pages,
+                  program.kv_gpu_snapshot().main.entitled_pages == initial.entitled_pages &&
+                  program.kv_gpu_snapshot().main.mapped_pages == initial.mapped_pages,
               "cancelled live DMA leaked RAM credit or GPU pages");
-        check(start(0, execution) == (sampled ? cold_root : root_sample), "cancelled live DMA left a stale lane");
+        check(start(0, execution) == (sampled ? cold_root : root_sample),
+              "cancelled live DMA left a stale lane");
         program.abort_lane(0);
-        std::cout << "live-state " << (sampled ? "sampled" : "greedy") << " exact=" << generated.size()
+        std::cout << "live-state " << (sampled ? "sampled" : "greedy")
+                  << " exact=" << generated.size()
                   << " lane=0->2 cancel=" << (sampled ? "load" : "save") << '\n';
     }
     program.shutdown_kv_tiers({});
@@ -1725,11 +1992,11 @@ void live_state(const EngineOptions& o, const std::filesystem::path& root) {
 void live_contention(Engine& engine, const std::filesystem::path& root, std::uint32_t lanes,
                      bool pressured, RamCopyGate* cancel_at = nullptr) {
     constexpr std::uint32_t prompt = 60, output = 140;
-    const auto ids = read_panel<TokenId>(root / "input/prose.i32");
-    auto opts = request(output);
-    opts.execution.cache_write = false;
+    const auto ids                   = read_panel<TokenId>(root / "input/prose.i32");
+    auto opts                        = request(output);
+    opts.execution.cache_write       = false;
     opts.stop.include_model_defaults = false;
-    opts.output.raw = true;
+    opts.output.raw                  = true;
     (void)engine.generate(engine.prepare_tokens({ids.begin(), ids.begin() + prompt}), request(1));
     std::vector<PreparedPrompt> prompts;
     for (std::uint32_t row = 0; row < lanes; ++row) {
@@ -1737,14 +2004,22 @@ void live_contention(Engine& engine, const std::filesystem::path& root, std::uin
         prompts.push_back(engine.prepare_tokens({begin, begin + prompt}));
     }
     const auto before = engine.runtime_stats();
-    const auto start = std::chrono::steady_clock::now();
+    const auto start  = std::chrono::steady_clock::now();
     std::vector<GenerationHandle> handles;
     std::atomic<bool> cancel{false};
     std::atomic<std::uint32_t> cancellation_observed{0};
     std::vector<GenerationResult> results(lanes);
     std::vector<std::exception_ptr> errors(lanes);
     std::vector<std::jthread> waiters;
-    struct ReleaseGate { RamCopyGate* gate; ~ReleaseGate() { if (gate) gate->release(); } } release{cancel_at};
+
+    struct ReleaseGate {
+        RamCopyGate* gate;
+
+        ~ReleaseGate() {
+            if (gate) gate->release();
+        }
+    } release{cancel_at};
+
     if (cancel_at) cancel_at->arm();
     for (auto& prepared : prompts)
         handles.push_back(engine.submit(std::move(prepared), opts, OutputDelivery::TerminalOnly));
@@ -1754,103 +2029,128 @@ void live_contention(Engine& engine, const std::filesystem::path& root, std::uin
                 unsigned polls = 0;
                 try {
                     results[i] = handles[i].wait(nullptr, CancellationView([&] {
-                        if (!cancel) return false;
-                        if (++polls == 2) ++cancellation_observed;
-                        return true;
-                    }));
+                                                     if (!cancel) return false;
+                                                     if (++polls == 2) ++cancellation_observed;
+                                                     return true;
+                                                 }));
                 } catch (...) { errors[i] = std::current_exception(); }
                 if (polls < 2) ++cancellation_observed;
             });
         }
-        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        const auto until    = std::chrono::steady_clock::now() + std::chrono::seconds(15);
         const auto wait_for = [&](auto ready) {
             while (!ready() && std::chrono::steady_clock::now() < until)
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             return ready();
         };
-        const bool entered = wait_for([&] { return cancel_at->entered.load(); });
-        cancel = true;
+        const bool entered  = wait_for([&] { return cancel_at->entered.load(); });
+        cancel              = true;
         const bool observed = wait_for([&] { return cancellation_observed == lanes; });
         cancel_at->release();
         waiters.clear();
-        for (auto error : errors) if (error) std::rethrow_exception(error);
-        check(entered && observed && std::ranges::any_of(results, [&](const auto& result) {
-            return result.finish_reason == FinishReason::Cancelled &&
-                   (cancel_at == &save_gate ? result.kv_ram_save_seconds : result.kv_ram_load_seconds) > 0;
-        }), "no request cancelled with a held live DMA");
+        for (auto error : errors)
+            if (error) std::rethrow_exception(error);
+        check(entered && observed &&
+                  std::ranges::any_of(results,
+                                      [&](const auto& result) {
+                                          return result.finish_reason == FinishReason::Cancelled &&
+                                                 (cancel_at == &save_gate
+                                                      ? result.kv_ram_save_seconds
+                                                      : result.kv_ram_load_seconds) > 0;
+                                      }),
+              "no request cancelled with a held live DMA");
         const auto after = engine.runtime_stats();
         check(after.running_requests == 0 && after.kv_suspended_requests == 0 &&
-              after.kv_ram_used_bytes == 0 && after.gpu_kv_main_entitled_pages == 0,
+                  after.kv_ram_used_bytes == 0 && after.gpu_kv_main_entitled_pages == 0,
               "Engine cancellation leaked live RAM, page ownership or an admitted request");
         check(engine.generate(engine.prepare_tokens({ids.begin(), ids.begin() + prompt}), opts)
-                  .generated_token_ids.size() == output, "post-cancellation generation could not reuse capacity");
+                      .generated_token_ids.size() == output,
+              "post-cancellation generation could not reuse capacity");
         std::cout << "live contention cancellation passed during "
                   << (cancel_at == &save_gate ? "save" : "load") << '\n';
         return;
     }
     for (auto& handle : handles) {
         const auto result = handle.wait();
-        check(result.finish_reason == FinishReason::OutputLimit && result.generated_token_ids.size() == output &&
-              result.reused_prompt_tokens == 0, "contention request did not finish its lifetime");
+        check(result.finish_reason == FinishReason::OutputLimit &&
+                  result.generated_token_ids.size() == output && result.reused_prompt_tokens == 0,
+              "contention request did not finish its lifetime");
     }
-    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    const auto after = engine.runtime_stats();
-    const auto saves = after.kv_live_suspensions - before.kv_live_suspensions;
-    const auto loads = after.kv_live_resumes - before.kv_live_resumes;
+    const double seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    const auto after      = engine.runtime_stats();
+    const auto saves      = after.kv_live_suspensions - before.kv_live_suspensions;
+    const auto loads      = after.kv_live_resumes - before.kv_live_resumes;
     const auto extensions = after.kv_window_extensions - before.kv_window_extensions;
     check(after.computed_prefill_tokens - before.computed_prefill_tokens == lanes * prompt &&
-          after.committed_decode_tokens - before.committed_decode_tokens == lanes * (output - 1) &&
-          after.kv_ram_used_bytes == 0 && after.kv_ram_entry_count == 0,
+              after.committed_decode_tokens - before.committed_decode_tokens ==
+                  lanes * (output - 1) &&
+              after.kv_ram_used_bytes == 0 && after.kv_ram_entry_count == 0,
           "contention resumed by replay or leaked live RAM");
     check(saves == loads && (pressured ? saves && extensions : !saves),
           "contention did not exercise paired live transfers and window growth");
     std::cout << "live-throughput C=" << lanes << " pressured=" << pressured
               << " aggregate_tok/s=" << lanes * output / seconds << " extensions=" << extensions
-              << " suspend=" << saves << " resume=" << loads
-              << " mean_save_ms=" << (saves ? 1000 * (after.kv_ram_save_seconds - before.kv_ram_save_seconds) / saves : 0)
-              << " mean_load_ms=" << (loads ? 1000 * (after.kv_ram_load_seconds - before.kv_ram_load_seconds) / loads : 0)
+              << " suspend=" << saves << " resume=" << loads << " mean_save_ms="
+              << (saves ? 1000 * (after.kv_ram_save_seconds - before.kv_ram_save_seconds) / saves
+                        : 0)
+              << " mean_load_ms="
+              << (loads ? 1000 * (after.kv_ram_load_seconds - before.kv_ram_load_seconds) / loads
+                        : 0)
               << '\n';
 }
 } // namespace
 
 int main(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--clean-tier") {
-        try { TierDirectory::clean(argv[2]); return 0; }
-        catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+        try {
+            TierDirectory::clean(argv[2]);
+            return 0;
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+            return 1;
+        }
     }
     if (argc < 4 || argc > 9) {
         std::cerr << "usage: ninfer_qwen4_engine_real_test MODEL TABLE S8A_DIR "
-                     "[--tq|--retry-twice|--retry-dflash TRACE.jsonl|--dflash-acceptance|--foreign MODEL27B|--bench-c1|--bench-c4|--bench-c12|\n"
-                     " --fixed-greedy C K [tq]|--fixed-perf C K|--mask-overlap-perf C K|--dflash-transaction|\n"
-                     " --reuse-parity|--dflash-retained|--ram-tiers|--dflash-ram-tiers|--ttft-reuse|--ttft-reuse-dflash|\n"
+                     "[--tq|--retry-twice|--retry-dflash TRACE.jsonl|--dflash-acceptance|--foreign "
+                     "MODEL27B|--bench-c1|--bench-c4|--bench-c12|\n"
+                     " --fixed-greedy C K [tq]|--fixed-perf C K|--mask-overlap-perf C "
+                     "K|--dflash-transaction|\n"
+                     " --reuse-parity|--dflash-retained|--ram-tiers|--dflash-ram-tiers|--ttft-"
+                     "reuse|--ttft-reuse-dflash|\n"
                      " --rewrite-at-frontier|--cancel-resident CODEC\n"
-                     " --disk-tiers|--disk-ttft|--disk-overlap|--disk-identity CODEC ordinary|adaptive raw|zstd|oversize DIR\n"
+                     " --disk-tiers|--disk-ttft|--disk-overlap|--disk-identity CODEC "
+                     "ordinary|adaptive raw|zstd|oversize DIR\n"
                      " --idle-tiers CODEC; --disk-live CODEC ordinary|adaptive DIR\n"
                      " --disk-safety CODEC ordinary|adaptive raw|oversize|credit DIR\n"
-                     " --live-state CODEC ordinary|adaptive; --live-contention CODEC ordinary|adaptive C pressure|room|cancel\n"
-                     " --adaptive-greedy C [tq]|--lanes-bench C ARM [SEED [TRACE.jsonl]]] (ARM=-1, 0..7 or adaptive)\n";
+                     " --live-state CODEC ordinary|adaptive; --live-contention CODEC "
+                     "ordinary|adaptive C pressure|room|cancel\n"
+                     " --adaptive-greedy C [tq]|--lanes-bench C ARM [SEED [TRACE.jsonl]]] (ARM=-1, "
+                     "0..7 or adaptive)\n";
         return 2;
     }
     try {
         EngineOptions o;
-        o.artifact_path = argv[1];
-        o.qwen4.ngram_table = argv[2];
-        o.max_context = 768;
-        o.prefill_chunk = 512;
-        o.max_concurrency = 4;
-        o.kv_capacity = KvCapacityPolicy::automatic();
+        o.artifact_path             = argv[1];
+        o.qwen4.ngram_table         = argv[2];
+        o.max_context               = 768;
+        o.prefill_chunk             = 512;
+        o.max_concurrency           = 4;
+        o.kv_capacity               = KvCapacityPolicy::automatic();
         const std::string_view mode = argc >= 5 ? argv[4] : "";
         if (mode == "--idle-tiers") {
-            check(argc == 6 && (std::string_view(argv[5]) == "nvfp4" || std::string_view(argv[5]) == "tq"),
+            check(argc == 6 &&
+                      (std::string_view(argv[5]) == "nvfp4" || std::string_view(argv[5]) == "tq"),
                   "expected idle codec");
             if (std::string_view(argv[5]) == "tq") o.kv_cache_format = KvCacheFormat::TqK4V3;
-            o.max_concurrency = 2;
-            o.max_context = 256;
-            o.prefill_chunk = 1;
-            o.kv_capacity = KvCapacityPolicy::explicit_capacity(512);
-            o.kv_ram_capacity_bytes = 256ULL << 20;
+            o.max_concurrency                 = 2;
+            o.max_context                     = 256;
+            o.prefill_chunk                   = 1;
+            o.kv_capacity                     = KvCapacityPolicy::explicit_capacity(512);
+            o.kv_ram_capacity_bytes           = 256ULL << 20;
             o.qwen4.idle_lane_timeout_seconds = 1;
-            o.generation_recovery = false;
+            o.generation_recovery             = false;
             idle_tiers(o);
             return 0;
         }
@@ -1858,19 +2158,22 @@ int main(int argc, char** argv) {
             check(argc == 8, "expected live disk codec, backend and directory");
             const TierDirectory directory(argv[7]);
             if (std::string_view(argv[5]) == "tq") o.kv_cache_format = KvCacheFormat::TqK4V3;
-            if (std::string_view(argv[6]) == "adaptive") o.speculative = {.backend = SpeculativeBackend::DFlash,
-                                                        .draft_tokens = 7, .adaptive_draft = true};
-            o.max_concurrency = 4;
-            o.max_context = 256;
-            o.kv_capacity = KvCapacityPolicy::explicit_capacity(512);
-            o.prefill_chunk = 64;
-            o.kv_ram_capacity_bytes = 960ULL << 20;
+            if (std::string_view(argv[6]) == "adaptive")
+                o.speculative = {.backend        = SpeculativeBackend::DFlash,
+                                 .draft_tokens   = 7,
+                                 .adaptive_draft = true};
+            o.max_concurrency        = 4;
+            o.max_context            = 256;
+            o.kv_capacity            = KvCapacityPolicy::explicit_capacity(512);
+            o.prefill_chunk          = 64;
+            o.kv_ram_capacity_bytes  = 960ULL << 20;
             o.kv_disk_capacity_bytes = 3ULL << 30;
-            o.kv_disk_location = directory.path;
-            o.generation_recovery = false;
+            o.kv_disk_location       = directory.path;
+            o.generation_recovery    = false;
             Engine engine(o);
             live_contention(engine, argv[3], 4, true);
-            check(engine.runtime_stats().kv_disk_entry_count <= 1, "live owners entered the optional disk index");
+            check(engine.runtime_stats().kv_disk_entry_count <= 1,
+                  "live owners entered the optional disk index");
             return 0;
         }
         if (mode == "--disk-safety") {
@@ -1878,24 +2181,28 @@ int main(int argc, char** argv) {
             const std::string_view codec = argv[5], backend = argv[6], route = argv[7];
             check(codec == "nvfp4" || codec == "tq", "invalid safety codec");
             check(backend == "ordinary" || backend == "adaptive", "invalid safety backend");
-            check(route == "raw" || route == "oversize" || route == "credit", "invalid safety route");
+            check(route == "raw" || route == "oversize" || route == "credit",
+                  "invalid safety route");
             if (codec == "tq") o.kv_cache_format = KvCacheFormat::TqK4V3;
-            if (backend == "adaptive") o.speculative = {.backend = SpeculativeBackend::DFlash,
-                                                        .draft_tokens = 7, .adaptive_draft = true};
-            o.max_concurrency = 3;
-            o.max_context = 256;
-            o.prefill_chunk = 128;
-            o.kv_capacity = KvCapacityPolicy::explicit_capacity(768);
-            o.generation_recovery = false;
+            if (backend == "adaptive")
+                o.speculative = {.backend        = SpeculativeBackend::DFlash,
+                                 .draft_tokens   = 7,
+                                 .adaptive_draft = true};
+            o.max_concurrency                 = 3;
+            o.max_context                     = 256;
+            o.prefill_chunk                   = 128;
+            o.kv_capacity                     = KvCapacityPolicy::explicit_capacity(768);
+            o.generation_recovery             = false;
             o.qwen4.idle_lane_timeout_seconds = 1;
-            o.kv_ram_system_prompts = route == "raw" ? 1 : 0;
-            o.kv_ram_capacity_bytes = (route == "oversize" ? 48ULL : 112ULL) << 20;
-            o.kv_disk_capacity_bytes = (route == "credit" ? 8ULL : 640ULL) << 20;
-            o.kv_disk_location = argv[8];
+            o.kv_ram_system_prompts           = route == "raw" ? 1 : 0;
+            o.kv_ram_capacity_bytes           = (route == "oversize" ? 48ULL : 112ULL) << 20;
+            o.kv_disk_capacity_bytes          = (route == "credit" ? 8ULL : 640ULL) << 20;
+            o.kv_disk_location                = argv[8];
             disk_safety(o, route);
             return 0;
         }
-        if (mode == "--disk-tiers" || mode == "--disk-ttft" || mode == "--disk-overlap" || mode == "--disk-identity") {
+        if (mode == "--disk-tiers" || mode == "--disk-ttft" || mode == "--disk-overlap" ||
+            mode == "--disk-identity") {
             check(argc == 9, "expected disk codec, backend, route, and fresh directory");
             const std::string_view codec = argv[5], backend = argv[6], route = argv[7];
             check(codec == "nvfp4" || codec == "tq", "invalid disk codec");
@@ -1903,25 +2210,31 @@ int main(int argc, char** argv) {
             check(route == "raw" || route == "zstd" || route == "oversize", "invalid disk route");
             const bool ttft = mode == "--disk-ttft";
             if (codec == "tq") o.kv_cache_format = KvCacheFormat::TqK4V3;
-            if (backend == "adaptive") o.speculative = {.backend = SpeculativeBackend::DFlash,
-                                                        .draft_tokens = 7, .adaptive_draft = true};
+            if (backend == "adaptive")
+                o.speculative = {.backend        = SpeculativeBackend::DFlash,
+                                 .draft_tokens   = 7,
+                                 .adaptive_draft = true};
             const bool overlap = mode == "--disk-overlap";
-            o.max_concurrency = overlap ? 2 : 1;
-            o.max_context = ttft ? 16448 : 256;
+            o.max_concurrency  = overlap ? 2 : 1;
+            o.max_context      = ttft ? 16448 : 256;
             o.kv_capacity = KvCapacityPolicy::explicit_capacity(o.max_context * o.max_concurrency);
-            o.prefill_chunk = ttft ? 256 : 1;
-            o.generation_recovery = false;
-            o.kv_ram_system_prompts = ttft ? 1 : 0;
-            o.kv_ram_capacity_bytes = (route == "oversize" ? 48ULL : ttft ? 640ULL : 256ULL) << 20;
+            o.prefill_chunk          = ttft ? 256 : 1;
+            o.generation_recovery    = false;
+            o.kv_ram_system_prompts  = ttft ? 1 : 0;
+            o.kv_ram_capacity_bytes  = (route == "oversize" ? 48ULL : ttft ? 640ULL : 256ULL) << 20;
             o.kv_disk_capacity_bytes = 3ULL << 30;
-            o.kv_disk_location = argv[8];
-            o.kv_disk_compress = route == "zstd" ? KvDiskCompress::Zstd : KvDiskCompress::Off;
-            if (ttft) disk_ttft(o);
-            else if (overlap) disk_overlap(o);
+            o.kv_disk_location       = argv[8];
+            o.kv_disk_compress       = route == "zstd" ? KvDiskCompress::Zstd : KvDiskCompress::Off;
+            if (ttft)
+                disk_ttft(o);
+            else if (overlap)
+                disk_overlap(o);
             else if (mode == "--disk-identity") {
-                check(backend == "adaptive", "identity qualification requires the active companion baseline");
+                check(backend == "adaptive",
+                      "identity qualification requires the active companion baseline");
                 disk_identity(o);
-            } else disk_tiers(o, argv[3], route);
+            } else
+                disk_tiers(o, argv[3], route);
             return 0;
         }
         if (mode == "--live-state" || mode == "--live-contention") {
@@ -1931,45 +2244,52 @@ int main(int argc, char** argv) {
             check(codec == "nvfp4" || codec == "tq", "invalid live codec");
             check(backend == "ordinary" || backend == "adaptive", "invalid live backend");
             if (codec == "tq") o.kv_cache_format = KvCacheFormat::TqK4V3;
-            if (backend == "adaptive") o.speculative = {.backend = SpeculativeBackend::DFlash,
-                                                        .draft_tokens = 7, .adaptive_draft = true};
-            o.max_context = 256;
-            o.prefill_chunk = 64;
+            if (backend == "adaptive")
+                o.speculative = {.backend        = SpeculativeBackend::DFlash,
+                                 .draft_tokens   = 7,
+                                 .adaptive_draft = true};
+            o.max_context         = 256;
+            o.prefill_chunk       = 64;
             o.generation_recovery = false;
             if (state) {
-                o.kv_capacity = KvCapacityPolicy::explicit_capacity(1024);
+                o.kv_capacity           = KvCapacityPolicy::explicit_capacity(1024);
                 o.kv_ram_capacity_bytes = 320U << 20;
                 live_state(o, argv[3]);
             } else {
                 o.max_concurrency = std::stoul(argv[7]);
-                check(o.max_concurrency >= 4 && o.max_concurrency <= 12, "invalid live concurrency");
+                check(o.max_concurrency >= 4 && o.max_concurrency <= 12,
+                      "invalid live concurrency");
                 const std::string_view capacity = argv[8];
                 check(capacity == "pressure" || capacity == "room" || capacity == "cancel",
                       "invalid live capacity");
                 const bool pressured = capacity != "room";
-                o.kv_capacity = KvCapacityPolicy::explicit_capacity(o.max_concurrency * (pressured ? 128 : 256));
+                o.kv_capacity        = KvCapacityPolicy::explicit_capacity(o.max_concurrency *
+                                                                           (pressured ? 128 : 256));
                 o.kv_ram_capacity_bytes = 960ULL << 20;
                 Engine engine(o);
                 if (capacity == "cancel") {
                     live_contention(engine, argv[3], o.max_concurrency, true, &save_gate);
                     live_contention(engine, argv[3], o.max_concurrency, true, &load_gate);
-                } else live_contention(engine, argv[3], o.max_concurrency, pressured);
+                } else
+                    live_contention(engine, argv[3], o.max_concurrency, pressured);
             }
             return 0;
         }
-        const bool ttft = mode == "--ttft-reuse" || mode == "--ttft-reuse-dflash";
+        const bool ttft    = mode == "--ttft-reuse" || mode == "--ttft-reuse-dflash";
         const bool rewrite = mode == "--rewrite-at-frontier";
-        const bool cancel = mode == "--cancel-resident";
+        const bool cancel  = mode == "--cancel-resident";
         if (mode == "--reuse-parity" || mode == "--dflash-retained" || mode == "--ram-tiers" ||
             mode == "--dflash-ram-tiers" || ttft || rewrite || cancel) {
-            check(argc == 6 && (std::string_view(argv[5]) == "nvfp4" || std::string_view(argv[5]) == "tq"),
+            check(argc == 6 &&
+                      (std::string_view(argv[5]) == "nvfp4" || std::string_view(argv[5]) == "tq"),
                   "reuse qualification requires nvfp4 or tq");
-            const bool ram = mode == "--ram-tiers" || mode == "--dflash-ram-tiers" || ttft || cancel;
+            const bool ram =
+                mode == "--ram-tiers" || mode == "--dflash-ram-tiers" || ttft || cancel;
             const bool dflash = mode == "--dflash-retained" || mode == "--dflash-ram-tiers" ||
                                 mode == "--ttft-reuse-dflash" || cancel;
             if (std::string_view(argv[5]) == "tq") o.kv_cache_format = KvCacheFormat::TqK4V3;
             o.max_concurrency = (ram || rewrite) && !cancel ? 1 : 2;
-            o.max_context = ttft ? 16448 : cancel ? 128 : 256;
+            o.max_context     = ttft ? 16448 : cancel ? 128 : 256;
             if (cancel) o.kv_capacity = KvCapacityPolicy::explicit_capacity(o.max_context);
             // One-column cold prefill gives exactly the same represented route as
             // reuse + suffix at each selected block and page straddle.
@@ -1978,18 +2298,26 @@ int main(int argc, char** argv) {
                 o.kv_ram_capacity_bytes = (ttft ? 256U : 640U) << 20;
                 o.kv_ram_system_prompts = 1;
             }
-            if (dflash) o.speculative = {.backend = SpeculativeBackend::DFlash, .draft_tokens = 7,
-                                         .adaptive_draft = true};
+            if (dflash)
+                o.speculative = {.backend        = SpeculativeBackend::DFlash,
+                                 .draft_tokens   = 7,
+                                 .adaptive_draft = true};
             Engine engine(o);
-            if (ttft) reuse_ttft(engine);
-            else if (rewrite) replay_at_reused_frontier(engine);
-            else if (cancel) cancel_resident(engine, argv[3]);
-            else if (ram) ram_parity(engine, argv[3]);
-            else retained_parity(engine, argv[3]);
+            if (ttft)
+                reuse_ttft(engine);
+            else if (rewrite)
+                replay_at_reused_frontier(engine);
+            else if (cancel)
+                cancel_resident(engine, argv[3]);
+            else if (ram)
+                ram_parity(engine, argv[3]);
+            else
+                retained_parity(engine, argv[3]);
             return 0;
         }
         if (mode == "--dflash-transaction") {
-            check(argc == 5 || (argc == 6 && std::string_view(argv[5]) == "tq"), "invalid transaction codec");
+            check(argc == 5 || (argc == 6 && std::string_view(argv[5]) == "tq"),
+                  "invalid transaction codec");
             if (argc == 6) o.kv_cache_format = KvCacheFormat::TqK4V3;
             o.speculative = {.backend = SpeculativeBackend::DFlash, .draft_tokens = 7};
             Engine engine(o);
@@ -1998,54 +2326,67 @@ int main(int argc, char** argv) {
         }
         if (mode == "--lanes-bench" || mode == "--adaptive-greedy") {
             const bool speed = mode == "--lanes-bench";
-            const bool tq = !speed && argc == 7 && std::string_view(argv[6]) == "tq";
-            check(speed ? argc >= 7 : argc == 6 || tq, "expected C and optional codec/benchmark controls");
+            const bool tq    = !speed && argc == 7 && std::string_view(argv[6]) == "tq";
+            check(speed ? argc >= 7 : argc == 6 || tq,
+                  "expected C and optional codec/benchmark controls");
             if (tq) o.kv_cache_format = KvCacheFormat::TqK4V3;
             const std::string_view arm = speed ? argv[6] : "adaptive";
-            const auto k = arm == "adaptive" ? 7 : std::stoi(std::string(arm));
+            const auto k               = arm == "adaptive" ? 7 : std::stoi(std::string(arm));
             check(k >= -1 && k <= 7, "invalid qualification arm");
             o.max_concurrency = std::stoul(argv[5]);
-            o.max_context = speed ? 1024 : 768;
-            o.prefill_chunk = 256;
-            if (k >= 0) o.speculative = {.backend = SpeculativeBackend::DFlash,
-                                         .draft_tokens = static_cast<std::uint32_t>(k),
-                                         .adaptive_draft = arm == "adaptive"};
+            o.max_context     = speed ? 1024 : 768;
+            o.prefill_chunk   = 256;
+            if (k >= 0)
+                o.speculative = {.backend        = SpeculativeBackend::DFlash,
+                                 .draft_tokens   = static_cast<std::uint32_t>(k),
+                                 .adaptive_draft = arm == "adaptive"};
             if (speed && argc == 9) o.qwen4.speculation_log = argv[8];
             Engine engine(o);
-            if (speed) lanes_bench(engine, argv[3], o.max_concurrency, arm,
-                                   argc >= 8 ? std::stoull(argv[7]) : 1729, argc == 9);
-            else fixed_dflash(engine, argv[3], o.max_concurrency, k, false, true);
+            if (speed)
+                lanes_bench(engine, argv[3], o.max_concurrency, arm,
+                            argc >= 8 ? std::stoull(argv[7]) : 1729, argc == 9);
+            else
+                fixed_dflash(engine, argv[3], o.max_concurrency, k, false, true);
             return 0;
         }
         if (mode == "--fixed-greedy" || mode == "--fixed-perf" || mode == "--mask-overlap-perf") {
-            const bool tq = mode == "--fixed-greedy" && argc == 8 && std::string_view(argv[7]) == "tq";
-            check(argc == 7 || tq, "fixed DFlash qualification requires C and K, optionally tq for greedy");
+            const bool tq =
+                mode == "--fixed-greedy" && argc == 8 && std::string_view(argv[7]) == "tq";
+            check(argc == 7 || tq,
+                  "fixed DFlash qualification requires C and K, optionally tq for greedy");
             if (tq) o.kv_cache_format = KvCacheFormat::TqK4V3;
             o.max_concurrency = std::stoul(argv[5]);
-            const int k = std::stoi(argv[6]);
+            const int k       = std::stoi(argv[6]);
             check(k >= -1 && k <= 7, "invalid qualification K");
-            if (k >= 0) o.speculative = {.backend = SpeculativeBackend::DFlash, .draft_tokens = std::uint32_t(k)};
+            if (k >= 0)
+                o.speculative = {.backend      = SpeculativeBackend::DFlash,
+                                 .draft_tokens = std::uint32_t(k)};
             o.prefill_chunk = 256;
             Engine engine(o);
-            if (mode == "--mask-overlap-perf") mask_overlap_perf(engine, o.max_concurrency, k);
-            else fixed_dflash(engine, argv[3], o.max_concurrency, k, mode == "--fixed-perf");
+            if (mode == "--mask-overlap-perf")
+                mask_overlap_perf(engine, o.max_concurrency, k);
+            else
+                fixed_dflash(engine, argv[3], o.max_concurrency, k, mode == "--fixed-perf");
             return 0;
         }
         if (mode == "--retry-twice" || mode == "--retry-dflash" || mode == "--dflash-acceptance") {
             const bool acceptance = mode == "--dflash-acceptance";
-            const bool dflash = mode != "--retry-twice";
-            o.max_context = acceptance ? 4096 : 2048;
-            o.max_concurrency = 1;
-            o.kv_capacity = KvCapacityPolicy::explicit_capacity(o.max_context);
+            const bool dflash     = mode != "--retry-twice";
+            o.max_context         = acceptance ? 4096 : 2048;
+            o.max_concurrency     = 1;
+            o.kv_capacity         = KvCapacityPolicy::explicit_capacity(o.max_context);
             if (dflash) o.speculative = {.backend = SpeculativeBackend::DFlash, .draft_tokens = 7};
             if (mode == "--retry-dflash") {
                 check(argc == 6, "DFlash retry requires a numeric trace path");
                 o.qwen4.speculation_log = argv[5];
             }
             Engine engine(o);
-            check(engine.memory_summary().kv_capacity_headroom_bytes == 0, "explicit capacity charged automatic headroom");
-            if (acceptance) dflash_acceptance(engine);
-            else retry_twice(engine, dflash);
+            check(engine.memory_summary().kv_capacity_headroom_bytes == 0,
+                  "explicit capacity charged automatic headroom");
+            if (acceptance)
+                dflash_acceptance(engine);
+            else
+                retry_twice(engine, dflash);
             return 0;
         }
         if (mode == "--bench-c1" || mode == "--bench-c4" || mode == "--bench-c12") {
@@ -2055,25 +2396,32 @@ int main(int argc, char** argv) {
             return 0;
         }
         std::array<PreparedPrompt, 2> foreign;
-        if (mode == "--foreign" && argc == 6) foreign = prepare_foreign(argv[5]);
-        else check(argc <= 5 && (mode.empty() || mode == "--tq"), "unknown test mode");
+        if (mode == "--foreign" && argc == 6)
+            foreign = prepare_foreign(argv[5]);
+        else
+            check(argc <= 5 && (mode.empty() || mode == "--tq"), "unknown test mode");
         if (mode == "--tq") o.kv_cache_format = KvCacheFormat::TqK4V3;
         Engine engine(o);
         const auto mem = engine.memory_summary();
         check(engine.load_summary().model_id == "qwen4-35b-a3b" && mem.full_context_lanes == 4 &&
-              mem.kv_capacity == 3072 && mem.resident_expert_bytes == 18119393280ULL &&
-              mem.mapped_host_expert_bytes == 0, "wrong loaded identity or auto capacity");
-        check(mem.available_after_weights_bytes == mem.runtime_reservation_bytes + mem.planned_slack_bytes &&
-              mem.runtime_reservation_bytes == mem.sequence.capacity_bytes + mem.workspace.capacity_bytes +
-                                               mem.device_graph_observed_bytes + mem.device_graph_allowance_bytes &&
-              mem.available_after_startup_bytes >= mem.kv_capacity_headroom_bytes,
+                  mem.kv_capacity == 3072 && mem.resident_expert_bytes == 18119393280ULL &&
+                  mem.mapped_host_expert_bytes == 0,
+              "wrong loaded identity or auto capacity");
+        check(mem.available_after_weights_bytes ==
+                      mem.runtime_reservation_bytes + mem.planned_slack_bytes &&
+                  mem.runtime_reservation_bytes ==
+                      mem.sequence.capacity_bytes + mem.workspace.capacity_bytes +
+                          mem.device_graph_observed_bytes + mem.device_graph_allowance_bytes &&
+                  mem.available_after_startup_bytes >= mem.kv_capacity_headroom_bytes,
               "startup capacity components do not reconcile");
         if (mode != "--tq") {
             if (foreign.front()) reject_foreign(engine, std::move(foreign));
             smoke(engine, argv[3]);
             fatal_sampler_failure(engine);
         } else {
-            const auto result = engine.generate(engine.prepare(chat("What is the capital of France? Answer in one word.")), request(8));
+            const auto result = engine.generate(
+                engine.prepare(chat("What is the capital of France? Answer in one word.")),
+                request(8));
             check(result.content == "Paris", "TQ generation failed");
             std::cout << "TQ generation passed\n";
         }
