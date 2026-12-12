@@ -55,15 +55,33 @@ __device__ __forceinline__ Bf16Fragment load_bf16(const std::uint16_t* ptr) {
 // __builtin_amdgcn_cvt_pk_f32_fp8 can use the first result register for both elements.
 // Declare the instruction's two-VGPR result explicitly and pack both high halfwords.
 template <bool Upper>
-__device__ __forceinline__ unsigned fp8_pair_to_bf16(unsigned code) {
+__device__ __forceinline__ unsigned long long fp8_pair_to_f32(unsigned code) {
     unsigned long long fp32;
     if constexpr (Upper) {
         asm("v_cvt_pk_f32_fp8_e64 %0, %1 op_sel:[1,0]" : "=v"(fp32) : "v"(code));
     } else {
         asm("v_cvt_pk_f32_fp8_e32 %0, %1" : "=v"(fp32) : "v"(code));
     }
+    return fp32;
+}
+
+template <bool Upper>
+__device__ __forceinline__ unsigned fp8_pair_to_bf16(unsigned code) {
+    const auto fp32 = fp8_pair_to_f32<Upper>(code);
     return __builtin_amdgcn_perm(static_cast<unsigned>(fp32 >> 32U), static_cast<unsigned>(fp32),
                                  0x07060302U);
+}
+
+// The fused GDN T1 dot uses FP32 FMAs, so packing the exact widened FP8 weights into
+// BF16 and unpacking them again is redundant. WMMA still takes the packed representation.
+__device__ __forceinline__ F32Fragment load_fp8_f32(const std::uint8_t* ptr) {
+    using FloatPair = float __attribute__((ext_vector_type(2)));
+    const auto code = *reinterpret_cast<const PackedFp8*>(ptr);
+    const auto a    = __builtin_bit_cast(FloatPair, fp8_pair_to_f32<false>(code[0]));
+    const auto b    = __builtin_bit_cast(FloatPair, fp8_pair_to_f32<true>(code[0]));
+    const auto c    = __builtin_bit_cast(FloatPair, fp8_pair_to_f32<false>(code[1]));
+    const auto d    = __builtin_bit_cast(FloatPair, fp8_pair_to_f32<true>(code[1]));
+    return {a[0], a[1], b[0], b[1], c[0], c[1], d[0], d[1]};
 }
 
 template <bool Fp8>
@@ -119,17 +137,26 @@ __device__ __forceinline__ void store(Destination out, unsigned row, unsigned to
 }
 
 // One wave per output row; T=2 reuses each weight fragment for both columns.
-template <bool Fp8, unsigned Tokens>
+template <bool Fp8, unsigned Tokens, bool DirectFp8 = false>
 __device__ __forceinline__ void gemv_reduce(const Projection& p, unsigned row, unsigned lane,
-                                           float (&sum)[Tokens]) {
+                                            float (&sum)[Tokens]) {
+    static_assert(!DirectFp8 || (Fp8 && Tokens == 1));
     for (unsigned k = lane * 8U; k < p.columns; k += kWave * 8U) {
-        const auto w = load_weight<Fp8>(p, static_cast<std::size_t>(row) * p.columns + k);
+        const auto offset = static_cast<std::size_t>(row) * p.columns + k;
+        if constexpr (DirectFp8) {
+            const auto w = load_fp8_f32(p.fp8.codes + offset);
+            const auto x = load_bf16(p.x + k);
 #pragma unroll
-        for (unsigned t = 0; t < Tokens; ++t) {
-            const auto x = load_bf16(p.x + t * p.columns + k);
+            for (unsigned i = 0; i < 8U; ++i) sum[0] = fmaf(w[i], widen_bf16(x[i]), sum[0]);
+        } else {
+            const auto w = load_weight<Fp8>(p, offset);
 #pragma unroll
-            for (unsigned i = 0; i < 8U; ++i)
-                sum[t] = fmaf(widen_bf16(w[i]), widen_bf16(x[i]), sum[t]);
+            for (unsigned t = 0; t < Tokens; ++t) {
+                const auto x = load_bf16(p.x + t * p.columns + k);
+#pragma unroll
+                for (unsigned i = 0; i < 8U; ++i)
+                    sum[t] = fmaf(widen_bf16(w[i]), widen_bf16(x[i]), sum[t]);
+            }
         }
     }
 #pragma unroll
@@ -155,23 +182,23 @@ __global__ __launch_bounds__(4 * kWave) void gemv(Projection p) {
 }
 
 __global__ __launch_bounds__(4 * kWave) void gdn_decode(Projection p,
-                                                      r9700::gdn::ProjectedDecode conv) {
+                                                        r9700::gdn::ProjectedDecode conv) {
     constexpr unsigned channels = r9700::gdn::kChannels;
-    const unsigned row_base = blockIdx.x * 4U;
-    const unsigned row = row_base + threadIdx.x / kWave;
-    const unsigned lane = threadIdx.x % kWave;
+    const unsigned row_base     = blockIdx.x * 4U;
+    const unsigned row          = row_base + threadIdx.x / kWave;
+    const unsigned lane         = threadIdx.x % kWave;
     float sum[1]{};
-    gemv_reduce<true>(p, row, lane, sum);
+    gemv_reduce<true, 1, true>(p, row, lane, sum);
     if (lane != 0U) return;
-    const auto out = destination<true>(p, row_base);
+    const auto out     = destination<true>(p, row_base);
     const auto current = hip_bfloat16(sum[0] * row_scale<true>(p, row));
-    auto* y = static_cast<hip_bfloat16*>(out.data) + (row - out.first_row);
+    auto* y            = static_cast<hip_bfloat16*>(out.data) + (row - out.first_row);
     if (row_base >= channels) {
         *y = current;
         return;
     }
     const int initial = conv.initial == nullptr ? 0 : *conv.initial;
-    const int dest = conv.destination == nullptr ? 0 : *conv.destination;
+    const int dest    = conv.destination == nullptr ? 0 : *conv.destination;
     if (initial < 0 || initial >= conv.slots || dest < 0 || dest >= conv.slots ||
         (conv.valid != nullptr && *conv.valid != 1)) {
         *y = hip_bfloat16(NAN);
@@ -180,13 +207,13 @@ __global__ __launch_bounds__(4 * kWave) void gdn_decode(Projection p,
     const auto* history = conv.histories + static_cast<std::size_t>(initial) * (3 * channels) + row;
     const auto h0 = history[0], h1 = history[channels], h2 = history[2 * channels];
     float value = fmaf(float(conv.taps[row]), float(h0), 0.0F);
-    value = fmaf(float(conv.taps[channels + row]), float(h1), value);
-    value = fmaf(float(conv.taps[2 * channels + row]), float(h2), value);
-    value = fmaf(float(conv.taps[3 * channels + row]), float(current), value);
-    *y = hip_bfloat16(value / (1.0F + expf(-value)));
+    value       = fmaf(float(conv.taps[channels + row]), float(h1), value);
+    value       = fmaf(float(conv.taps[2 * channels + row]), float(h2), value);
+    value       = fmaf(float(conv.taps[3 * channels + row]), float(current), value);
+    *y          = hip_bfloat16(value / (1.0F + expf(-value)));
     if (conv.snapshots != nullptr) {
-        auto* snapshot = conv.snapshots + static_cast<std::size_t>(dest) * (3 * channels) + row;
-        snapshot[0] = h1;
+        auto* snapshot     = conv.snapshots + static_cast<std::size_t>(dest) * (3 * channels) + row;
+        snapshot[0]        = h1;
         snapshot[channels] = h2;
         snapshot[2 * channels] = current;
     }
@@ -481,8 +508,8 @@ void r9700::linear::fp8_a16_projection_tile64(const Tensor& x, const Weight& w,
 }
 
 void r9700::gdn::fp8_projected_decode(const Tensor& x, const Weight& weight, const Tensor& q,
-                                       const Tensor& k, const Tensor& v, const Tensor& z,
-                                       ProjectedDecode conv, hipStream_t stream) {
+                                      const Tensor& k, const Tensor& v, const Tensor& z,
+                                      ProjectedDecode conv, hipStream_t stream) {
     const Tensor outputs[]{q, k, v, z};
     const auto p = bind_fp8(x, weight, outputs);
     hipLaunchKernelGGL(gdn_decode, dim3(kParentRows / 4U), dim3(4U * kWave), 0, stream, p, conv);
