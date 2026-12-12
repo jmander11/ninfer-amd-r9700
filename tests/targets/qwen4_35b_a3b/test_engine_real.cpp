@@ -1,18 +1,24 @@
+#include "real_token_panels.h"
+
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "ninfer/engine.h"
+#include "ninfer/ops/qsa.h"
 #include "targets/registry.h"
 #include "targets/qwen3/impl/frontend/encoded_history_cache.h"
 #include "targets/qwen3/impl/runtime/kv_disk_cache.h"
 #include "targets/qwen4/impl/engine/engine_program.h"
-#include "ninfer/ops/qsa.h"
-#include "targets/qwen4/impl/runtime/speculation.h"
 #include "targets/qwen4/impl/runtime/idle_extents.h"
+#include "targets/qwen4/impl/runtime/speculation.h"
+#include "targets/qwen4_35b_a3b/impl/load/binder.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -25,8 +31,46 @@
 namespace ninfer::targets::qwen4 {
 class ProgramParityAccess {
 public:
-    using Egress  = Forward::Speculation::Egress;
-    using Ingress = Forward::Speculation::Ingress;
+    using Egress                             = Forward::Speculation::Egress;
+    using Ingress                            = Forward::Speculation::Ingress;
+    static constexpr int kSelectorCandidates = Forward::Speculation::Candidates;
+
+    static SpecResult verify(Program& p, std::span<const SpecRow> rows, int width) {
+        const std::array caps{std::uint32_t(width - 1), std::uint32_t(width - 1)};
+        return p.forward_.speculate(rows, width, caps, nullptr);
+    }
+
+    static Tensor verify_logits(Program& p, int columns) {
+        auto& f = p.forward_;
+        return f.layout_.logits.bind(f.storage()).slice(1, 0, columns);
+    }
+
+    static Tensor verify_taps(Program& p, int column, int count) {
+        auto& s = *p.forward_.spec_;
+        return s.layout.taps.bind(s.storage())
+            .slice(1, column, count)
+            .view({kDflashFeatures, count, 1});
+    }
+
+    static void append_control_taps(Program& p, Tensor features, int lane, int first) {
+        auto& f         = p.forward_;
+        const int count = features.ne[1];
+        std::array<int, kDflashWidth> host_pos{};
+        std::iota(host_pos.begin(), host_pos.end(), first);
+        DeviceArena operands(768);
+        auto positions = operands.alloc(DType::I32, {count, 1});
+        auto counts    = operands.alloc(DType::I32, {1});
+        auto lanes     = operands.alloc(DType::I32, {1});
+        HIP_CHECK(hipMemcpyAsync(positions.data, host_pos.data(), positions.bytes(),
+                                 hipMemcpyHostToDevice, f.stream_));
+        HIP_CHECK(
+            hipMemcpyAsync(counts.data, &count, counts.bytes(), hipMemcpyHostToDevice, f.stream_));
+        HIP_CHECK(
+            hipMemcpyAsync(lanes.data, &lane, lanes.bytes(), hipMemcpyHostToDevice, f.stream_));
+        f.spec_->drafter->append(features, positions, counts, lanes);
+        HIP_CHECK(hipStreamSynchronize(f.stream_));
+        p.state_.members_[lane].draft_pending = 0;
+    }
 };
 } // namespace ninfer::targets::qwen4
 
@@ -536,7 +580,7 @@ void retry_twice(Engine& engine, bool dflash) {
     }
 }
 
-void dflash_acceptance(Engine& engine) {
+void dflash_acceptance(Engine& engine, KvCacheFormat codec) {
     // Upstream dflash_acceptance_cases.h: native chat template, thinking on,
     // greedy with model stops and at most 1,024 outputs per independent prompt.
     constexpr std::array prompts{
@@ -555,15 +599,22 @@ void dflash_acceptance(Engine& engine) {
     for (const auto* prompt : prompts) {
         const auto result = engine.generate(engine.prepare(chat(prompt, true)), opts);
         const auto& s     = result.speculative;
-        check(s.enabled && s.rounds > 0, "math panel did not use DFlash");
+        // A terminal prefix can include accepted drafts but clip the bonus token.
+        check(s.enabled && s.rounds > 0 && s.drafted_tokens >= s.accepted_tokens &&
+                  !result.generated_token_ids.empty(),
+              "math panel did not publish a valid DFlash result");
         rounds += s.rounds;
         accepted += s.accepted_tokens;
         std::cout << "math outputs=" << result.generated_token_ids.size() << " rounds=" << s.rounds
                   << " accepted=" << s.accepted_tokens << '\n';
     }
+    check(accepted != 0, "math panel did not exercise an accepted draft");
     const double length = 1.0 + double(accepted) / rounds;
-    std::cout << "pooled acceptance length=" << length << " (upstream 6.44, threshold 5.5)\n";
-    check(length >= 5.5, "Qwen4 math acceptance below the tap-regression threshold");
+    std::cout << "pooled acceptance length=" << length << '\n';
+    // S10b/astra: 1 + 1023 / 209 = 5.895 on AMD NVFP4; allow 0.395 tokens/round.
+    // S10b did not measure the full math panel on TQ. Do not transfer the NVFP4 floor.
+    if (codec == KvCacheFormat::Nvfp4)
+        check(length >= 5.5, "Qwen4 math acceptance below the AMD tap-regression floor");
 }
 
 std::array<PreparedPrompt, 2> prepare_foreign(const char* artifact) {
@@ -595,37 +646,8 @@ void reject_foreign(Engine& engine, std::array<PreparedPrompt, 2> foreign) {
     std::cout << "foreign prepared prompts rejected after producer Engine teardown\n";
 }
 
-void bench_decode(Engine& engine, const std::filesystem::path& s8, std::uint32_t lanes) {
-    auto ids = read_panel<TokenId>(s8 / "input/prose.i32");
-    ids.resize(64);
-    for (int run = 0; run < 4; ++run) {
-        const auto before                = engine.runtime_stats();
-        auto opts                        = request(run == 0 ? 16 : 96);
-        opts.output.raw                  = true;
-        opts.stop.include_model_defaults = false;
-        std::vector<GenerationHandle> handles;
-        for (std::uint32_t i = 0; i < lanes; ++i)
-            handles.push_back(
-                engine.submit(engine.prepare_tokens(ids), opts, OutputDelivery::TerminalOnly));
-        double seconds = 0;
-        for (auto& handle : handles) {
-            const auto result = handle.wait();
-            check(result.generated_token_ids.size() == opts.execution.requested_output_tokens,
-                  "decode benchmark did not reach the exact budget");
-            seconds = std::max(seconds, result.timings.decode_seconds);
-        }
-        const auto after  = engine.runtime_stats();
-        const auto rounds = after.decode_rounds - before.decode_rounds;
-        const auto rows   = after.decode_row_rounds - before.decode_row_rounds;
-        std::cout << "C" << lanes << " run=" << run << " rounds=" << rounds << " rows=" << rows
-                  << " mean_width=" << double(rows) / rounds << " decode_tok/s=" << rows / seconds
-                  << '\n';
-    }
-}
-
-void dflash_transaction(Engine& engine, const std::filesystem::path& root) {
-    auto ids = read_panel<TokenId>(root / "input/prose.i32");
-    ids.resize(128);
+void dflash_transaction(Engine& engine) {
+    const std::vector<TokenId> ids(qwen4_real::kProse.begin(), qwen4_real::kProse.begin() + 128);
     auto opts                        = request(20);
     opts.output.raw                  = true;
     opts.stop.include_model_defaults = false;
@@ -715,6 +737,99 @@ void dflash_transaction(Engine& engine, const std::filesystem::path& root) {
     std::cout << "DFlash C4: status after the licensed prefix failed only the affected row\n";
 }
 
+void dflash_publication(Engine& engine) {
+    struct Sink final : OutputSink {
+        std::string text;
+        std::vector<TokenLogprob> records;
+
+        void publish(OutputDelta delta) override {
+            check(delta.channel == OutputChannel::Content,
+                  "raw streaming used a non-content channel");
+            text += delta.text;
+            records.insert(records.end(), delta.logprobs.begin(), delta.logprobs.end());
+        }
+    };
+
+    std::array<GenerationHandle, 2> handles;
+    for (std::size_t row = 0; row < handles.size(); ++row) {
+        auto o                                 = request(49 + row, false);
+        o.execution.sampling.temperature       = 0.7F;
+        o.execution.sampling.p_less            = row == 0;
+        o.execution.sampling.seed              = 73 + row;
+        o.execution.sampling.presence_penalty  = 0.4F;
+        o.execution.sampling.frequency_penalty = 0.2F;
+        o.output.raw                           = true;
+        o.output.top_logprobs                  = 5;
+        o.stop.include_model_defaults          = false;
+        const auto prompt = std::span(qwen4_real::kProse).subspan(16 * row, 128 + row);
+        handles[row]      = engine.submit(engine.prepare_tokens({prompt.begin(), prompt.end()}), o,
+                                          OutputDelivery::Streaming);
+    }
+    for (std::size_t row = 0; row < handles.size(); ++row) {
+        Sink sink;
+        const auto result = handles[row].wait(&sink);
+        const auto& spec  = result.speculative;
+        check(result.finish_reason == FinishReason::OutputLimit &&
+                  result.generated_token_ids.size() == 49 + row && spec.enabled &&
+                  1 + spec.rounds + spec.fallback_steps + spec.accepted_tokens == 49 + row &&
+                  spec.accepted_tokens <= spec.drafted_tokens && sink.text == result.content &&
+                  sink.records.size() == result.content_logprobs.size() &&
+                  sink.records.size() == result.generated_token_ids.size(),
+              "DFlash raw streaming, terminal result and committed work disagree");
+        for (std::size_t i = 0; i < sink.records.size(); ++i) {
+            const auto& a = sink.records[i];
+            const auto& b = result.content_logprobs[i];
+            check(a.token == result.generated_token_ids[i] && a.token == b.token &&
+                      a.logprob == b.logprob && std::isfinite(a.logprob) && a.top_count == 5 &&
+                      b.top_count == 5,
+                  "streamed logprob not aligned to a committed token");
+            for (std::size_t rank = 0; rank < a.top_count; ++rank)
+                check(a.top[rank].token == b.top[rank].token &&
+                          a.top[rank].logprob == b.top[rank].logprob &&
+                          std::isfinite(a.top[rank].logprob),
+                      "streamed ranked alternative differs from terminal result");
+        }
+    }
+}
+
+void dflash_stop(Engine& engine) {
+    const std::vector<TokenId> prompt(qwen4_real::kCode.begin(), qwen4_real::kCode.begin() + 128);
+    auto o                          = request(24);
+    o.output.raw                    = true;
+    o.stop.include_model_defaults   = false;
+    const auto baseline             = engine.generate(engine.prepare_tokens(prompt), o);
+    const auto stop                 = baseline.generated_token_ids.at(4);
+    auto stopped                    = o;
+    stopped.stop.token_ids          = {stop};
+    stopped.stop.publish_stop_token = true;
+    const auto result               = engine.generate(engine.prepare_tokens(prompt), stopped);
+    const auto first                = std::ranges::find(baseline.generated_token_ids, stop);
+    check(result.finish_reason == FinishReason::StopToken &&
+              std::equal(result.generated_token_ids.begin(), result.generated_token_ids.end(),
+                         baseline.generated_token_ids.begin(), first + 1),
+          "DFlash published beyond the caller's stop token");
+    auto masked = chat("Answer with a JSON object: {\"city\":\"Paris\"}.");
+    masked.options.output_constraint =
+        OutputConstraint{.kind = OutputConstraintKind::Regex, .source = R"(\{"city":"Paris"\})"};
+    o                      = request(32);
+    o.output.top_logprobs  = 5;
+    const auto constrained = engine.generate(engine.prepare(std::move(masked)), o);
+    check(constrained.content == R"({"city":"Paris"})", "masked fixed-DFlash decode failed");
+    for (const std::uint32_t limit : {0U, 1U}) {
+        auto unsupported                                 = request(limit);
+        unsupported.execution.allow_prefix_reuse         = true;
+        unsupported.execution.capture_context_checkpoint = true;
+        bool rejected                                    = false;
+        try {
+            (void)engine.generate(engine.prepare_tokens(prompt), unsupported);
+        } catch (const std::invalid_argument& e) {
+            rejected = std::string_view(e.what()).find("Qwen4 does not support explicit") !=
+                       std::string_view::npos;
+        }
+        check(rejected, "Qwen4 accepted unsupported context checkpoints");
+    }
+}
+
 void mask_overlap_perf(Engine& engine, std::uint32_t lanes, int k) {
     for (bool masked : {false, true}) {
         const auto prepare = [&](bool restricted) {
@@ -759,37 +874,22 @@ void mask_overlap_perf(Engine& engine, std::uint32_t lanes, int k) {
 }
 
 void fixed_dflash(Engine& engine, const std::filesystem::path& root, std::uint32_t lanes, int k,
-                  bool performance, bool adaptive = false) {
+                  bool adaptive = false) {
     for (const char* name : {"prose", "code", "chat"}) {
         auto ids = read_panel<TokenId>(root / "input" / (std::string(name) + ".i32"));
         ids.resize(128);
         const std::string_view panel(name);
-        if (!performance && panel == "code") {
+        if (panel == "code") {
             // Teacher-force through the ordinary route's exact top-1 tie immediately
             // after this frontier. The independently qualified suffix then starts on
             // the same represented token history at every capture width.
             ids.insert(ids.end(), {580, 4561});
         }
-        auto opts                        = request(performance        ? 128
-                                                   : panel == "prose" ? 20
-                                                   : panel == "code"  ? 16
-                                                                      : 6,
-                                                   !performance);
-        opts.output.raw                  = true;
+        auto opts       = request(panel == "prose" ? 20 : panel == "code" ? 16 : 6);
+        opts.output.raw = true;
         opts.stop.include_model_defaults = false;
-        if (!performance) opts.output.top_logprobs = 2;
-        if (performance) {
-            opts.execution.sampling.p_less      = true;
-            opts.execution.sampling.temperature = 1.5F;
-            opts.execution.sampling.seed        = 1729;
-        }
-        // Warm up the backend and give every cell the same prompt and output budget.
-        if (performance) {
-            auto warm                              = opts;
-            warm.execution.requested_output_tokens = 12;
-            (void)engine.generate(engine.prepare_tokens(ids), warm);
-        }
-        const auto before = engine.runtime_stats();
+        opts.output.top_logprobs         = 2;
+        const auto before                = engine.runtime_stats();
         std::vector<GenerationHandle> handles;
         for (std::uint32_t lane = 0; lane < lanes; ++lane)
             handles.push_back(
@@ -816,22 +916,20 @@ void fixed_dflash(Engine& engine, const std::filesystem::path& root, std::uint32
             rounds += r.speculative.rounds;
             fallback += r.speculative.fallback_steps;
             seconds = std::max(seconds, r.timings.decode_seconds);
-            if (!performance) {
-                std::cout << "tokens " << name << ' ' << row;
-                for (auto token : r.generated_token_ids) std::cout << ' ' << token;
-                std::cout << '\n';
-                check(r.content_logprobs.size() == r.generated_token_ids.size(),
-                      "missing fixed-DFlash raw logprobs");
-                std::cout << "margins " << name << ' ' << row;
-                for (std::size_t at = 0; at < r.content_logprobs.size(); ++at) {
-                    const auto& record = r.content_logprobs[at];
-                    check(record.token == r.generated_token_ids[at] &&
-                              record.top[0].token == record.token,
-                          "greedy logprob alignment failed");
-                    std::cout << ' ' << record.top[0].logprob - record.top[1].logprob;
-                }
-                std::cout << '\n';
+            std::cout << "tokens " << name << ' ' << row;
+            for (auto token : r.generated_token_ids) std::cout << ' ' << token;
+            std::cout << '\n';
+            check(r.content_logprobs.size() == r.generated_token_ids.size(),
+                  "missing fixed-DFlash raw logprobs");
+            std::cout << "margins " << name << ' ' << row;
+            for (std::size_t at = 0; at < r.content_logprobs.size(); ++at) {
+                const auto& record = r.content_logprobs[at];
+                check(record.token == r.generated_token_ids[at] &&
+                          record.top[0].token == record.token,
+                      "greedy logprob alignment failed");
+                std::cout << ' ' << record.top[0].logprob - record.top[1].logprob;
             }
+            std::cout << '\n';
         }
         const auto after        = engine.runtime_stats();
         const auto batch_rounds = after.decode_rounds - before.decode_rounds;
@@ -848,85 +946,16 @@ void fixed_dflash(Engine& engine, const std::filesystem::path& root, std::uint32
                   << " drafted=" << drafted << " length=" << double(tokens) / row_rounds
                   << " decode_tok/s=" << tokens / seconds << '\n';
     }
-    if (!performance) {
-        auto input                      = chat("Answer with a JSON object: {\"city\":\"Paris\"}.");
-        input.options.output_constraint = OutputConstraint{.kind   = OutputConstraintKind::Regex,
-                                                           .source = R"(\{"city":"Paris"\})"};
-        auto opts                       = request(32);
-        opts.output.top_logprobs        = 5;
-        const auto result               = engine.generate(engine.prepare(std::move(input)), opts);
-        check(result.content == R"({"city":"Paris"})", "masked fixed-DFlash decode failed");
-        std::cout << "masked";
-        for (auto id : result.generated_token_ids) std::cout << ' ' << id;
-        std::cout << '\n';
-    }
-}
-
-void lanes_bench(Engine& engine, const std::filesystem::path& root, std::uint32_t lanes,
-                 std::string_view arm, std::uint64_t seed, bool trace = false) {
-    constexpr std::uint32_t prefix = 256, outputs = 256;
-    const auto memory = engine.memory_summary();
-    check(memory.mapped_host_expert_bytes == 0, "lanes-bench requires fully resident experts");
-    std::cout << "graphs_bytes=" << memory.device_graph_observed_bytes << "\n";
-    const auto warm_ids = read_panel<TokenId>(root / "input/prose.i32");
-    (void)engine.generate(engine.prepare_tokens({warm_ids.begin(), warm_ids.begin() + prefix}),
-                          request(1));
-    for (const std::string_view panel : {"prose", "code", "chat"}) {
-        const auto ids = read_panel<TokenId>(root / "input" / (std::string(panel) + ".i32"));
-        for (const bool greedy : {true, false}) {
-            auto opts                        = request(outputs, greedy);
-            opts.output.raw                  = true;
-            opts.stop.include_model_defaults = false;
-            if (!greedy) {
-                opts.execution.sampling.p_less      = true;
-                opts.execution.sampling.temperature = 1.5F;
-            }
-            const auto before = engine.runtime_stats();
-            std::vector<GenerationHandle> handles;
-            for (std::uint32_t row = 0; row < lanes; ++row) {
-                opts.execution.sampling.seed = seed + row;
-                const auto begin             = ids.begin() + 16 * row;
-                handles.push_back(engine.submit(engine.prepare_tokens({begin, begin + prefix}),
-                                                opts, OutputDelivery::TerminalOnly));
-            }
-            double seconds = 0;
-            std::array<std::uint64_t, 8> hist{};
-            std::uint64_t accepted = 0, drafted = 0;
-            for (std::size_t row = 0; row < handles.size(); ++row) {
-                const auto result = handles[row].wait();
-                check(result.generated_token_ids.size() == outputs,
-                      "lanes-bench output extent mismatch");
-                if (trace) {
-                    std::cout << "trace-tokens " << panel << ' ' << (greedy ? "greedy" : "pless")
-                              << ' ' << row;
-                    for (auto token : result.generated_token_ids) std::cout << ' ' << token;
-                    std::cout << '\n';
-                }
-                check(result.speculative.enabled == (arm != "-1"), "lanes-bench backend mismatch");
-                seconds = std::max(seconds, result.timings.decode_seconds);
-                accepted += result.speculative.accepted_tokens;
-                drafted += result.speculative.drafted_tokens;
-                for (std::size_t k = 0; k < result.speculative.rounds_per_draft.size(); ++k)
-                    hist[k] += result.speculative.rounds_per_draft[k];
-            }
-            const auto after  = engine.runtime_stats();
-            const auto rounds = after.decode_rounds - before.decode_rounds;
-            const auto rows   = after.decode_row_rounds - before.decode_row_rounds;
-            const auto tokens = after.committed_decode_tokens - before.committed_decode_tokens;
-            check(tokens == lanes * (outputs - 1), "lanes-bench publication counter mismatch");
-            if (arm != "-1") {
-                check(std::accumulate(hist.begin(), hist.end(), std::uint64_t{0}) == rows &&
-                          accepted + rows == tokens && accepted <= drafted,
-                      "lanes-bench speculative stats disagree with the published batch");
-            }
-            std::cout << "bench " << panel << ' ' << (greedy ? "greedy" : "pless") << " C=" << lanes
-                      << " arm=" << arm << " seed=" << seed << " decode_tok/s=" << tokens / seconds
-                      << " mean_width=" << double(rows) / rounds << " accepted=" << accepted
-                      << " drafted=" << drafted << " K_hist=";
-            for (std::size_t k = 0; k < hist.size(); ++k) std::cout << (k ? "," : "") << hist[k];
-            std::cout << std::endl;
-        }
-    }
+    auto input = chat("Answer with a JSON object: {\"city\":\"Paris\"}.");
+    input.options.output_constraint =
+        OutputConstraint{.kind = OutputConstraintKind::Regex, .source = R"(\{"city":"Paris"\})"};
+    auto opts                = request(32);
+    opts.output.top_logprobs = 5;
+    const auto result        = engine.generate(engine.prepare(std::move(input)), opts);
+    check(result.content == R"({"city":"Paris"})", "masked fixed-DFlash decode failed");
+    std::cout << "masked";
+    for (auto id : result.generated_token_ids) std::cout << ' ' << id;
+    std::cout << '\n';
 }
 
 std::pair<PromptInput, std::uint32_t> system_chat(Engine& engine, int target, const char* user) {
@@ -993,8 +1022,8 @@ void replay_at_reused_frontier(Engine& engine) {
     std::cout << "Raw-token seed, typed exact hit, and response checkpoint replay passed\n";
 }
 
-void retained_parity(Engine& engine, const std::filesystem::path& root) {
-    auto ids = read_panel<TokenId>(root / "input/prose.i32");
+void retained_parity(Engine& engine) {
+    const auto& ids = qwen4_real::kProse;
     for (const auto n : {3u, 4u, 5u, 63u, 64u, 65u}) {
         std::vector<TokenId> prefix(ids.begin(), ids.begin() + n);
         prefix.front() = 2000 + n; // independent prefixes across cases
@@ -1108,8 +1137,8 @@ void require_no_target_work(const GenerationResult& result) {
           "pre-start cancellation reported another occupant's target work");
 }
 
-void cancel_resident(Engine& engine, const std::filesystem::path& root) {
-    const auto ids = read_panel<TokenId>(root / "input/prose.i32");
+void cancel_resident(Engine& engine) {
+    const auto& ids = qwen4_real::kProse;
     std::vector<TokenId> source(ids.begin(), ids.begin() + 16);
     const auto seed = engine.generate(engine.prepare_tokens(source), reuse_request(7));
     check(seed.timings.decode_seconds > 0 &&
@@ -1143,8 +1172,8 @@ void cancel_resident(Engine& engine, const std::filesystem::path& root) {
                  "DFlash statistics\n";
 }
 
-void ram_parity(Engine& engine, const std::filesystem::path& root) {
-    auto ids = read_panel<TokenId>(root / "input/prose.i32");
+void ram_parity(Engine& engine) {
+    const auto& ids = qwen4_real::kProse;
     for (const auto n : {3u, 4u, 5u, 63u, 64u, 65u}) {
         std::vector<TokenId> prefix(ids.begin(), ids.begin() + n);
         prefix.front() = 3000 + n;
@@ -1262,14 +1291,29 @@ struct TierDirectory {
         check(!std::filesystem::exists(path), "tier test requires a fresh directory");
     }
 
+    static TierDirectory temporary() {
+        std::filesystem::create_directories("profiles/qwen4");
+        auto name = std::filesystem::absolute("profiles/qwen4/real-tier-XXXXXX").string();
+        check(::mkdtemp(name.data()) != nullptr, "could not create a Qwen4 tier scratch directory");
+        return TierDirectory(std::filesystem::path(name), Created{});
+    }
+
     static void clean(const std::filesystem::path& dir) {
         std::filesystem::remove_all(checked(dir));
     }
+
+    TierDirectory(const TierDirectory&)            = delete;
+    TierDirectory& operator=(const TierDirectory&) = delete;
 
     ~TierDirectory() {
         std::error_code error;
         std::filesystem::remove_all(path, error);
     }
+
+private:
+    struct Created {};
+
+    TierDirectory(std::filesystem::path dir, Created) : path(std::move(dir)) {}
 };
 
 bool wait_for_tier(const auto& predicate, std::chrono::seconds duration = std::chrono::seconds(8)) {
@@ -1304,9 +1348,8 @@ void require_partial_page_branch(const std::filesystem::path& directory) {
           "partial-page branch did not share exactly the complete page");
 }
 
-void disk_tiers(EngineOptions o, const std::filesystem::path& root, std::string_view scenario) {
-    const TierDirectory directory(o.kv_disk_location);
-    const auto ids = read_panel<TokenId>(root / "input/prose.i32");
+void disk_tiers(EngineOptions o, const TierDirectory& directory, std::string_view scenario) {
+    const auto& ids = qwen4_real::kProse;
     std::vector<TokenId> prefix(ids.begin(), ids.begin() + 65), left(prefix), right(prefix);
     left.insert(left.end(), ids.begin() + 70, ids.begin() + 75);
     right.insert(right.end(), ids.begin() + 90, ids.begin() + 96);
@@ -1728,7 +1771,7 @@ void require_live_counts(std::span<const TokenId> generated) {
 
 // Physical lane changes without changing the numerical route: both requests use
 // the same compact row order, inputs, seed, arm, budgets and softmax/logprob kernels.
-void live_state(const EngineOptions& o, const std::filesystem::path& root) {
+void live_state(const EngineOptions& o) {
     using namespace ninfer::runtime;
     namespace q4 = ninfer::targets::qwen4_35b_a3b;
     artifact::Reader reader(o.artifact_path);
@@ -1736,7 +1779,7 @@ void live_state(const EngineOptions& o, const std::filesystem::path& root) {
     auto loaded  = targets::construct_target(o, device, reader, targets::TargetKind::Qwen4_35B_A3B);
     auto& target = *std::get<std::unique_ptr<q4::Instance>>(loaded.active);
     auto& program       = *target.program;
-    const auto ids      = read_panel<TokenId>(root / "input/prose.i32");
+    const auto& ids     = qwen4_real::kProse;
     const auto initial  = program.kv_gpu_snapshot().main;
     const auto retained = program.kv_ram_snapshot();
     check(program.chunked_execution_enabled() &&
@@ -1989,10 +2032,10 @@ void live_state(const EngineOptions& o, const std::filesystem::path& root) {
     program.shutdown_kv_tiers({});
 }
 
-void live_contention(Engine& engine, const std::filesystem::path& root, std::uint32_t lanes,
-                     bool pressured, RamCopyGate* cancel_at = nullptr) {
+void live_contention(Engine& engine, std::uint32_t lanes, bool pressured,
+                     RamCopyGate* cancel_at = nullptr) {
     constexpr std::uint32_t prompt = 60, output = 140;
-    const auto ids                   = read_panel<TokenId>(root / "input/prose.i32");
+    const auto& ids                  = qwen4_real::kProse;
     auto opts                        = request(output);
     opts.execution.cache_write       = false;
     opts.stop.include_model_defaults = false;
@@ -2099,9 +2142,579 @@ void live_contention(Engine& engine, const std::filesystem::path& root, std::uin
                         : 0)
               << '\n';
 }
+namespace q  = ninfer::targets::qwen4;
+using Tokens = std::vector<TokenId>;
+using Ids    = std::span<const TokenId>;
+
+struct RealProgram {
+    DeviceContext device;
+    targets::qwen4_35b_a3b::LoadedModel model;
+    q::Program program;
+
+    RealProgram(const EngineOptions& engine, q::ProgramOptions opts)
+        : device(engine.device), model(artifact::Reader(engine.artifact_path), device, nullptr,
+                                       opts.draft_tokens.has_value()),
+          program(device, model.view(), q::ExpertRecordSource(model.expert_records()),
+                  model.ngram_constants(), engine.qwen4.ngram_table, opts) {}
+};
+
+q::ProgramOptions program_options(const EngineOptions& o) {
+    return {.context_tokens     = int(o.max_context),
+            .lanes              = int(o.max_concurrency),
+            .prefill_chunk      = int(o.prefill_chunk),
+            .codec              = o.kv_cache_format,
+            .prefill_activation = ops::MoeActivationProfile::A16,
+            .kv_capacity_tokens = int(o.max_context * o.max_concurrency)};
+}
+
+void prefill(q::Program& program, int lane, Ids history) {
+    while (!history.empty()) {
+        const auto chunk = std::min(history.size(), std::size_t(program.prefill_chunk_limit()));
+        (void)program.prefill_chunk(lane, history.first(chunk), chunk == history.size());
+        history = history.subspan(chunk);
+    }
+}
+
+using Words = std::vector<std::uint16_t>;
+
+float bf16(std::uint16_t value) { return std::bit_cast<float>(std::uint32_t(value) << 16); }
+
+Words read_logits(const Tensor& t, hipStream_t stream) {
+    Words words(t.bytes() / sizeof(std::uint16_t));
+    HIP_CHECK(hipMemcpyAsync(words.data(), t.data, t.bytes(), hipMemcpyDeviceToHost, stream));
+    HIP_CHECK(hipStreamSynchronize(stream));
+    return words;
+}
+
+using Logits = std::span<const std::uint16_t>;
+
+Logits column(Logits panel, int c) {
+    return panel.subspan(std::size_t(c) * q::kVocabRows, q::kTokenDomain);
+}
+
+TokenId argmax(Logits logits) {
+    return TokenId(std::ranges::max_element(logits, {}, bf16) - logits.begin());
+}
+
+TokenId tail_argmax(q::Program& p, int lane, hipStream_t s) {
+    const auto words = read_logits(p.tail(lane), s);
+    return argmax(Logits(words).first(q::kTokenDomain));
+}
+
+Words step(q::Program& p, int lane, TokenId id, hipStream_t stream, bool eager = false) {
+    const q::DecodeRow row{lane, id};
+    const auto r = eager ? p.decode_eager_diagnostic({&row, 1}) : p.decode({&row, 1});
+    check(r.healthy[0], "ordinary Program decode failed");
+    return read_logits(r.logits, stream);
+}
+
+Tokens program_greedy(const EngineOptions& o, const q::ProgramOptions& options, Ids prompt,
+                      int outputs, bool require_tail = false) {
+    RealProgram run(o, options);
+    auto& p       = run.program;
+    const auto& m = p.memory();
+    check(m.resident_expert_bytes + m.host_expert_bytes == q::kExpertBankBytes &&
+              (require_tail ? m.host_expert_bytes > 0 &&
+                                  m.resident_expert_bytes <= *options.diagnostic_expert_cap_bytes
+                            : m.host_expert_bytes == 0),
+          "Program did not load the requested expert placement");
+    p.open(0, options.context_tokens);
+    prefill(p, 0, prompt);
+    Tokens result{tail_argmax(p, 0, run.device.stream)};
+    std::vector<Words> graph_logits;
+    for (int n = 1; n < outputs; ++n) {
+        auto forward = step(p, 0, result.back(), run.device.stream);
+        result.push_back(argmax(column(forward, 0)));
+        if (!require_tail) graph_logits.push_back(std::move(forward));
+    }
+    check(p.position(0) == int(prompt.size()) + outputs - 1, "incorrect Program frontier");
+    p.close(0);
+    if (!require_tail) {
+        p.open(0, options.context_tokens);
+        prefill(p, 0, prompt);
+        for (std::size_t n = 0; n < graph_logits.size(); ++n) {
+            const auto eager = step(p, 0, result[n], run.device.stream, true);
+            check(std::ranges::equal(column(eager, 0), column(graph_logits[n], 0)),
+                  "HIP graph and eager logits differ on the same represented route");
+        }
+        p.close(0);
+    }
+    return result;
+}
+
+void program_parity(const EngineOptions& o, bool tail) {
+    const auto prompt     = Ids(qwen4_real::kProse).first(2 * o.prefill_chunk + 1);
+    constexpr int outputs = 12;
+    auto options          = program_options(o);
+    const auto expected   = program_greedy(o, options, prompt, outputs);
+    if (tail) {
+        // A meaningful but bounded cold tail on AMD, not upstream's 12 GiB resident cap.
+        options.diagnostic_expert_cap_bytes = q::kExpertBankBytes - (512ULL << 20);
+        check(program_greedy(o, options, prompt, outputs, true) == expected,
+              "mapped host-tail Program differs from all-resident Program");
+    } else {
+        auto greedy                        = request(outputs);
+        greedy.output.raw                  = true;
+        greedy.stop.include_model_defaults = false;
+        Engine engine(o);
+        const auto result =
+            engine.generate(engine.prepare_tokens({prompt.begin(), prompt.end()}), greedy);
+        check(result.finish_reason == FinishReason::OutputLimit &&
+                  result.generated_token_ids == expected,
+              "Engine differs from the Program greedy route");
+    }
+    std::cout << (tail ? "resident-tail" : "Engine/Program") << ": " << expected.size()
+              << " exact greedy tokens after " << prompt.size() << " prefill tokens\n";
+}
+
+void automatic_pool(EngineOptions o) {
+    o.max_context     = 262144;
+    o.max_concurrency = 8;
+    o.kv_capacity     = KvCapacityPolicy::automatic();
+    Engine engine(o);
+    const auto m = engine.memory_summary();
+    check(m.mapped_host_expert_bytes == 0 && m.resident_expert_bytes == q::kExpertBankBytes &&
+              m.kv_capacity >= o.max_context && m.kv_capacity < o.max_context * o.max_concurrency &&
+              m.kv_capacity % kPagedKVPageSize == 0 &&
+              m.full_context_lanes == m.kv_capacity / o.max_context &&
+              m.kv_capacity_headroom_bytes > 0 &&
+              m.available_after_startup_bytes >= m.kv_capacity_headroom_bytes,
+          "automatic pool did not trim the envelope beside all-resident weights");
+    auto opts                        = request(8);
+    opts.output.raw                  = true;
+    opts.stop.include_model_defaults = false;
+    const auto prompt                = Ids(qwen4_real::kProse).first(129);
+    const auto result =
+        engine.generate(engine.prepare_tokens({prompt.begin(), prompt.end()}), opts);
+    check(result.finish_reason == FinishReason::OutputLimit &&
+              result.generated_token_ids.size() == 8,
+          "automatic pool did not run a real request");
+    std::cout << "automatic pool: " << m.kv_capacity
+              << " tokens, free=" << m.available_after_startup_bytes
+              << " headroom=" << m.kv_capacity_headroom_bytes << '\n';
+}
+
+// Compare full logical distributions along the actual verifier inputs, not free-running text.
+class Distribution {
+public:
+    explicit Distribution(Logits logits) : reference_(logits) {
+        const float peak = bf16(logits[argmax(logits)]);
+        for (auto v : logits) {
+            check(std::isfinite(bf16(v)), "nonfinite serial logit");
+            reference_sum_ += std::exp(double(bf16(v)) - peak);
+        }
+        log_z_ = peak + std::log(reference_sum_);
+    }
+
+    double kl(Logits other) const {
+        const float peak = bf16(other[argmax(other)]);
+        double sum = 0, difference = 0;
+        for (std::size_t i = 0; i < other.size(); ++i) {
+            const auto a = double(bf16(reference_[i]));
+            const auto b = double(bf16(other[i]));
+            check(std::isfinite(b), "nonfinite comparison logit");
+            sum += std::exp(b - peak);
+            difference += std::exp(a - log_z_) * (a - b);
+        }
+        return std::max(0.0, difference + peak + std::log(sum) - log_z_);
+    }
+
+private:
+    Logits reference_;
+    double reference_sum_ = 0;
+    double log_z_;
+};
+
+void verify_parity(const EngineOptions& o) {
+    struct Panel {
+        std::array<Ids, 2> prefix;
+        std::array<Words, 2> tail;
+        Tokens forced;
+        Words packed;
+    };
+
+    std::array<std::array<Panel, 3>, q::kDflashWidth - 1> by_width;
+    const std::array panels{Ids(qwen4_real::kProse), Ids(qwen4_real::kCode),
+                            Ids(qwen4_real::kChat)};
+    auto options = program_options(o);
+    {
+        auto verify_options               = options;
+        verify_options.lanes              = 2;
+        verify_options.kv_capacity_tokens = 2 * options.context_tokens;
+        verify_options.draft_tokens       = q::kDflashWidth - 1;
+        verify_options.adaptive_draft     = true; // capture every arm; run each explicitly
+        RealProgram run(o, verify_options);
+        auto& p      = run.program;
+        const auto s = run.device.stream;
+        for (int w = 2; w <= q::kDflashWidth; ++w) {
+            for (std::size_t i = 0; i < panels.size(); ++i) {
+                auto& [prefix, tail, forced, packed] = by_width[w - 2][i];
+                prefix = {panels[i].first(63 + 64 * i),
+                          panels[(i + 1) % panels.size()].first(94 + 64 * i)};
+                std::array<q::SpecRow, 2> rows{};
+                for (int row = 0; row < 2; ++row) {
+                    p.open(1 - row, options.context_tokens);
+                    prefill(p, 1 - row, prefix[row]);
+                    tail[row] = read_logits(p.tail(1 - row), s);
+                    rows[row] = {1 - row,
+                                 argmax(Logits(tail[row]).first(q::kTokenDomain)),
+                                 std::uint32_t(w),
+                                 {}};
+                }
+                const auto pending = q::ProgramParityAccess::verify(p, rows, w);
+                for (int row = 0; row < 2; ++row) {
+                    check(!pending.errors[row] && pending.extents[row] == w - 1 &&
+                              p.position(rows[row].lane) == int(prefix[row].size()),
+                          "verify failed or published provisional input");
+                }
+                forced.assign(pending.verified_inputs.begin(), pending.verified_inputs.end());
+                check(forced.size() == std::size_t(2 * w) && forced[0] == rows[0].anchor &&
+                          forced[w] == rows[1].anchor,
+                      "verified chain does not start at its row's represented anchor");
+                packed = read_logits(q::ProgramParityAccess::verify_logits(p, 2 * w), s);
+                p.resolve_speculation(std::array<std::uint32_t, 2>{});
+                for (const auto& row : rows) p.close(row.lane);
+            }
+        }
+    }
+    // Ordinary graph decode and DFlash are distinct startup-fixed Program routes. Keep
+    // only host observations from verify while loading the ordinary Program.
+    RealProgram run(o, options);
+    auto& p      = run.program;
+    const auto s = run.device.stream;
+    int matches = 0, columns = 0;
+    for (int w = 2; w <= q::kDflashWidth; ++w) {
+        std::vector<double> excess;
+        double peak_kl = 0, peak_floor = 0;
+        int packed_misses = 0, floor_misses = 0;
+        for (const auto& [prefix, tail, forced, packed] : by_width[w - 2]) {
+            const auto start = [&](int lane, int row) {
+                p.open(lane, options.context_tokens);
+                prefill(p, lane, prefix[row]);
+            };
+            for (int row = 0; row < 2; ++row) {
+                const auto chain = Ids(forced).subspan(row * w, w);
+                start(0, row);
+                check(read_logits(p.tail(0), s) == tail[row],
+                      "ordinary and DFlash A16 prefills disagree before verification");
+                std::vector<Words> serial;
+                for (auto id : chain) serial.push_back(step(p, 0, id, s));
+                p.close(0);
+                std::vector<q::DecodeRow> compact_rows;
+                for (int c = 0; c < w; ++c) {
+                    const auto lane = w - 1 - c;
+                    start(lane, row);
+                    for (auto id : chain.first(c)) {
+                        const q::DecodeRow teacher{lane, id};
+                        check(p.decode({&teacher, 1}).healthy[0], "teacher-forced prefix failed");
+                    }
+                    compact_rows.push_back({lane, chain[c]});
+                }
+                const auto compact = p.decode(compact_rows);
+                check(std::ranges::all_of(std::span(compact.healthy).first(w), std::identity{}),
+                      "compact numerical floor failed");
+                const auto floor = read_logits(compact.logits, s);
+                for (const auto& r : compact_rows) p.close(r.lane);
+                start(0, row);
+                Tokens with_label(chain.begin(), chain.end());
+                with_label.push_back(0);
+                Words prefill_logits;
+                const q::PrefillTrace trace{
+                    .logits = [&](const Tensor& t, int, hipStream_t stream) {
+                        prefill_logits = read_logits(t, stream);
+                    }};
+                (void)p.score(0, with_label, &trace);
+                p.close(0);
+                for (int c = 0; c < w; ++c) {
+                    const auto single = column(serial[c], 0);
+                    const auto actual = column(packed, row * w + c);
+                    const auto batch  = column(floor, c);
+                    const auto block  = column(prefill_logits, c);
+                    const Distribution dist(single);
+                    const auto top         = argmax(single);
+                    const double actual_kl = dist.kl(actual);
+                    const double floor_kl  = std::max(dist.kl(batch), dist.kl(block));
+                    peak_kl                = std::max(peak_kl, actual_kl);
+                    peak_floor             = std::max(peak_floor, floor_kl);
+                    excess.push_back(actual_kl - floor_kl);
+                    packed_misses += top != argmax(actual);
+                    floor_misses += top != argmax(batch) || top != argmax(block);
+                }
+            }
+        }
+        std::ranges::sort(excess);
+        const double median = excess[excess.size() / 2];
+        const int compared  = static_cast<int>(excess.size());
+        matches += compared - packed_misses;
+        columns += compared;
+        std::cout << "W" << w << " KL excess median/max=" << median << '/' << excess.back()
+                  << " packed max=" << peak_kl << " floor max=" << peak_floor
+                  << " top-1 misses=" << packed_misses << " floor union=" << floor_misses << '\n';
+        // S10b (AMD): largest packed KL 0.3643, largest paired excess 0.04006. A16
+        // histories have isolated larger pointwise excesses, so keep the absolute tail
+        // bound (+0.0357 nats) and use the paired bound (+0.01 nats) for the median.
+        check(peak_kl <= 0.40 && median <= 0.05, "packed verify exceeded the AMD KL envelope");
+    }
+    // S10b observed 194/210 top-1; allow 2.38 percentage points for the A16/codec panel.
+    check(10 * matches >= 9 * columns, "packed verify top-1 below the AMD panel envelope");
+    std::cout << "packed verify top-1=" << matches << '/' << columns << '\n';
+}
+
+void dflash_program(const EngineOptions& o) {
+    constexpr int width     = q::kDflashWidth;
+    constexpr int q_stride  = (width - 1) * q::ProgramParityAccess::kSelectorCandidates;
+    auto options            = program_options(o);
+    options.draft_tokens    = width - 1;
+    options.speculation_log = "capture-proposal-q"; // Program-only readback; opens no file
+    RealProgram run(o, options);
+    auto& p      = run.program;
+    const auto s = run.device.stream;
+    const std::array streams{Ids(qwen4_real::kCode), Ids(qwen4_real::kProse)};
+    for (int lane = 0; lane < 4; ++lane) {
+        p.open(lane, options.context_tokens);
+        prefill(p, lane, streams[lane % 2].first(62 + lane % 2));
+    }
+    constexpr std::array<std::uint32_t, 4> discard{}, partial{1, 2, 1, 2};
+    std::array<TokenId, 4> anchors{}, next{};
+    bool committed = false;
+    for (int attempt = 0; attempt < 32 && !committed; ++attempt) {
+        std::array<q::SpecRow, 4> rows{};
+        for (int lane = 0; lane < 4; ++lane) {
+            anchors[lane] = tail_argmax(p, lane, s);
+            rows[lane]    = {lane, anchors[lane], width, {}};
+        }
+        const auto pending = p.speculate(rows);
+        check(std::ranges::none_of(pending.errors, [](const auto& e) { return bool(e); }),
+              "speculative pending round failed");
+        committed = true;
+        for (int row = 0; row < 4; ++row)
+            committed &= std::uint32_t(pending.counts[row]) > partial[row];
+        if (!committed) {
+            p.resolve_speculation(discard);
+            for (int lane = 0; lane < 4; ++lane)
+                (void)p.prefill_chunk(lane, streams[lane % 2].subspan(p.position(lane), 1));
+            continue;
+        }
+        DeviceArena mirror(3 * q::kDflashFeatures * sizeof(std::uint16_t));
+        const std::array saved{mirror.alloc(DType::BF16, {q::kDflashFeatures, 1, 1}),
+                               mirror.alloc(DType::BF16, {q::kDflashFeatures, 2, 1})};
+        std::array<int, 4> positions{};
+        for (int row = 0; row < 4; ++row) {
+            next[row]      = pending.tokens[row * width + partial[row] - 1];
+            positions[row] = p.position(row);
+            if (row < 2) continue;
+            check(next[row] == next[row - 2], "mirror anchors disagree before partial commit");
+            const auto tap = q::ProgramParityAccess::verify_taps(p, row * width, partial[row]);
+            HIP_CHECK(hipMemcpyAsync(saved[row - 2].data, tap.data, tap.bytes(),
+                                     hipMemcpyDeviceToDevice, s));
+        }
+        p.resolve_speculation(partial);
+        for (int row = 0; row < 4; ++row)
+            check(p.position(row) == positions[row] + int(partial[row]),
+                  "partial commit changed the wrong frontier");
+        for (int lane : {2, 3})
+            q::ProgramParityAccess::append_control_taps(p, saved[lane - 2], lane, positions[lane]);
+    }
+    check(committed, "fixture did not produce unequal strictly partial commits");
+    const ops::SamplingConfig sampling{
+        .temperature = 1.0F, .p_less = 1, .draft_temperature = 0.7F, .seed = 1729};
+    const std::array root_rows{
+        q::SpecRow{1, next[1], 1, sampling}, q::SpecRow{0, next[0], 1, sampling},
+        q::SpecRow{3, next[3], 1, sampling}, q::SpecRow{2, next[2], 1, sampling}};
+    const auto root = p.speculate(root_rows);
+    check(root.width == 1 && root.append_width == 2 && root.tokens[0] == root.tokens[2] &&
+              root.tokens[1] == root.tokens[3],
+          "K0 did not consume the unequal committed taps");
+    const Tokens root_tokens(root.tokens.begin(), root.tokens.end());
+    p.resolve_speculation(std::array<std::uint32_t, 4>{1, 1, 1, 1});
+    for (int row : {2, 3}) {
+        const auto lane     = root_rows[row].lane;
+        const auto features = q::ProgramParityAccess::verify_taps(p, row, 1);
+        q::ProgramParityAccess::append_control_taps(p, features, lane, p.position(lane) - 1);
+    }
+    auto reentry = root_rows;
+    for (int row = 0; row < 4; ++row) {
+        reentry[row].anchor      = root_tokens[row];
+        reentry[row].output_room = width;
+    }
+    const auto resumed = p.speculate(reentry);
+    check(resumed.width == width && resumed.proposal_q.size() == 4 * q_stride &&
+              std::ranges::equal(resumed.verified_inputs.first(2 * width),
+                                 resumed.verified_inputs.last(2 * width)) &&
+              std::ranges::equal(resumed.proposal_q.first(2 * q_stride),
+                                 resumed.proposal_q.last(2 * q_stride)),
+          "packed K7 reentry disagreed with the direct ring append control");
+    const Tokens ids(resumed.verified_inputs.begin(), resumed.verified_inputs.end());
+    const std::vector probabilities(resumed.proposal_q.begin(), resumed.proposal_q.end());
+    p.resolve_speculation(discard);
+
+    const auto bytes = p.continuation_layout().bytes;
+    PinnedHostBuffer before(bytes), after(bytes);
+    std::memset(before.data(), 0, bytes);
+    std::memset(after.data(), 0, bytes);
+    const auto header = p.continuation_header(0);
+    p.pack_continuation(0, {static_cast<std::byte*>(before.data()), bytes}, hipMemcpyDeviceToHost,
+                        s);
+    HIP_CHECK(hipStreamSynchronize(s));
+    const auto retry = p.speculate(reentry);
+    check(std::ranges::equal(retry.verified_inputs, ids) &&
+              std::ranges::equal(retry.proposal_q, probabilities),
+          "zero commit changed verified IDs or draft probabilities");
+    p.resolve_speculation(discard);
+    check(p.continuation_header(0).frontier == header.frontier,
+          "zero commit advanced the frontier");
+    p.pack_continuation(0, {static_cast<std::byte*>(after.data()), bytes}, hipMemcpyDeviceToHost,
+                        s);
+    HIP_CHECK(hipStreamSynchronize(s));
+    check(std::memcmp(before.data(), after.data(), bytes) == 0,
+          "zero commit changed the canonical continuation");
+    for (int lane = 0; lane < 4; ++lane) p.close(lane);
+    std::cout << "DFlash Program: unequal strict commit, permuted K7/K0/K7 append and exact retry"
+                 "\n";
+}
+
+constexpr auto kRealModes = std::to_array<std::string_view>({
+    "program-parity",
+    "reuse-parity",
+    "verify-parity",
+    "resident-tail",
+    "automatic-pool",
+    "dflash-program",
+    "dflash-engine",
+    "dflash-acceptance",
+    "dflash-retained",
+    "dflash-ram-tiers",
+    "dflash-disk-tiers",
+    "dflash-live-tiers",
+    "cancel-reuse",
+});
+
+void fixed_dflash_options(EngineOptions& o, bool adaptive = false) {
+    o.speculative = {
+        .backend = SpeculativeBackend::DFlash, .draft_tokens = 7, .adaptive_draft = adaptive};
+}
+
+int run_real_mode(std::string_view mode, std::string_view codec) {
+    constexpr auto base      = "NINFER_QWEN4_35B_A3B_WEIGHTS";
+    constexpr auto companion = "NINFER_QWEN4_35B_A3B_DFLASH_WEIGHTS";
+    constexpr auto ngram     = "NINFER_QWEN4_35B_A3B_NGRAM_TABLE";
+    const bool dflash        = mode.starts_with("dflash-") || mode == "verify-parity" ||
+                               mode == "automatic-pool" || mode == "cancel-reuse";
+    const auto named_weights = dflash ? companion : base;
+    const auto* weights      = std::getenv(named_weights);
+    const auto* table        = std::getenv(ngram);
+    check(codec == "nvfp4" || codec == "tq-k4-v3", "expected nvfp4 or tq-k4-v3");
+    if (!weights || !*weights || !table || !*table) {
+        std::cout << "skip: set " << named_weights << " and " << ngram << '\n';
+        return 77;
+    }
+    // A typo in a configured path is a failure rather than a skip.
+    check(std::filesystem::is_regular_file(weights) && std::filesystem::is_regular_file(table),
+          "configured Qwen4 artifact or n-gram table is not a regular file");
+    EngineOptions o;
+    o.artifact_path       = weights;
+    o.qwen4.ngram_table   = table;
+    o.kv_cache_format     = codec == "nvfp4" ? KvCacheFormat::Nvfp4 : KvCacheFormat::TqK4V3;
+    o.max_context         = 256;
+    o.max_concurrency     = 1;
+    o.prefill_chunk       = 64;
+    o.kv_capacity         = KvCapacityPolicy::explicit_capacity(o.max_context);
+    o.generation_recovery = false;
+    if (dflash) fixed_dflash_options(o);
+    if (mode == "program-parity" || mode == "resident-tail") {
+        program_parity(o, mode == "resident-tail");
+    } else if (mode == "automatic-pool") {
+        automatic_pool(o);
+    } else if (mode == "verify-parity") {
+        o.max_context     = 384;
+        o.max_concurrency = 8;
+        o.prefill_chunk   = 256;
+        verify_parity(o);
+    } else if (mode == "dflash-program") {
+        o.max_concurrency = 4;
+        dflash_program(o);
+    } else if (mode == "dflash-engine") {
+        o.max_concurrency = 4;
+        o.kv_capacity     = KvCapacityPolicy::explicit_capacity(o.max_context * o.max_concurrency);
+        o.prefill_chunk   = 256;
+        {
+            Engine engine(o);
+            dflash_transaction(engine);
+            dflash_publication(engine);
+            dflash_stop(engine);
+        }
+        fixed_dflash_options(o, true);
+        Engine adaptive(o);
+        dflash_publication(adaptive);
+    } else if (mode == "dflash-acceptance") {
+        o.max_context = 1536;
+        o.kv_capacity = KvCapacityPolicy::explicit_capacity(o.max_context);
+        Engine engine(o);
+        dflash_acceptance(engine, o.kv_cache_format);
+    } else if (mode == "reuse-parity" || mode == "dflash-retained") {
+        o.max_concurrency = 2;
+        o.kv_capacity     = KvCapacityPolicy::explicit_capacity(o.max_context * o.max_concurrency);
+        // Use identical A16 partitions for the strict suffix and its cold reference.
+        o.prefill_chunk = 1;
+        Engine engine(o);
+        retained_parity(engine);
+        replay_at_reused_frontier(engine);
+    } else if (mode == "dflash-ram-tiers") {
+        o.prefill_chunk         = 1;
+        o.kv_ram_capacity_bytes = 640ULL << 20;
+        o.kv_ram_system_prompts = 1;
+        Engine engine(o);
+        ram_parity(engine);
+    } else if (mode == "dflash-disk-tiers") {
+        auto directory           = TierDirectory::temporary();
+        o.kv_disk_location       = directory.path;
+        o.prefill_chunk          = 1;
+        o.kv_ram_capacity_bytes  = 256ULL << 20;
+        o.kv_disk_capacity_bytes = 3ULL << 30;
+        disk_tiers(o, directory, "raw");
+    } else if (mode == "dflash-live-tiers") {
+        // Preserve adaptive request-local evidence as well as fixed target/drafter state.
+        fixed_dflash_options(o, true);
+        o.max_concurrency       = 4;
+        o.kv_capacity           = KvCapacityPolicy::explicit_capacity(1024);
+        o.kv_ram_capacity_bytes = 320ULL << 20;
+        live_state(o);
+        auto directory           = TierDirectory::temporary();
+        o.kv_disk_location       = directory.path;
+        o.kv_capacity            = KvCapacityPolicy::explicit_capacity(512);
+        o.kv_ram_capacity_bytes  = 960ULL << 20;
+        o.kv_disk_capacity_bytes = 3ULL << 30;
+        Engine engine(o);
+        live_contention(engine, o.max_concurrency, true);
+        check(engine.runtime_stats().kv_disk_entry_count <= 1,
+              "live owners entered the optional disk index");
+    } else if (mode == "cancel-reuse") {
+        fixed_dflash_options(o, true);
+        o.max_context           = 128;
+        o.max_concurrency       = 2;
+        o.kv_capacity           = KvCapacityPolicy::explicit_capacity(o.max_context);
+        o.prefill_chunk         = 1;
+        o.kv_ram_capacity_bytes = 640ULL << 20;
+        Engine engine(o);
+        cancel_resident(engine);
+    }
+    return 0;
+}
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 3) {
+        const std::string_view mode = argv[1];
+        if (mode.starts_with("--") &&
+            std::ranges::find(kRealModes, mode.substr(2)) != kRealModes.end()) {
+            try {
+                return run_real_mode(mode.substr(2), argv[2]);
+            } catch (const std::exception& e) {
+                std::cerr << mode << ' ' << argv[2] << ": " << e.what() << '\n';
+                return 1;
+            }
+        }
+    }
     if (argc == 3 && std::string_view(argv[1]) == "--clean-tier") {
         try {
             TierDirectory::clean(argv[2]);
@@ -2112,22 +2725,11 @@ int main(int argc, char** argv) {
         }
     }
     if (argc < 4 || argc > 9) {
-        std::cerr << "usage: ninfer_qwen4_engine_real_test MODEL TABLE S8A_DIR "
-                     "[--tq|--retry-twice|--retry-dflash TRACE.jsonl|--dflash-acceptance|--foreign "
-                     "MODEL27B|--bench-c1|--bench-c4|--bench-c12|\n"
-                     " --fixed-greedy C K [tq]|--fixed-perf C K|--mask-overlap-perf C "
-                     "K|--dflash-transaction|\n"
-                     " --reuse-parity|--dflash-retained|--ram-tiers|--dflash-ram-tiers|--ttft-"
-                     "reuse|--ttft-reuse-dflash|\n"
-                     " --rewrite-at-frontier|--cancel-resident CODEC\n"
-                     " --disk-tiers|--disk-ttft|--disk-overlap|--disk-identity CODEC "
-                     "ordinary|adaptive raw|zstd|oversize DIR\n"
-                     " --idle-tiers CODEC; --disk-live CODEC ordinary|adaptive DIR\n"
-                     " --disk-safety CODEC ordinary|adaptive raw|oversize|credit DIR\n"
-                     " --live-state CODEC ordinary|adaptive; --live-contention CODEC "
-                     "ordinary|adaptive C pressure|room|cancel\n"
-                     " --adaptive-greedy C [tq]|--lanes-bench C ARM [SEED [TRACE.jsonl]]] (ARM=-1, "
-                     "0..7 or adaptive)\n";
+        std::cerr << "usage: ninfer_qwen4_engine_real_test --MODE nvfp4|tq-k4-v3\n"
+                     "Real modes (use explicit NINFER_QWEN4_35B_A3B_* inputs):\n";
+        for (const auto mode : kRealModes) std::cerr << "  --" << mode << '\n';
+        std::cerr << "Additional diagnostic modes: MODEL TABLE S8A_DIR [diagnostic options]\n"
+                     "See tools/parity/qwen4_35b_a3b/README.md.\n";
         return 2;
     }
     try {
@@ -2171,7 +2773,7 @@ int main(int argc, char** argv) {
             o.kv_disk_location       = directory.path;
             o.generation_recovery    = false;
             Engine engine(o);
-            live_contention(engine, argv[3], 4, true);
+            live_contention(engine, 4, true);
             check(engine.runtime_stats().kv_disk_entry_count <= 1,
                   "live owners entered the optional disk index");
             return 0;
@@ -2233,8 +2835,10 @@ int main(int argc, char** argv) {
                 check(backend == "adaptive",
                       "identity qualification requires the active companion baseline");
                 disk_identity(o);
-            } else
-                disk_tiers(o, argv[3], route);
+            } else {
+                const TierDirectory directory(o.kv_disk_location);
+                disk_tiers(o, directory, route);
+            }
             return 0;
         }
         if (mode == "--live-state" || mode == "--live-contention") {
@@ -2254,7 +2858,7 @@ int main(int argc, char** argv) {
             if (state) {
                 o.kv_capacity           = KvCapacityPolicy::explicit_capacity(1024);
                 o.kv_ram_capacity_bytes = 320U << 20;
-                live_state(o, argv[3]);
+                live_state(o);
             } else {
                 o.max_concurrency = std::stoul(argv[7]);
                 check(o.max_concurrency >= 4 && o.max_concurrency <= 12,
@@ -2268,29 +2872,24 @@ int main(int argc, char** argv) {
                 o.kv_ram_capacity_bytes = 960ULL << 20;
                 Engine engine(o);
                 if (capacity == "cancel") {
-                    live_contention(engine, argv[3], o.max_concurrency, true, &save_gate);
-                    live_contention(engine, argv[3], o.max_concurrency, true, &load_gate);
+                    live_contention(engine, o.max_concurrency, true, &save_gate);
+                    live_contention(engine, o.max_concurrency, true, &load_gate);
                 } else
-                    live_contention(engine, argv[3], o.max_concurrency, pressured);
+                    live_contention(engine, o.max_concurrency, pressured);
             }
             return 0;
         }
         const bool ttft    = mode == "--ttft-reuse" || mode == "--ttft-reuse-dflash";
         const bool rewrite = mode == "--rewrite-at-frontier";
-        const bool cancel  = mode == "--cancel-resident";
-        if (mode == "--reuse-parity" || mode == "--dflash-retained" || mode == "--ram-tiers" ||
-            mode == "--dflash-ram-tiers" || ttft || rewrite || cancel) {
+        if (mode == "--ram-tiers" || ttft || rewrite) {
             check(argc == 6 &&
                       (std::string_view(argv[5]) == "nvfp4" || std::string_view(argv[5]) == "tq"),
                   "reuse qualification requires nvfp4 or tq");
-            const bool ram =
-                mode == "--ram-tiers" || mode == "--dflash-ram-tiers" || ttft || cancel;
-            const bool dflash = mode == "--dflash-retained" || mode == "--dflash-ram-tiers" ||
-                                mode == "--ttft-reuse-dflash" || cancel;
+            const bool ram    = mode == "--ram-tiers" || ttft;
+            const bool dflash = mode == "--ttft-reuse-dflash";
             if (std::string_view(argv[5]) == "tq") o.kv_cache_format = KvCacheFormat::TqK4V3;
-            o.max_concurrency = (ram || rewrite) && !cancel ? 1 : 2;
-            o.max_context     = ttft ? 16448 : cancel ? 128 : 256;
-            if (cancel) o.kv_capacity = KvCapacityPolicy::explicit_capacity(o.max_context);
+            o.max_concurrency = 1;
+            o.max_context     = ttft ? 16448 : 256;
             // One-column cold prefill gives exactly the same represented route as
             // reuse + suffix at each selected block and page straddle.
             o.prefill_chunk = ttft ? 256 : 1;
@@ -2307,49 +2906,22 @@ int main(int argc, char** argv) {
                 reuse_ttft(engine);
             else if (rewrite)
                 replay_at_reused_frontier(engine);
-            else if (cancel)
-                cancel_resident(engine, argv[3]);
-            else if (ram)
-                ram_parity(engine, argv[3]);
             else
-                retained_parity(engine, argv[3]);
+                ram_parity(engine);
             return 0;
         }
-        if (mode == "--dflash-transaction") {
-            check(argc == 5 || (argc == 6 && std::string_view(argv[5]) == "tq"),
-                  "invalid transaction codec");
-            if (argc == 6) o.kv_cache_format = KvCacheFormat::TqK4V3;
-            o.speculative = {.backend = SpeculativeBackend::DFlash, .draft_tokens = 7};
-            Engine engine(o);
-            dflash_transaction(engine, argv[3]);
-            return 0;
-        }
-        if (mode == "--lanes-bench" || mode == "--adaptive-greedy") {
-            const bool speed = mode == "--lanes-bench";
-            const bool tq    = !speed && argc == 7 && std::string_view(argv[6]) == "tq";
-            check(speed ? argc >= 7 : argc == 6 || tq,
-                  "expected C and optional codec/benchmark controls");
-            if (tq) o.kv_cache_format = KvCacheFormat::TqK4V3;
-            const std::string_view arm = speed ? argv[6] : "adaptive";
-            const auto k               = arm == "adaptive" ? 7 : std::stoi(std::string(arm));
-            check(k >= -1 && k <= 7, "invalid qualification arm");
+        if (mode == "--adaptive-greedy") {
+            check(argc == 6 || (argc == 7 && std::string_view(argv[6]) == "tq"),
+                  "expected C and optional tq codec");
+            if (argc == 7) o.kv_cache_format = KvCacheFormat::TqK4V3;
             o.max_concurrency = std::stoul(argv[5]);
-            o.max_context     = speed ? 1024 : 768;
             o.prefill_chunk   = 256;
-            if (k >= 0)
-                o.speculative = {.backend        = SpeculativeBackend::DFlash,
-                                 .draft_tokens   = static_cast<std::uint32_t>(k),
-                                 .adaptive_draft = arm == "adaptive"};
-            if (speed && argc == 9) o.qwen4.speculation_log = argv[8];
+            fixed_dflash_options(o, true);
             Engine engine(o);
-            if (speed)
-                lanes_bench(engine, argv[3], o.max_concurrency, arm,
-                            argc >= 8 ? std::stoull(argv[7]) : 1729, argc == 9);
-            else
-                fixed_dflash(engine, argv[3], o.max_concurrency, k, false, true);
+            fixed_dflash(engine, argv[3], o.max_concurrency, 7, true);
             return 0;
         }
-        if (mode == "--fixed-greedy" || mode == "--fixed-perf" || mode == "--mask-overlap-perf") {
+        if (mode == "--fixed-greedy" || mode == "--mask-overlap-perf") {
             const bool tq =
                 mode == "--fixed-greedy" && argc == 8 && std::string_view(argv[7]) == "tq";
             check(argc == 7 || tq,
@@ -2366,15 +2938,14 @@ int main(int argc, char** argv) {
             if (mode == "--mask-overlap-perf")
                 mask_overlap_perf(engine, o.max_concurrency, k);
             else
-                fixed_dflash(engine, argv[3], o.max_concurrency, k, mode == "--fixed-perf");
+                fixed_dflash(engine, argv[3], o.max_concurrency, k);
             return 0;
         }
-        if (mode == "--retry-twice" || mode == "--retry-dflash" || mode == "--dflash-acceptance") {
-            const bool acceptance = mode == "--dflash-acceptance";
-            const bool dflash     = mode != "--retry-twice";
-            o.max_context         = acceptance ? 4096 : 2048;
-            o.max_concurrency     = 1;
-            o.kv_capacity         = KvCapacityPolicy::explicit_capacity(o.max_context);
+        if (mode == "--retry-twice" || mode == "--retry-dflash") {
+            const bool dflash = mode != "--retry-twice";
+            o.max_context     = 2048;
+            o.max_concurrency = 1;
+            o.kv_capacity     = KvCapacityPolicy::explicit_capacity(o.max_context);
             if (dflash) o.speculative = {.backend = SpeculativeBackend::DFlash, .draft_tokens = 7};
             if (mode == "--retry-dflash") {
                 check(argc == 6, "DFlash retry requires a numeric trace path");
@@ -2383,24 +2954,14 @@ int main(int argc, char** argv) {
             Engine engine(o);
             check(engine.memory_summary().kv_capacity_headroom_bytes == 0,
                   "explicit capacity charged automatic headroom");
-            if (acceptance)
-                dflash_acceptance(engine);
-            else
-                retry_twice(engine, dflash);
-            return 0;
-        }
-        if (mode == "--bench-c1" || mode == "--bench-c4" || mode == "--bench-c12") {
-            o.max_concurrency = mode == "--bench-c1" ? 1 : mode == "--bench-c4" ? 4 : 12;
-            Engine engine(o);
-            bench_decode(engine, argv[3], o.max_concurrency);
+            retry_twice(engine, dflash);
             return 0;
         }
         std::array<PreparedPrompt, 2> foreign;
         if (mode == "--foreign" && argc == 6)
             foreign = prepare_foreign(argv[5]);
         else
-            check(argc <= 5 && (mode.empty() || mode == "--tq"), "unknown test mode");
-        if (mode == "--tq") o.kv_cache_format = KvCacheFormat::TqK4V3;
+            check(argc == 4, "unknown test mode");
         Engine engine(o);
         const auto mem = engine.memory_summary();
         check(engine.load_summary().model_id == "qwen4-35b-a3b" && mem.full_context_lanes == 4 &&
@@ -2414,17 +2975,9 @@ int main(int argc, char** argv) {
                           mem.device_graph_observed_bytes + mem.device_graph_allowance_bytes &&
                   mem.available_after_startup_bytes >= mem.kv_capacity_headroom_bytes,
               "startup capacity components do not reconcile");
-        if (mode != "--tq") {
-            if (foreign.front()) reject_foreign(engine, std::move(foreign));
-            smoke(engine, argv[3]);
-            fatal_sampler_failure(engine);
-        } else {
-            const auto result = engine.generate(
-                engine.prepare(chat("What is the capital of France? Answer in one word.")),
-                request(8));
-            check(result.content == "Paris", "TQ generation failed");
-            std::cout << "TQ generation passed\n";
-        }
+        if (foreign.front()) reject_foreign(engine, std::move(foreign));
+        smoke(engine, argv[3]);
+        fatal_sampler_failure(engine);
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

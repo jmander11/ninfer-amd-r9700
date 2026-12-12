@@ -232,17 +232,22 @@ companion artifact takes `CONTEXT LANES CHUNK RAM_MiB NGRAM_MiB`, uploads the fi
 inventory and runs a clipped verification round. It reserves the selected tier budgets without
 executing KV tier I/O.
 
-### Fixed and adaptive DFlash verification
+### Registered real-Engine and Program tests
+
+Set `NINFER_QWEN4_35B_A3B_WEIGHTS` to the converted base artifact, `NINFER_QWEN4_35B_A3B_DFLASH_WEIGHTS` to the converted artifact with the appended DFlash2 companion, and `NINFER_QWEN4_35B_A3B_NGRAM_TABLE` to their matching table. CTest skips a cell (77) if its artifact or table is not configured. A configured but invalid input fails. No reference dumps are required.
+
+Run `ctest --test-dir build-r9700 --output-on-failure -L '^qwen4-real$'` under the shared GPU lock, or filter individual cells with `-R '^ninfer_qwen4_<mode>_<codec>_real_test$'`. Codecs are `nvfp4` and `tq-k4-v3`. Modes are `program-parity`, `reuse-parity`, `verify-parity`, `resident-tail`, `automatic-pool`, `dflash-program`, `dflash-engine`, `dflash-acceptance`, `dflash-retained`, `dflash-ram-tiers`, `dflash-disk-tiers`, `dflash-live-tiers`, and `cancel-reuse`. Verify, the automatic pool, DFlash, and cancellation use the companion; the ordinary Program, reuse, and tail modes use the base artifact. Disk cells create and clean their own scratch store under `profiles/qwen4/`.
+
+For focused device checks, use the [gfx1201 checker procedure](../../../docs/maintainer/code-quality.md#device-checks) with the `ninfer_r9700_qwen4_qsa_append_qual` (both codecs), `ninfer_qwen4_disk_transport_test` (short staged disk transfers), and the `dflash-program` and `dflash-live-tiers` cells (ring/tap graphs and tier ownership).
+
+### Fixed and adaptive DFlash diagnostics
 
 Use the explicit companion artifact and its external n-gram table for every run (including
 ordinary controls), with the R9700 lock held. `ninfer_qwen4_engine_real_test ARTIFACT TABLE S8A_DIR
 --fixed-greedy C K` emits raw greedy tokens and ordinary top-2 margins for short prose/code/chat
 panels, plus a masked JSON case. Append `tq` to `--fixed-greedy C K` or `--adaptive-greedy C`
 to select TQ; otherwise they use NVFP4. Use C1 and C4, K=-1 (ordinary) and K=0..7, saving stdout to
-`exact-c${C}-k${K}.log`. `--fixed-perf C K` uses 128-token prefixes from the same three input
-panels, p-less 1.5/seed 1729, and a 128-output cohort; it reports aggregate settled decode rate
-and committed tokens per row-round (including the target token) at the achieved compact width.
-`--mask-overlap-perf C K` pairs an unmasked cohort with the same chat cohort with one ASCII
+`exact-c${C}-k${K}.log`. `--mask-overlap-perf C K` pairs an unmasked cohort with the same chat cohort with one ASCII
 regex-constrained row. It reports the same settled throughput and reports charged mask H2D
 bytes (including prefill's root mask, excluding ordinary sampling controls). Run at C1/C12,
 K3/K7 to measure the matcher overlap without mixing different workloads.
@@ -267,9 +272,7 @@ input chains through ordinary serial decode, wider compact decode and A16 block 
 both modes for W2–8, then `check_dflash.py EVIDENCE --verify-floor` to check every column's
 full-domain KL against the measured same-history numerical floor.
 
-The Engine test's `--dflash-acceptance` mode reproduces upstream's three thinking-on math
-prompts at greedy C1/K7 with native chat framing, model stops and a 1,024-output budget. It
-checks pooled `1 + accepted drafts / speculative rounds` against the 5.5 tap-regression floor.
+The registered `dflash-acceptance` mode uses three thinking-on math prompts at greedy C1/K7 with native chat framing, model stops, and a 1,024-output budget. It checks pooled `1 + accepted drafts / speculative rounds` against the AMD NVFP4 tap-regression floor of 5.5 (S10b measured 5.895, margin 0.395). TQ reports the same metric and checks valid DFlash output without borrowing the NVFP4 floor.
 `--retry-dflash TRACE.jsonl` drives two cold retries with DFlash and reconciles the resulting
 acceptance and round counters with the settled work across all attempts.
 
@@ -278,18 +281,7 @@ For adaptive greedy parity, run `--adaptive-greedy C` at C1 and C4, saving to
 same ordinary logs. It applies the positive-K numerical qualification and compares the
 complete masked JSON token sequence.
 
-For throughput, the Engine test's `--lanes-bench C ARM [SEED]` compares ordinary (`ARM=-1`),
-fixed K0–K7, and `ARM=adaptive` in fresh Engines. Each arm prefills a 256-token warmup with
-no decode, then runs greedy and p-less T1.5 cohorts on the prose/code/chat panels. Rows take
-256-token windows at offsets `16 * row` and generate 256 tokens without model stops, using
-`SEED + row` for p-less. Throughput is total published decode tokens divided by accumulated
-Engine decode time including the drain, excluding prefill. The histogram counts publishing
-rows by launched K. Rotate adaptive among the fixed arms across repeats. Compare the median
-adaptive rate with the best fixed-arm median and report their spread. Different widths and
-samplers can follow different token trajectories, even in greedy near ties.
-
-For diagnosis only, append a trace path after `SEED` to log measured device replay time,
-arm estimates and output token IDs. Do not enable the trace in throughput runs.
+For throughput and adaptive telemetry use the Engine-backed `ninfer-qwen4-parity lanes-bench` tool above, not the real test. Enable its speculation log only for diagnostics, not throughput runs.
 
 ### Retained SSD and idle qualification
 

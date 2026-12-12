@@ -92,7 +92,6 @@ target_compile_options(ninfer_r9700_qwen4_ple_qual PRIVATE -fno-fast-math -ffp-c
 target_link_options(ninfer_r9700_qwen4_ple_qual PRIVATE
   -Wl,--wrap=hipEventSynchronize -Wl,--wrap=hipEventDestroy)
 
-# Real public-Qwen4 Engine smoke; explicit artifact, table and S8a panels are required.
 ninfer_add_r9700_test(ninfer_qwen4_draft_round_test
   SOURCES targets/qwen4_35b_a3b/test_draft_round.cpp)
 set_tests_properties(ninfer_qwen4_draft_round_test PROPERTIES LABELS "host")
@@ -104,6 +103,19 @@ set_target_properties(ninfer_qwen4_engine_real_test PROPERTIES LINKER_LANGUAGE H
 target_link_libraries(ninfer_qwen4_engine_real_test PRIVATE ninfer_engine)
 target_link_options(ninfer_qwen4_engine_real_test PRIVATE
     "LINKER:--wrap=hipMemcpyAsync" "LINKER:--wrap=hipGraphLaunch")
+
+# Explicit artifact/table paths are supplied by the caller, as for the real binding test.
+foreach(mode IN ITEMS program-parity reuse-parity verify-parity resident-tail automatic-pool
+    dflash-program dflash-engine dflash-acceptance dflash-retained dflash-ram-tiers
+    dflash-disk-tiers dflash-live-tiers cancel-reuse)
+  foreach(codec IN ITEMS nvfp4 tq-k4-v3)
+    set(test ninfer_qwen4_${mode}_${codec}_real_test)
+    add_test(NAME ${test} COMMAND ninfer_qwen4_engine_real_test --${mode} ${codec})
+    set_tests_properties(${test} PROPERTIES LABELS "r9700;qwen4-real"
+      RESOURCE_LOCK r9700_device SKIP_RETURN_CODE 77 TIMEOUT 240
+      WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+  endforeach()
+endforeach()
 
 # Model-independent framing and supported host/runtime policies.
 ninfer_add_r9700_test(ninfer_adaptive_draft_test

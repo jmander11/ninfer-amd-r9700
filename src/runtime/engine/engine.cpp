@@ -51,7 +51,7 @@ public:
           target(frontend_identity), value(std::move(prepared)) {}
 
     PromptSummary summary;
-    double prepare_seconds     = 0.0;
+    double prepare_seconds = 0.0;
     SamplingMode sampling_mode;
     targets::TargetKind target;
     targets::qwen3::PreparedPrompt value;
@@ -142,15 +142,16 @@ class Engine::Impl {
 public:
     template <class Instance>
     using Executor = runtime::ConcurrentExecutor<Instance>;
-    using ActiveExecutor = std::variant<std::unique_ptr<Executor<targets::Qwen3_8_27BInstance>>,
-        std::unique_ptr<Executor<targets::qwen4_35b_a3b::Instance>>>;
+    using ActiveExecutor =
+        std::variant<std::unique_ptr<Executor<targets::Qwen3_8_27BInstance>>,
+                     std::unique_ptr<Executor<targets::qwen4_35b_a3b::Instance>>>;
 
     Impl(EngineOptions engine_options, artifact::Reader& reader, targets::TargetKind kind,
          double inspection_seconds)
         : options(std::move(engine_options)), device(options.device), target_kind(kind) {
         auto constructed = targets::construct_target(options, device, reader, kind);
-        active = std::move(constructed.active);
-        load = std::move(constructed.load);
+        active           = std::move(constructed.active);
+        load             = std::move(constructed.load);
         load.load_seconds += inspection_seconds;
         sampling_defaults = constructed.sampling_defaults;
 #if defined(NINFER_QUALIFY_REASONING_RETRY)
@@ -158,18 +159,21 @@ public:
 #else
         constexpr auto reasoning_limit_action = runtime::ReasoningLimitAction::Close;
 #endif
-        std::visit([&](auto& target) {
-            using Instance = typename std::decay_t<decltype(target)>::element_type;
-            frontend_ptr = &target->loaded->frontend;
-            options.mixed_forward = target->program->mixed_forward();
-            executor = std::make_unique<Executor<Instance>>(*target, device, options,
-                                                             reasoning_limit_action);
-        }, active);
+        std::visit(
+            [&](auto& target) {
+                using Instance        = typename std::decay_t<decltype(target)>::element_type;
+                frontend_ptr          = &target->loaded->frontend;
+                options.mixed_forward = target->program->mixed_forward();
+                executor = std::make_unique<Executor<Instance>>(*target, device, options,
+                                                                reasoning_limit_action);
+            },
+            active);
     }
 
     template <class Fn>
     decltype(auto) with_executor(Fn&& fn) const {
-        return std::visit([&](const auto& entry) -> decltype(auto) { return fn(*entry); }, executor);
+        return std::visit([&](const auto& entry) -> decltype(auto) { return fn(*entry); },
+                          executor);
     }
 
     [[nodiscard]] const targets::qwen3::Frontend& frontend() const { return *frontend_ptr; }
@@ -227,9 +231,8 @@ PreparedPrompt Engine::prepare(PromptInput input) const {
                            context_capacity_error(info.prompt_tokens, impl_->options.max_context));
     }
     const double seconds = prepared.prepare_seconds();
-    return PreparedPrompt(
-        std::make_unique<PreparedPrompt::Impl>(info, seconds, sampling_mode, impl_->target_kind,
-                                               std::move(prepared)));
+    return PreparedPrompt(std::make_unique<PreparedPrompt::Impl>(
+        info, seconds, sampling_mode, impl_->target_kind, std::move(prepared)));
 }
 
 PreparedPrompt Engine::prepare_tokens(std::vector<TokenId> token_ids,
@@ -248,8 +251,8 @@ PreparedPrompt Engine::prepare_tokens(std::vector<TokenId> token_ids,
 
 std::uint32_t Engine::count_tokens(PromptInput input) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    return targets::qwen3::EncodedHistoryPrepare::count_tokens(
-        impl_->frontend(), std::move(input), impl_->host_encode_cache);
+    return targets::qwen3::EncodedHistoryPrepare::count_tokens(impl_->frontend(), std::move(input),
+                                                               impl_->host_encode_cache);
 }
 
 PromptCapabilities Engine::prompt_capabilities() const {
@@ -285,6 +288,7 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
             }
         }
     } host_input_guard{&prompt, &host_input};
+
     if (prompt.impl_->target != impl_->target_kind) {
         throw std::invalid_argument("PreparedPrompt belongs to a different target frontend");
     }
@@ -306,11 +310,16 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
                            "capture_context_checkpoint=true requires cache_write=true because it "
                            "creates a retained context checkpoint.");
     }
-    if (resolved_options.execution.capture_context_checkpoint &&
-        !context_checkpoint_capture_available(resolved_options.execution.allow_prefix_reuse,
-                                              impl_->options.speculative.backend)) {
-        throw std::invalid_argument(
-            "capture_context_checkpoint requires prefix reuse and a speculative backend");
+    if (resolved_options.execution.capture_context_checkpoint) {
+        if (impl_->target_kind == targets::TargetKind::Qwen4_35B_A3B) {
+            throw std::invalid_argument(
+                "Qwen4 does not support explicit context-checkpoint capture");
+        }
+        if (!context_checkpoint_capture_available(resolved_options.execution.allow_prefix_reuse,
+                                                  impl_->options.speculative.backend)) {
+            throw std::invalid_argument(
+                "capture_context_checkpoint requires prefix reuse and a speculative backend");
+        }
     }
     if (resolved_options.execution.requested_output_tokens == 0) {
         struct ImmediateSubmission {
@@ -334,8 +343,8 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
 
     return impl_->with_executor([&](auto& executor) {
         auto submission = executor.submit(std::move(prompt.impl_->value), prompt_summary,
-                                          prepare_seconds, std::move(resolved_options),
-                                          delivery, pending_deadline, std::move(host_input));
+                                          prepare_seconds, std::move(resolved_options), delivery,
+                                          pending_deadline, std::move(host_input));
         return GenerationHandle(std::make_unique<GenerationHandle::Impl>(
             impl_, std::move(submission), resolved_sampling));
     });
@@ -410,7 +419,8 @@ MemorySummary Engine::memory_summary() const {
 }
 
 bool Engine::available() const {
-    return impl_ != nullptr && impl_->with_executor([](auto& executor) { return executor.available(); });
+    return impl_ != nullptr &&
+           impl_->with_executor([](auto& executor) { return executor.available(); });
 }
 
 RuntimeStats Engine::runtime_stats() const {
