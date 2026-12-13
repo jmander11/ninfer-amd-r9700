@@ -139,7 +139,7 @@ ninfer_add_r9700_test(ninfer_r9700_qwen4_dflash_qual
   SOURCES ops/test_qwen4_dflash.cpp
   LIBRARIES ninfer_r9700_core)
 set_tests_properties(ninfer_r9700_qwen4_dflash_qual PROPERTIES
-  LABELS "r9700" RESOURCE_LOCK r9700_device TIMEOUT 180)
+  LABELS "r9700;gpucheck" RESOURCE_LOCK r9700_device TIMEOUT 180)
 
 add_executable(ninfer_r9700_qwen4_dflash_forward ops/test_qwen4_dflash_forward.cpp)
 ninfer_r9700_internal_includes(ninfer_r9700_qwen4_dflash_forward)
@@ -348,7 +348,9 @@ if(NINFER_R9700_KV_VALUE_GROUP STREQUAL "16")
   target_link_libraries(ninfer_r9700_qwen4_qsa_index_qual PRIVATE ninfer_r9700_core hip::host)
   add_test(NAME ninfer_qwen4_qsa_index_plan_test COMMAND ninfer_r9700_qwen4_qsa_index_qual --host-only)
   set_tests_properties(ninfer_qwen4_qsa_index_plan_test PROPERTIES LABELS "host")
-  add_executable(ninfer_r9700_qwen4_qsa_attention_qual ops/test_qwen4_qsa_attention.hip)
+  add_executable(ninfer_r9700_qwen4_qsa_attention_qual ops/test_qwen4_qsa_attention.hip
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen4/impl/runtime/layouts.cpp
+    ${PROJECT_SOURCE_DIR}/src/targets/qwen4/impl/runtime/qsa_state.cpp)
   target_include_directories(ninfer_r9700_qwen4_qsa_attention_qual PRIVATE
     ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
   set_target_properties(ninfer_r9700_qwen4_qsa_attention_qual PROPERTIES HIP_ARCHITECTURES gfx1201)

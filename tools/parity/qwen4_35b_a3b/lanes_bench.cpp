@@ -3,6 +3,8 @@
 #include "product/startup_options.h"
 #include "targets/startup.h"
 
+#include "../../r9700/qualification_device_guard.h"
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -10,6 +12,7 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <future>
 #include <iostream>
@@ -202,8 +205,11 @@ json measure(Options o, std::uint32_t lanes, const std::filesystem::path& output
     product::resolve_startup_options(o.engine, o.startup, artifact.kind(),
                                      artifact.has_qwen4_dflash_companion());
     product::validate_startup_artifact(artifact, o.engine);
-    auto prompts  = read_prompts(o);
+    auto prompts = read_prompts(o);
+    std::optional<r9700_qualification::DeviceGuard> guard;
+    if (std::getenv("NINFER_R9700_PCI_BUS_ID")) guard.emplace();
     Engine engine = std::move(artifact).start(o.engine);
+    if (guard) guard->check("engine-before-timing", engine.options().device);
     std::vector<GenerationHandle> handles;
     handles.reserve(prompts.size());
     const auto started = Clock::now();
@@ -228,10 +234,11 @@ json measure(Options o, std::uint32_t lanes, const std::filesystem::path& output
     const auto expected_prefill = std::uint64_t{o.prompt} * o.engine.max_concurrency;
     while (engine.runtime_stats().computed_prefill_tokens < expected_prefill &&
            completed.wait_for(std::chrono::microseconds(100)) != std::future_status::ready) {}
-    const auto begin           = engine.runtime_stats();
-    const auto decode_start    = Clock::now();
-    auto rows                  = completed.get();
-    const auto finished        = Clock::now();
+    const auto begin        = engine.runtime_stats();
+    const auto decode_start = Clock::now();
+    auto rows               = completed.get();
+    const auto finished     = Clock::now();
+    if (guard) guard->check("engine-after-timing", engine.options().device);
     const auto end             = engine.runtime_stats();
     const auto measured        = end.committed_decode_tokens - begin.committed_decode_tokens;
     const auto interval_rounds = end.decode_rounds - begin.decode_rounds;

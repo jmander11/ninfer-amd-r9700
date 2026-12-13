@@ -26,7 +26,11 @@ publication. This lower bound on full-width rounds distinguishes `c-wide` from
 `overlap-and-drain`, `pressure-or-drain` and `empty`. A run that cannot prove any full-width
 work fails qualification unless `--allow-drain` expressly requests a pressure diagnostic.
 The reported post-prefill rate is not a steady full-C rate unless the interval is `c-wide`.
-Match activation, chunks, pool/codec, QSA budget and sampling for comparisons.
+Match activation, chunks, pool/codec, QSA budget and sampling for comparisons. For performance
+admission, set `NINFER_R9700_PCI_BUS_ID` to the intended R9700 (`domain:bus:device.function`).
+The tool checks `auto` power before startup and verifies the Engine's actual HIP device against
+that PCI address before and after timing. This is a check, not a device selector. Use a separate
+run without a graph observer or `--speculation-log` for wall throughput.
 
 `python -m tools.parity.qwen4_35b_a3b.serve_smoke` starts a temporary localhost server and
 checks representative complete Chat, Responses and Anthropic JSON/SSE transcripts. Pass

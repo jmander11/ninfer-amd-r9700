@@ -53,11 +53,16 @@ public:
         return ordinal_;
     }
 
-    void check(std::string_view phase) const {
+    void check(std::string_view phase) const { check(phase, ordinal_); }
+
+    // An Engine owns construction and selection of its device; validate the
+    // configured ordinal without selecting a different device for the probe.
+    void check(std::string_view phase, int expected_ordinal) const {
         check_sysfs(phase);
         int selected = -1;
         hip_check(hipGetDevice(&selected), "read selected HIP device");
-        if (selected != ordinal_) throw std::runtime_error("qualification HIP device changed");
+        if (selected != expected_ordinal)
+            throw std::runtime_error("qualification HIP device changed");
         char pci[32]{};
         hipDeviceProp_t props{};
         hip_check(hipDeviceGetPCIBusId(pci, sizeof(pci), selected), "read HIP PCI address");

@@ -21,8 +21,8 @@ std::size_t qsa_scratch_capacity(int max_width, int context, ops::QsaSelectBudge
     // Past the selected-slot cap, additional context only changes index scratch.
     std::size_t peak = 0;
     for (int width = 1; width <= std::min(max_width, context); ++width) {
-        peak = std::max(peak,
-            ops::qsa_selected_attention_workspace_bytes(width, 1, context, budget));
+        peak =
+            std::max(peak, ops::qsa_selected_attention_workspace_bytes(width, 1, context, budget));
     }
     for (int visible = 1; visible <= context;) {
         const int envelope = qsa_prefill_envelope(visible, context, budget);
@@ -30,12 +30,12 @@ std::size_t qsa_scratch_capacity(int max_width, int context, ops::QsaSelectBudge
         // Attention scratch depends only on the maximum number of selected slots.
         for (int width = 1; width <= std::min(max_width, envelope); ++width) {
             if (envelope < std::min(context, selected)) {
-                peak = std::max(peak,
-                    ops::qsa_selected_attention_workspace_bytes(width, 1, envelope, budget));
+                peak = std::max(
+                    peak, ops::qsa_selected_attention_workspace_bytes(width, 1, envelope, budget));
             }
             if (envelope > selected) {
                 peak = std::max(peak,
-                    ops::qsa_index_select_workspace_bytes(width, 1, envelope, budget));
+                                ops::qsa_index_select_workspace_bytes(width, 1, envelope, budget));
             }
         }
         visible = envelope + 1;
@@ -52,25 +52,25 @@ int qsa_prefill_envelope(int visible, int context, ops::QsaSelectBudget budget) 
         constexpr int step = kPagedKVPageSize;
         return std::min({context, selected, (visible + step - 1) / step * step});
     }
-    return std::min(context, (visible + kQsaPrefillEnvelopeStep - 1) /
-                                 kQsaPrefillEnvelopeStep * kQsaPrefillEnvelopeStep);
+    return std::min(context, (visible + kQsaPrefillEnvelopeStep - 1) / kQsaPrefillEnvelopeStep *
+                                 kQsaPrefillEnvelopeStep);
 }
 
 StateLayout plan_state(int lanes, int ple_slots) {
     if (lanes < 1 || lanes > kMaxLanes) throw std::invalid_argument("Qwen4: invalid lane count");
     LayoutBuilder l;
     StateLayout out;
-    out.gdn = plan_linear_attention_state_pool(l, {.layers = kGdnLayers,
-                                                   .conv_channels = kGdnConvChannels,
-                                                   .conv_width = kGdnConvKernel - 1,
-                                                   .value_heads = kGdnValueHeads,
-                                                   .value_head_dim = kGdnHeadDim,
-                                                   .key_head_dim = kGdnHeadDim,
-                                                   .slot_count = lanes});
-    out.ple_history = l.add_tensor(DType::BF16, {ops::kPleHistory, kPleChannels, lanes * ple_slots}, 256,
-                                   "PLE history");
+    out.gdn         = plan_linear_attention_state_pool(l, {.layers         = kGdnLayers,
+                                                           .conv_channels  = kGdnConvChannels,
+                                                           .conv_width     = kGdnConvKernel - 1,
+                                                           .value_heads    = kGdnValueHeads,
+                                                           .value_head_dim = kGdnHeadDim,
+                                                           .key_head_dim   = kGdnHeadDim,
+                                                           .slot_count     = lanes});
+    out.ple_history = l.add_tensor(DType::BF16, {ops::kPleHistory, kPleChannels, lanes * ple_slots},
+                                   256, "PLE history");
     out.tail_logits = l.add_tensor(DType::BF16, {kVocabRows, lanes}, 256, "retained tail logits");
-    out.bytes = l.finish(256);
+    out.bytes       = l.finish(256);
     return out;
 }
 
@@ -93,19 +93,19 @@ ForwardLayout plan_forward(int max_chunk, ops::MoeActivationProfile profile, int
         throw std::invalid_argument("Qwen4 QSA prefill: invalid context");
     }
     const int verify_tokens = lanes * verify_width;
-    const int t = std::max(max_chunk, verify_tokens);
+    const int t             = std::max(max_chunk, verify_tokens);
     WorkspaceLayoutBuilder work;
     {
         auto scope = work.scope();
-        static_cast<void>(work.alloc_bytes(
-            ops::hyper_connection_read_workspace_bytes(kHyperConnection, t)));
+        static_cast<void>(
+            work.alloc_bytes(ops::hyper_connection_read_workspace_bytes(kHyperConnection, t)));
     }
     {
         auto scope = work.scope();
         static_cast<void>(allocate_gdn(work, t));
-        static_cast<void>(work.alloc_bytes(std::max(
-            ops::gdn_input_proj_conv_workspace_capacity_bytes(t),
-            ops::gated_delta_net_workspace_capacity_bytes(t, true, kGdnValueHeads))));
+        static_cast<void>(work.alloc_bytes(
+            std::max(ops::gdn_input_proj_conv_workspace_capacity_bytes(t),
+                     ops::gated_delta_net_workspace_capacity_bytes(t, true, kGdnValueHeads))));
     }
     {
         auto scope = work.scope();
@@ -114,20 +114,25 @@ ForwardLayout plan_forward(int max_chunk, ops::MoeActivationProfile profile, int
     }
     {
         auto scope = work.scope();
-        static_cast<void>(allocate_qsa(work, t, budget));
-        auto peak = qsa_scratch_capacity(max_chunk, qsa_context, budget);
-        for (int b = 1; b <= lanes; ++b) {
-            peak = std::max({peak,
-                ops::qsa_index_select_workspace_bytes(verify_width, b, qsa_context, budget),
-                ops::qsa_selected_attention_workspace_bytes(verify_width, b, qsa_context, budget)});
+        static_cast<void>(allocate_qsa(work, max_chunk, budget));
+        static_cast<void>(work.alloc_bytes(qsa_scratch_capacity(max_chunk, qsa_context, budget)));
+    }
+    // Attention split/skew and index slab counts change at compact-shape boundaries.
+    // Adaptive capture can need more bytes for a narrower arm than at maximum K.
+    for (int width = 1; width <= verify_width; ++width) {
+        for (int rows = 1; rows <= lanes; ++rows) {
+            auto scope = work.scope();
+            static_cast<void>(allocate_qsa(work, width * rows, budget));
+            static_cast<void>(work.alloc_bytes(std::max(
+                ops::qsa_index_select_workspace_bytes(width, rows, qsa_context, budget),
+                ops::qsa_selected_attention_workspace_bytes(width, rows, qsa_context, budget))));
         }
-        static_cast<void>(work.alloc_bytes(peak));
     }
     {
         auto scope = work.scope();
         static_cast<void>(allocate_moe(work, t));
-        static_cast<void>(work.alloc_bytes(ops::moe_experts_workspace_capacity_bytes(
-            kMoe, 1, max_chunk, profile)));
+        static_cast<void>(work.alloc_bytes(
+            ops::moe_experts_workspace_capacity_bytes(kMoe, 1, max_chunk, profile)));
     }
     {
         auto scope = work.scope();
@@ -143,25 +148,25 @@ ForwardLayout plan_forward(int max_chunk, ops::MoeActivationProfile profile, int
     ForwardLayout out;
     out.embedding_image = l.add(ops::embedding_stage_capacity_bytes(QType::BF16_CTRL, kHidden, t),
                                 256, "embedding image");
-    out.scratch = l.add(work.peak_bytes(), 256, "forward workspace");
-    out.ple_rows = buf(DType::U8, {ops::kPleRecordBytes, kNgramHeads, t}, "PLE row panel");
+    out.scratch         = l.add(work.peak_bytes(), 256, "forward workspace");
+    out.ple_rows        = buf(DType::U8, {ops::kPleRecordBytes, kNgramHeads, t}, "PLE row panel");
     out.residual = buf(DType::BF16, {kHidden, ops::kHyperConnectionStreams, t}, "residual streams");
-    out.input = buf(DType::BF16, {kHidden, t}, "block input");
-    out.output = buf(DType::BF16, {kHidden, t}, "block output");
+    out.input    = buf(DType::BF16, {kHidden, t}, "block input");
+    out.output   = buf(DType::BF16, {kHidden, t}, "block output");
     out.write_scale = buf(DType::FP32, {ops::kHyperConnectionStreams, t}, "HC write scale");
     out.logits = buf(DType::BF16, {kVocabRows, std::max(group, verify_tokens)}, "logits group");
-    out.score_targets = buf(DType::I32, {t}, "score targets");
-    out.score_logprobs = buf(DType::FP32, {t}, "score log-probabilities");
-    out.score_top_id = buf(DType::I32, {1, group}, "score top id");
+    out.score_targets     = buf(DType::I32, {t}, "score targets");
+    out.score_logprobs    = buf(DType::FP32, {t}, "score log-probabilities");
+    out.score_top_id      = buf(DType::I32, {1, group}, "score top id");
     out.score_top_logprob = buf(DType::FP32, {1, group}, "score top log-probability");
-    out.score_enabled = buf(DType::I32, {1}, "score row enabled");
-    out.append_lane = l.add(lanes * sizeof(ops::QsaAppendLane), 256, "QSA lane control");
-    out.append_result = l.add(lanes * sizeof(ops::QsaAppendResult), 256, "QSA append result");
-    out.state_slots = buf(DType::I32, {lanes}, "decode state slot selectors");
-    out.qsa_slots = buf(DType::I32, {t}, "QSA slots");
-    out.qsa_positions = buf(DType::I32, {t, 3}, "QSA positions");
-    out.represented_k = buf(DType::BF16, {kQsaHeadDim, kQsaKvHeads, t}, "represented QSA K");
-    out.bytes = l.finish(256);
+    out.score_enabled     = buf(DType::I32, {1}, "score row enabled");
+    out.append_lane       = l.add(lanes * sizeof(ops::QsaAppendLane), 256, "QSA lane control");
+    out.append_result     = l.add(lanes * sizeof(ops::QsaAppendResult), 256, "QSA append result");
+    out.state_slots       = buf(DType::I32, {lanes}, "decode state slot selectors");
+    out.qsa_slots         = buf(DType::I32, {t}, "QSA slots");
+    out.qsa_positions     = buf(DType::I32, {t, 3}, "QSA positions");
+    out.represented_k     = buf(DType::BF16, {kQsaHeadDim, kQsaKvHeads, t}, "represented QSA K");
+    out.bytes             = l.finish(256);
     return out;
 }
 
