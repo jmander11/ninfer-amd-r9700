@@ -20,7 +20,12 @@ bool KVDiskCache::begin_device_spill(const ExactDiskSource& source) {
             throw std::logic_error("direct spill source image has wrong extent");
         direct.headers[i].assign(source.headers[i].begin(), source.headers[i].end());
     }
-    HIP_CHECK(hipEventRecord(direct_ready_, source.stream));
+    const auto ready = hipEventRecord(direct_ready_, source.stream);
+    if (ready == hipErrorOutOfMemory) {
+        (void)hipGetLastError();
+        throw std::bad_alloc(); // No spill holds this source yet.
+    }
+    check_hip(ready, "record direct KV spill source fence");
     direct_spill_.emplace(std::move(direct));
     cv_.notify_all();
     return true;
@@ -76,33 +81,40 @@ void KVDiskCache::start_device_spill(std::unique_lock<std::mutex>& lock) {
     auto& pending = *direct_spill_;
     auto& session = pending.session;
     session.started = std::chrono::steady_clock::now();
-    pending.phase = Phase::Preparing;
-    idle_pinning_ = true;
-    idle_pinning_ram_ = 0;
+    pending.phase        = Phase::Preparing;
+    idle_pinning_        = true;
+    idle_pinning_ram_    = 0;
     idle_pinning_urgent_ = true;
     worker_prepare_cancelled_.store(false, std::memory_order_release);
     lock.unlock();
     bool installed = false;
+    DirectGpuCopy transfer(direct_gpu_copy_epoch_);
     try {
-        HIP_CHECK(hipStreamWaitEvent(direct_stream_, direct_ready_, 0));
+        check_hip(hipStreamWaitEvent(direct_stream_, direct_ready_, 0),
+                  "wait for direct KV spill source");
         const auto bytes = config_.fingerprint.qwen4->image_bytes;
         for (std::size_t i = 0; i < pending.headers.size(); ++i) {
             if (pending.headers[i].empty()) continue;
             auto* dst = static_cast<std::byte*>(direct_states_->data()) + i * bytes;
             std::ranges::copy(pending.headers[i], dst);
-            HIP_CHECK(hipMemcpyAsync(dst + pending.headers[i].size(), pending.state[i].data(),
-                                     pending.state[i].size(), hipMemcpyDeviceToHost, direct_stream_));
+            check_hip(hipMemcpyAsync(dst + pending.headers[i].size(), pending.state[i].data(),
+                                     pending.state[i].size(), hipMemcpyDeviceToHost,
+                                     direct_stream_),
+                      "copy direct KV spill state");
             session.exact_images[i] = {dst, bytes};
         }
-        HIP_CHECK(hipStreamSynchronize(direct_stream_));
+        check_hip(hipStreamSynchronize(direct_stream_), "complete direct KV state spill");
+        transfer.finish();
         lock.lock();
         if (!worker_prepare_cancelled_.load(std::memory_order_acquire)) {
             recover_index_epoch(&lock);
-            if (!map_writes_failed_.load(std::memory_order_relaxed)) installed = install_spill(std::move(session), lock);
+            if (!map_writes_failed_.load(std::memory_order_relaxed))
+                installed = install_spill(std::move(session), lock);
         }
     } catch (...) {
         if (!lock.owns_lock()) {
-            (void)hipStreamSynchronize(direct_stream_);
+            HIP_CHECK(hipStreamSynchronize(direct_stream_));
+            transfer.finish();
             lock.lock();
         }
         note_drop(KvDiskDropReason::SpillFailed);

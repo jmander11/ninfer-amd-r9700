@@ -171,16 +171,19 @@ add_library(ninfer_qwen_tokenizer STATIC
 ninfer_r9700_internal_includes(ninfer_qwen_tokenizer)
 target_link_libraries(ninfer_qwen_tokenizer PRIVATE ninfer_r9700_text)
 
+add_library(ninfer_host_memory STATIC core/host_memory.cpp)
+ninfer_r9700_internal_includes(ninfer_host_memory)
+
 add_subdirectory(targets/qwen4_35b_a3b)
 
 add_library(ninfer_qwen4_ple_host STATIC
-  core/host_memory.cpp
   core/paged_row_store.cpp
   targets/qwen4/impl/ngram_table.cpp
   targets/qwen4/impl/runtime/ple_feeder.cpp)
 ninfer_r9700_internal_includes(ninfer_qwen4_ple_host)
 # The family geometry includes Op type declarations; the reader/feeder makes no HIP calls.
-target_link_libraries(ninfer_qwen4_ple_host PUBLIC Threads::Threads PRIVATE hip::host OpenSSL::Crypto)
+target_link_libraries(ninfer_qwen4_ple_host
+  PUBLIC Threads::Threads PRIVATE ninfer_host_memory hip::host OpenSSL::Crypto)
 
 add_library(ninfer_qwen4_ple_upload STATIC targets/qwen4/impl/runtime/ple_feeder_upload.cpp)
 ninfer_r9700_internal_includes(ninfer_qwen4_ple_upload)

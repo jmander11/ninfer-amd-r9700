@@ -15,11 +15,12 @@ using q::ExpertTailPolicy;
 
 namespace {
 constexpr auto kAlignment = ninfer::artifact::Reader::direct_io_alignment;
-off_t first_read = 0;
+off_t first_read          = 0;
 std::atomic<int> short_read{0}; // 1 armed, 2 partial read, 3 aligned retry
-}
+} // namespace
 
 extern "C" ssize_t __real_pread(int, void*, std::size_t, off_t);
+
 extern "C" ssize_t __wrap_pread(int fd, void* data, std::size_t bytes, off_t offset) {
     if (short_read == 1 && offset == first_read && bytes > kAlignment) {
         short_read = 2;
@@ -37,7 +38,8 @@ void expect(bool ok, const char* message) {
     if (!ok) { throw std::runtime_error(message); }
 }
 
-template <class Error, class Body> void expect_error(Body body, const char* message) {
+template <class Error, class Body>
+void expect_error(Body body, const char* message) {
     try {
         body();
     } catch (const Error&) { return; }
@@ -45,19 +47,19 @@ template <class Error, class Body> void expect_error(Body body, const char* mess
 }
 
 void test_plan() {
-    constexpr auto record = q::kExpertRecordBytes;
-    constexpr auto bank = q::kExpertBankBytes;
+    constexpr auto record         = q::kExpertRecordBytes;
+    constexpr auto bank           = q::kExpertBankBytes;
     constexpr std::size_t reserve = 5ULL << 30;
-    constexpr auto allow = ExpertTailPolicy::AllowMappedTail;
-    constexpr auto require = ExpertTailPolicy::RequireAllResident;
+    constexpr auto allow          = ExpertTailPolicy::AllowMappedTail;
+    constexpr auto require        = ExpertTailPolicy::RequireAllResident;
     std::array<std::uint32_t, q::kExpertRecordCount> prior;
     prior.fill(100);
     prior[9] = prior[777] = 1;
-    prior[17] = 0;
+    prior[17]             = 0;
 
     constexpr q::ResidentExpertOptions required{reserve, require};
     constexpr q::ResidentExpertOptions automatic{reserve, allow};
-    const auto full = q::plan_resident_experts(bank + reserve, required);
+    const auto full = q::plan_resident_experts(bank + reserve, required, prior);
     expect(full.tail.none() && full.resident_bytes == bank && full.tail_bytes == 0,
            "exact fit must be all resident");
     const auto one = q::plan_resident_experts(bank + reserve - 1, automatic, prior);
@@ -88,15 +90,16 @@ void test_plan() {
         expect(zero.tail.all() && zero.resident_bytes == 0 && zero.tail_bytes == bank,
                "a sub-record cap must put every record in the tail");
     }
-    const auto zero = q::plan_resident_experts(reserve, automatic);
+    const auto zero = q::plan_resident_experts(reserve, automatic, prior);
     expect(zero.tail.all(), "reservation may consume all VRAM with explicit tail policy");
-    expect(q::plan_resident_experts(std::numeric_limits<std::size_t>::max(), automatic).tail.none(),
+    expect(q::plan_resident_experts(std::numeric_limits<std::size_t>::max(), automatic, prior)
+               .tail.none(),
            "large VRAM capacity must not overflow");
     expect_error<std::runtime_error>(
-        [&] { (void)q::plan_resident_experts(bank + reserve - 1, required); },
+        [&] { (void)q::plan_resident_experts(bank + reserve - 1, required, prior); },
         "require-all mode must reject an otherwise feasible tail");
     expect_error<std::runtime_error>(
-        [&] { (void)q::plan_resident_experts(reserve - 1, automatic); },
+        [&] { (void)q::plan_resident_experts(reserve - 1, automatic, prior); },
         "reservation larger than measured free VRAM must fail, even with tail allowed");
 }
 
@@ -104,12 +107,15 @@ void test_record_source() {
     namespace fixture = ninfer::test::artifact_fixture;
     using fixture::Json;
     // Include a slot reuse and a partial last chunk; the bank starts off a direct-I/O boundary.
-    constexpr auto count = q::kExpertRecordsPerRead * 4 + 1;
+    constexpr auto count  = q::kExpertRecordsPerRead * 4 + 1;
     constexpr auto stride = q::kExpertRecordBytes;
-    const auto artifact = fixture::write_fixture(
+    const auto artifact   = fixture::write_fixture(
         {{"identity", {{"model_id", "fixture-model"}, {"weights_id", "fixture-weights"}}},
-         {"objects", Json::array({{{"kind", "resource"}, {"name", "prefix"},
-                                   {"encoding", "raw-bytes-v1"}, {"offset", 0}, {"bytes", 256}}})}},
+         {"objects", Json::array({{{"kind", "resource"},
+                                   {"name", "prefix"},
+                                   {"encoding", "raw-bytes-v1"},
+                                   {"offset", 0},
+                                   {"bytes", 256}}})}},
         "qwen4-resident-plan");
     const auto range = [&] {
         const ninfer::artifact::Reader reader(artifact.path);

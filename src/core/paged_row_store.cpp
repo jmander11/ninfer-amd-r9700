@@ -91,17 +91,25 @@ PagedRowFile& PagedRowFile::operator=(PagedRowFile&& other) noexcept {
 }
 
 void PagedRowFile::read(std::uint8_t* buffer, std::size_t bytes, std::int64_t offset) const {
-    std::size_t done = 0;
+    constexpr unsigned kMaxEioRetries = 2;
+    unsigned eio_retries              = 0;
+    std::size_t done                  = 0;
     while (done < bytes) {
         const std::int64_t at = offset + static_cast<std::int64_t>(done);
         const ssize_t n       = ::pread(fd_, buffer + done, bytes - done, static_cast<off_t>(at));
         if (n < 0 && errno == EINTR) { continue; }
+        // Retry the same aligned range. No row is scattered until the read completes.
+        if (n < 0 && errno == EIO && eio_retries < kMaxEioRetries) {
+            ++eio_retries;
+            continue;
+        }
         if (n < 0) { throw io_error(name_, "pread at " + std::to_string(at)); }
         if (n == 0 || n % kRowStorePageBytes != 0) {
             throw std::runtime_error("paged row file " + name_ + ": short page read at " +
                                      std::to_string(at));
         }
         done += static_cast<std::size_t>(n);
+        eio_retries = 0;
     }
 }
 

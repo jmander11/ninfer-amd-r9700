@@ -307,7 +307,7 @@ When available, the OpenAI error `param` is a source JSON Pointer: Chat `/tools/
 
 Qwen argument framing uses exactly one LF before and after each parameter value. Declared arguments may appear in any order, independently of the order of `properties` in the supplied schema or its HTTP JSON normalization. The grammar tracks which named keys have been emitted: it cannot close before the required keys are present, repeat a named key, or bypass a named value's constraints through `additionalProperties`. Property-count bounds still apply.
 
-Nested schema-defined JSON objects use the same order-independent rules, including through local references and supported alternatives. Completed-call validation rejects duplicate keys (including in nested JSON values); arbitrary additional key names are checked for duplication during this final validation, not by the finite named-key grammar. Nested JSON additional keys alongside named properties use canonical printable ASCII without quotes, backslashes, or escapes, preventing aliases of declared keys. Final validation rejects repeated arbitrary keys and never publishes calls that fail value or uniqueness checks.
+Nested schema-defined JSON objects use the same order-independent rules, including through local references and supported alternatives. Completed-call validation rejects duplicate keys (including in nested JSON values); arbitrary additional key names are checked for duplication during this final validation, not by the finite named-key grammar. Nested JSON additional keys alongside named properties use canonical printable ASCII without quotes, backslashes, or escapes, preventing aliases of declared keys. Final validation rejects repeated arbitrary keys and never publishes calls that fail value or uniqueness checks. If generation reaches a native tool close that fails this validation, only that request fails. An already streamed header or argument prefix is not executable.
 
 These rules apply on ordinary and every speculative target position, with grammar state committed only for published tokens. They do not shorten reasoning, force an end-of-turn after a call, or change sampling/recovery settings.
 
@@ -689,7 +689,7 @@ rate(ninfer_speculative_accepted_tokens_total[5m])
 
 ## Structured request log
 
-`--request-log-jsonl FILE` enables the machine-readable measurement log. The server opens `FILE` in append mode and flushes every event, so successive model or MTP blocks may share one campaign file. The parent directory must already exist. Failure to open the file aborts startup; the log path is also rejected if it resolves to the model artifact.
+`--request-log-jsonl FILE` enables the machine-readable measurement log. The server opens `FILE` in append mode and flushes every event, so successive model or MTP blocks may share one campaign file. The parent directory must already exist. Failure to open the file aborts startup. Neither `--request-log-jsonl` nor Qwen4's `--speculation-log` may resolve to the model artifact or the external n-gram table, including through a symlink or hard link.
 
 ```bash
 ./build-r9700/apps/ninfer-serve /path/to/qwen3.8-27b-r9700-lq4.ninfer \

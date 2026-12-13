@@ -1,4 +1,6 @@
 #include "serve/request_log.h"
+
+#include "core/diagnostic_path.h"
 #include "product/context_checkpoint_format.h"
 #include "product/speculative_options.h"
 #include "serve/console_log.h"
@@ -66,15 +68,6 @@ std::string new_server_instance_id() {
     const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(now).count();
     return "serve-" + std::to_string(static_cast<long long>(::getpid())) + '-' +
            std::to_string(micros);
-}
-
-std::filesystem::path normalized_absolute_path(const std::string& value) {
-    std::error_code error;
-    std::filesystem::path path = std::filesystem::weakly_canonical(value, error);
-    if (!error) { return path; }
-    error.clear();
-    path = std::filesystem::absolute(value, error);
-    return error ? std::filesystem::path(value).lexically_normal() : path.lexically_normal();
 }
 
 std::string hip_version_string(int version) {
@@ -1014,13 +1007,12 @@ ServerLogEnvironment query_server_log_environment(int device) {
 }
 
 JsonlRequestLog::JsonlRequestLog(const std::string& path,
-                                 const std::string& protected_artifact_path)
+                                 const std::filesystem::path& artifact_path,
+                                 const std::filesystem::path& ngram_table)
     : path_(path) {
     if (path_.empty()) { return; }
-    if (!protected_artifact_path.empty() &&
-        normalized_absolute_path(path_) == normalized_absolute_path(protected_artifact_path)) {
-        throw std::invalid_argument("request JSONL log must not overwrite the model artifact");
-    }
+    reject_diagnostic_alias(path_, artifact_path, "--request-log-jsonl", "model artifact");
+    reject_diagnostic_alias(path_, ngram_table, "--request-log-jsonl", "n-gram table");
     server_instance_id_ = new_server_instance_id();
     output_.open(path_, std::ios::out | std::ios::app);
     if (!output_) {

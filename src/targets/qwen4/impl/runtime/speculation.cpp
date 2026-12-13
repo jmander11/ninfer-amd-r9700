@@ -179,12 +179,15 @@ void Forward::enqueue_proposal(int w, int b) {
         s.drafter->propose(anchors, frontiers, valid, lanes, s.configs(), drafts, ids, q);
         ops::speculative_prepare_verify_ids(
             anchors, drafts, s.in(offsetof(S::Ingress, extents), {b}), verify, stream_);
-        HIP_CHECK(hipMemcpyAsync(s.host_drafts.data(), verify.data, verify.bytes(),
-                                 hipMemcpyDeviceToHost, stream_));
-        HIP_CHECK(hipEventRecordWithFlags(s.ids_ready, stream_, hipEventRecordExternal));
+        check_hip(hipMemcpyAsync(s.host_drafts.data(), verify.data, verify.bytes(),
+                                 hipMemcpyDeviceToHost, stream_),
+                  "capture DFlash proposal readback");
+        check_hip(hipEventRecordWithFlags(s.ids_ready, stream_, hipEventRecordExternal),
+                  "capture DFlash proposal fence");
     } else {
-        HIP_CHECK(hipMemcpyAsync(verify.data, anchors.data, anchors.bytes(),
-                                 hipMemcpyDeviceToDevice, stream_));
+        check_hip(hipMemcpyAsync(verify.data, anchors.data, anchors.bytes(),
+                                 hipMemcpyDeviceToDevice, stream_),
+                  "capture DFlash root copy");
     }
     // This target prefix does not consume the page table or PLE rows. It runs while the
     // CPU gathers PLE rows for the exact verification IDs.
@@ -206,8 +209,9 @@ void Forward::enqueue_verify(int w, int b, QsaAppendBatch& append,
     c.ple_slots = s.in(offsetof(S::Ingress, ple), {b});
     if (s.drafter) c.taps = s.feature_panel(t);
     auto ple_rows = layout_.ple_rows.bind(storage()).slice(2, 0, t);
-    HIP_CHECK(hipMemcpyAsync(ple_rows.data, s.host_ple.data(), ple_rows.bytes(),
-                             hipMemcpyHostToDevice, stream_));
+    check_hip(hipMemcpyAsync(ple_rows.data, s.host_ple.data(), ple_rows.bytes(),
+                             hipMemcpyHostToDevice, stream_),
+              "capture DFlash PLE rows");
     enqueue_layers(c, kPleLayer, kLayers, ple_rows, &append, panel, state_.context_, 0, nullptr);
     (void)head(c.residual, 0, t);
 }
@@ -219,7 +223,8 @@ void Forward::enqueue_selection(int w, int b) {
     const auto logits = layout_.logits.bind(storage()).slice(1, 0, t);
     const auto packed = logits.view({kVocabRows, w, b});
     auto status       = s.out(offsetof(S::Egress, status), DType::I32, {w, b});
-    HIP_CHECK(hipMemsetAsync(status.data, 0, status.bytes(), stream_));
+    check_hip(hipMemsetAsync(status.data, 0, status.bytes(), stream_),
+              "capture DFlash sampler status reset");
     auto tokens   = s.out(offsetof(S::Egress, tokens), DType::I32, {w, b});
     auto counts   = s.out(offsetof(S::Egress, counts), DType::I32, {b});
     auto accepted = s.out(offsetof(S::Egress, accepted), DType::I32, {b});
@@ -240,35 +245,34 @@ void Forward::enqueue_selection(int w, int b) {
             kTokenDomain, s.configs(), s.work, stream_, &ids, &q,
             s.calibrate ? &calibration : nullptr);
         if (s.host_q) {
-            HIP_CHECK(hipMemcpyAsync(s.host_q->data(), q.data, q.bytes(), hipMemcpyDeviceToHost,
-                                     stream_));
+            check_hip(
+                hipMemcpyAsync(s.host_q->data(), q.data, q.bytes(), hipMemcpyDeviceToHost, stream_),
+                "capture DFlash selector readback");
         }
     } else {
         auto flat = tokens.view({b});
         ops::sample(logits, flat, kTokenDomain, s.configs(), lengths, ops::kSamplePurposeDecode,
                     s.work, stream_);
         const auto valid = s.in(offsetof(S::Ingress, valid), {b});
-        HIP_CHECK(hipMemcpyAsync(counts.data, valid.data, counts.bytes(), hipMemcpyDeviceToDevice,
-                                 stream_));
-        HIP_CHECK(hipMemsetAsync(accepted.data, 0, accepted.bytes(), stream_));
+        check_hip(hipMemcpyAsync(counts.data, valid.data, counts.bytes(), hipMemcpyDeviceToDevice,
+                                 stream_),
+                  "capture DFlash root count");
+        check_hip(hipMemsetAsync(accepted.data, 0, accepted.bytes(), stream_),
+                  "capture DFlash root acceptance reset");
     }
     auto logprobs  = s.out(offsetof(S::Egress, logprobs), DType::FP32, {w, b});
     auto top       = s.out(offsetof(S::Egress, top_ids), DType::I32, {S::Top, w, b});
     auto top_probs = s.out(offsetof(S::Egress, top_probs), DType::FP32, {S::Top, w, b});
     ops::token_logprobs(packed, tokens, s.in(offsetof(S::Ingress, report), {b}), &counts, nullptr,
                         kTokenDomain, logprobs, top, top_probs, stream_);
-    HIP_CHECK(hipMemcpyAsync(s.host_out.data(), s.layout.out.bind(s.storage()).data,
-                             sizeof(S::Egress), hipMemcpyDeviceToHost, stream_));
+    check_hip(hipMemcpyAsync(s.host_out.data(), s.layout.out.bind(s.storage()).data,
+                             sizeof(S::Egress), hipMemcpyDeviceToHost, stream_),
+              "capture DFlash verification readback");
 }
 
-void Forward::capture_spec_graphs() {
+void Forward::capture_spec_graphs(std::span<const QsaAppendRequest> members) {
     auto& s = *spec_;
-    std::array<std::optional<QsaLane>, kMaxLanes> lanes;
-    std::array<QsaAppendRequest, kMaxLanes> requests{};
     for (int b = 1; b <= state_.lanes_; ++b) {
-        lanes[b - 1].emplace(*state_.qsa_, 1);
-        lanes[b - 1]->bind_row(b - 1);
-        requests[b - 1] = {&*lanes[b - 1], 0};
         for (int w = 1; w <= s.max_width; ++w) {
             if (s.drafter) {
                 using In      = Speculation::Ingress;
@@ -291,12 +295,12 @@ void Forward::capture_spec_graphs() {
             graphs.proposal.upload(stream_);
             const auto work        = append_workspace(w, b);
             graphs.verify_unmasked = std::make_unique<QsaAppendGraph>(
-                *state_.qsa_, std::span(requests).first(b), work, [&](QsaAppendBatch& a) {
+                *state_.qsa_, members.first(b), work, [&](QsaAppendBatch& a) {
                     enqueue_verify(w, b, a, work.panel);
                     enqueue_selection(w, b);
                 });
             graphs.verify_masked = std::make_unique<QsaAppendGraph>(
-                *state_.qsa_, std::span(requests).first(b), work,
+                *state_.qsa_, members.first(b), work,
                 [&](QsaAppendBatch& a) { enqueue_verify(w, b, a, work.panel); });
             DecodeGraphDefinition selection;
             selection.capture(stream_, [&] { enqueue_selection(w, b); });
@@ -532,8 +536,10 @@ SpecResult Forward::speculate(std::span<const SpecRow> rows, int w,
         if (route_profile_) route_profile_->record(w, b);
         for (int i = 0; i < b; ++i) {
             if (!s.append->row_complete(i)) {
-                s.errors[i] = std::make_exception_ptr(RequestError(
+                s.errors[i]   = std::make_exception_ptr(RequestError(
                     RequestErrorKind::Unavailable, "Qwen4 speculative QSA append failed"));
+                s.licensed[i] = out.counts[i] = out.accepted[i] = 0;
+                continue; // No sampler result is meaningful for this failed target row.
             }
             if (out.counts[i] < 1 || out.counts[i] > in.valid[i] ||
                 out.accepted[i] != out.counts[i] - 1)
@@ -542,15 +548,12 @@ SpecResult Forward::speculate(std::span<const SpecRow> rows, int w,
             const auto status   = std::span(out.status).subspan(i * w, in.valid[i]);
             const auto tokens   = std::span(out.tokens).subspan(i * w, s.licensed[i]);
             const auto logprobs = std::span(out.logprobs).subspan(i * w, s.licensed[i]);
-            if (!s.errors[i] &&
-                (std::ranges::any_of(status, [](auto v) { return v != 0; }) ||
-                 std::ranges::any_of(tokens,
-                                     [](auto id) { return id < 0 || id >= kTokenDomain; }) ||
-                 (in.report[i] &&
-                  std::ranges::any_of(logprobs, [](float v) { return !std::isfinite(v); })))) {
-                s.licensed[i] = 0;
-                s.errors[i]   = std::make_exception_ptr(RequestError(
-                    RequestErrorKind::Unavailable, "Qwen4 speculative sampling failed"));
+            if (std::ranges::any_of(status, [](auto v) { return v != 0; }) ||
+                std::ranges::any_of(tokens, [](auto id) { return id < 0 || id >= kTokenDomain; }) ||
+                (in.report[i] &&
+                 std::ranges::any_of(logprobs, [](float v) { return !std::isfinite(v); }))) {
+                throw std::runtime_error(
+                    "Qwen4 speculative sampler produced invalid logits or token");
             }
         }
     } catch (...) {

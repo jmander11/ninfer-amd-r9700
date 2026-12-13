@@ -1087,7 +1087,8 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
 bool HttpServer::bind() { return server_.bind_to_port(options_.host, options_.port); }
 
 void HttpServer::open_request_log() {
-    request_jsonl_.emplace(options_.request_log_jsonl, options_.artifact_path);
+    request_jsonl_.emplace(options_.request_log_jsonl, options_.artifact_path,
+                           options_.qwen4.ngram_table);
 }
 
 void HttpServer::attach(GenerationService& service) {

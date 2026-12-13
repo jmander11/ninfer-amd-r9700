@@ -10,6 +10,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <optional>
@@ -245,7 +246,8 @@ ServerLogEnvironment query_server_log_environment(int device);
 class JsonlRequestLog {
 public:
     explicit JsonlRequestLog(const std::string& path,
-                             const std::string& protected_artifact_path = {});
+                             const std::filesystem::path& artifact_path = {},
+                             const std::filesystem::path& ngram_table   = {});
 
     JsonlRequestLog(const JsonlRequestLog&)            = delete;
     JsonlRequestLog& operator=(const JsonlRequestLog&) = delete;

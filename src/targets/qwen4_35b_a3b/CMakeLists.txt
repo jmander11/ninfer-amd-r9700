@@ -11,4 +11,5 @@ add_library(ninfer_qwen4_resident_experts STATIC
   ../qwen4/impl/runtime/expert_residency.cpp
   ../qwen4/impl/runtime/resident_experts.cpp)
 ninfer_r9700_internal_includes(ninfer_qwen4_resident_experts)
-target_link_libraries(ninfer_qwen4_resident_experts PUBLIC ninfer_artifact PRIVATE Threads::Threads)
+target_link_libraries(ninfer_qwen4_resident_experts
+  PUBLIC ninfer_artifact PRIVATE ninfer_host_memory Threads::Threads)

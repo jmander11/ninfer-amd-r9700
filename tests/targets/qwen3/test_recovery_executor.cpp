@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
+#include <future>
 #include <initializer_list>
 #include <iostream>
 #include <iterator>
@@ -74,12 +75,22 @@ nlohmann::json added(int id, std::string content, bool special = false) {
                           {"special", special}};
 }
 
-std::string read_template() {
-    const std::string path = std::string(NINFER_SOURCE_DIR) +
-                             "/tests/fixtures/frontend/thinking_toggle_chat_template.jinja";
+std::string read_template(bool qwen4) {
+    const std::string path =
+        std::string(NINFER_SOURCE_DIR) + "/tests/fixtures/frontend/" +
+        (qwen4 ? "qwen4_chat_template.jinja" : "thinking_toggle_chat_template.jinja");
     std::ifstream stream(path, std::ios::binary);
     if (!stream) { throw std::runtime_error("failed to open " + path); }
     std::string source{std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
+    if (qwen4) {
+        // The checkpoint embeds the template with CRLF, while the repo fixture uses LF.
+        std::string checkpoint;
+        for (const char c : source) {
+            if (c == '\n') checkpoint += '\r';
+            checkpoint += c;
+        }
+        return checkpoint;
+    }
     if (!source.empty() && source.back() == '\n') { source.pop_back(); }
     return source;
 }
@@ -125,9 +136,9 @@ recovery_notice(std::uint32_t attempt = 1,
     return insert[0].parts[0].text;
 }
 
-FrontendResources resources() {
+FrontendResources resources(bool qwen4 = false) {
     FrontendResources result;
-    result.chat_template_jinja = read_template();
+    result.chat_template_jinja = read_template(qwen4);
     nlohmann::json tokens      = nlohmann::json::array({added(1, "helloST"),
                                                         added(2, "OPtail"),
                                                         added(3, "thought</thi"),
@@ -157,14 +168,24 @@ FrontendResources resources() {
                                                         added(248057, "<|video_pad|>", true),
                                                         added(248068, "<think>"),
                                                         added(248069, "</think>")});
-    nlohmann::json vocab       = {{"x", 0}, {"ä", 10}, {"¸", 11}, {"Ń", 12}};
+    if (qwen4) {
+        using namespace ninfer::targets::qwen3::frontend_internal;
+        for (auto& token : tokens) {
+            if (token["id"] == 20) token["id"] = kQwen4ToolCloseId;
+            if (token["id"] == 21) token["id"] = kQwen4ToolOpenId;
+        }
+    }
+    nlohmann::json vocab = {{"x", 0}, {"ä", 10}, {"¸", 11}, {"Ń", 12}};
     for (int byte = 0; byte <= 255; ++byte) {
         const std::string symbol = byte_level_symbol(static_cast<std::uint8_t>(byte));
         if (!vocab.contains(symbol)) { vocab[symbol] = 1000 + byte; }
     }
     result.tokenizer_json = nlohmann::json{
         {"model",
-         {{"type", "BPE"}, {"vocab", std::move(vocab)}, {"merges", nlohmann::json::array()}}},
+         {{"type", "BPE"},
+          {"vocab", std::move(vocab)},
+          {"merges", nlohmann::json::array()},
+          {"ignore_merges", qwen4}}},
         {"added_tokens",
          tokens}}.dump();
     nlohmann::json decoder = nlohmann::json::object();
@@ -1653,38 +1674,22 @@ int run_idle_poll_does_not_block_submit(Frontend& frontend) {
     return failures;
 }
 
-struct ColdRecoveryProgram : ProbeProgram {
-    static constexpr bool cold_only = true;
-};
-
-struct ColdRecoveryProbe {
-    struct Package {
-        using Program = ColdRecoveryProgram;
-        using RequestBasePlan = ProbePlan;
-        using RequestPlan = ProbePlan;
-    };
-    ColdRecoveryProgram* program;
-    ProbeLoaded* loaded;
-};
-
-template <bool Cold>
-int run_retry_lifecycle(Frontend& frontend) {
-    std::conditional_t<Cold, ColdRecoveryProgram, ProbeProgram> program;
+int run_retry_lifecycle(Frontend& frontend, bool reuse) {
+    ProbeProgram program;
     program.script            = CacheCase::RecoveryResidentHit;
     program.lifecycle_retries = true;
     ProbeLoaded loaded{frontend};
-    using Instance = std::conditional_t<Cold, ColdRecoveryProbe, RecoveryProbe>;
-    Instance instance{.program = &program, .loaded = &loaded};
+    RecoveryProbe instance{.program = &program, .loaded = &loaded};
     auto engine        = engine_options();
     engine.max_context = 32768;
-    ninfer::runtime::ConcurrentExecutor<Instance> executor(instance, ProbeDevice{}, engine);
+    ninfer::runtime::ConcurrentExecutor<RecoveryProbe> executor(instance, ProbeDevice{}, engine);
 
     auto prepared               = frontend.prepare(thinking_input());
     const auto original_summary = prepared.summary();
     ninfer::runtime::ResolvedRequestOptions options;
     options.execution.sampling.p_less         = true;
     options.execution.sampling.temperature    = 1.0F;
-    options.execution.allow_prefix_reuse      = !Cold;
+    options.execution.allow_prefix_reuse      = reuse;
     options.execution.requested_output_tokens = 20000;
     options.stop.token_ids                    = {15};
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -1704,8 +1709,9 @@ int run_retry_lifecycle(Frontend& frontend) {
                           result.generated_token_ids.size() ==
                               executor.runtime_stats().committed_decode_tokens + 3,
                       "retry lifecycle lost original prompt usage or generated-token accounting");
-    failures += check(program.prefilled_prompts.size() == 3 && program.abort_count == (Cold ? 3 : 0),
-                      "retry lifecycle did not take the expected cold/resident route twice");
+    failures +=
+        check(program.prefilled_prompts.size() == 3 && program.abort_count == (reuse ? 0 : 2),
+              "retry lifecycle did not take the expected cold/resident route twice");
     if (program.prefilled_prompts.size() == 3) {
         const auto& original = program.prefilled_prompts[0];
         const auto& first    = program.prefilled_prompts[1];
@@ -4602,7 +4608,8 @@ int run_chunked_reasoning_boundary(Frontend& frontend) {
         }
         if (check(program.starts == 2 && program.suspensions == 1 && program.resumes == 1 &&
                       program.resumed_on_different_lane && program.blocked_single_rounds != 0,
-                  "joint chunk/cap: did not preserve live continuation through a different physical lane")) {
+                  "joint chunk/cap: did not preserve live continuation through a different "
+                  "physical lane")) {
             std::cerr << "cap=" << cap << " starts=" << program.starts
                       << " suspended=" << program.suspensions << " resumed=" << program.resumes
                       << " moved=" << program.resumed_on_different_lane
@@ -4754,7 +4761,7 @@ int run_chunked_finite_ram_and_queued(Frontend& frontend) {
 
 int run_cohort_admission_without_spare_ram(Frontend& frontend) {
     ChunkedProgram program;
-    program.gate_first_prefill      = true;
+    program.gate_first_prefill       = true;
     program.physical_pages           = 10;
     program.total_ram_credit_ceiling = 2;
     program.single_token_window_seed = 2;
@@ -4976,9 +4983,9 @@ int run_completion_recovery_envelope_gates(Frontend& frontend) {
 
 int run_unused_window_reclamation(Frontend& frontend) {
     ChunkedProgram program;
-    program.physical_pages = 10;
-    program.initial_window = 5;
-    program.allow_shrink   = true;
+    program.physical_pages     = 10;
+    program.initial_window     = 5;
+    program.allow_shrink       = true;
     program.gate_first_prefill = true;
     ProbeLoaded loaded{frontend};
     ChunkedProbe instance{.program = &program, .loaded = &loaded};
@@ -5094,22 +5101,39 @@ int run_cache_maintenance_idle(Frontend& frontend) {
 }
 
 struct IdleDeadlineProgram : ProbeProgram {
-    using Clock = std::chrono::steady_clock;
+    using Clock                     = std::chrono::steady_clock;
     const Clock::time_point expires = Clock::now();
     std::atomic<int> calls{0};
     Clock::duration retry_delay{};
     Clock::time_point failed_at{};
     bool fatal = false;
+    std::atomic<bool> release_fault{false};
+    std::atomic<bool> release_cleanup{false};
+    std::atomic<int> score_calls{0};
+
+    void shutdown_kv_tiers(const ninfer::LoadProgress& = {}) override {
+        if (fatal) release_cleanup.wait(false);
+    }
+
+    ninfer::ScoreResult score(PreparedPrompt, ProbePlan, TransientRegion,
+                              const ninfer::ScoreOptions&) {
+        ++score_calls;
+        return {};
+    }
 
     std::optional<Clock::time_point> idle_lane_deadline() const {
         return calls.load() < 2 ? std::optional{expires} : std::nullopt;
     }
+
     std::optional<std::uint32_t> expire_idle_lane() {
         const int attempt = calls.load();
         if (!attempt) {
             failed_at = Clock::now();
             calls.store(1);
-            if (fatal) throw std::logic_error("nonrecoverable idle fault");
+            if (fatal) {
+                release_fault.wait(false);
+                throw std::logic_error("nonrecoverable idle fault");
+            }
             throw std::bad_alloc();
         }
         if (attempt == 1) {
@@ -5121,7 +5145,10 @@ struct IdleDeadlineProgram : ProbeProgram {
 };
 
 struct IdleDeadlineProbe {
-    struct Package : ProbePackage { using Program = IdleDeadlineProgram; };
+    struct Package : ProbePackage {
+        using Program = IdleDeadlineProgram;
+    };
+
     IdleDeadlineProgram* program;
     ProbeLoaded* loaded;
     ProbeMemory request_memory;
@@ -5136,18 +5163,307 @@ int run_idle_deadline_retry(Frontend& frontend) {
         program.fatal = fatal;
         ProbeLoaded loaded{frontend};
         IdleDeadlineProbe instance{&program, &loaded, {}};
-        ninfer::runtime::ConcurrentExecutor<IdleDeadlineProbe> executor(instance, ProbeDevice{}, engine_options());
+        ninfer::runtime::ConcurrentExecutor<IdleDeadlineProbe> executor(instance, ProbeDevice{},
+                                                                        engine_options());
         const auto limit = IdleDeadlineProgram::Clock::now() + 2s;
-        while ((fatal ? executor.available() : program.calls.load() < 2) &&
-               IdleDeadlineProgram::Clock::now() < limit) std::this_thread::sleep_for(1ms);
+        while (program.calls.load() < (fatal ? 1 : 2) && IdleDeadlineProgram::Clock::now() < limit)
+            std::this_thread::sleep_for(1ms);
         if (fatal) {
-            failures += check(!executor.available() && program.calls.load() == 1,
-                              "idle deadline retried a nonrecoverable fault");
+            failures +=
+                check(program.calls.load() == 1, "idle maintenance never reached the fault");
+            std::promise<void> scoring;
+            auto started = scoring.get_future();
+            auto scorer  = std::async(std::launch::async, [&] {
+                std::vector<PreparedPrompt> prompts;
+                prompts.push_back(frontend.prepare(thinking_input()));
+                const std::array options{ninfer::ScoreOptions{}};
+                scoring.set_value();
+                try {
+                    (void)executor.score_many(std::move(prompts), options, {});
+                } catch (const ninfer::RequestError& error) {
+                    return error.kind() == ninfer::RequestErrorKind::Unavailable;
+                }
+                return false;
+            });
+            started.wait();
+            const bool waiting    = scorer.wait_for(20ms) == std::future_status::timeout;
+            program.release_fault = true;
+            program.release_fault.notify_all();
+            const bool rejected_during_cleanup = scorer.wait_for(2s) == std::future_status::ready;
+            program.release_cleanup            = true;
+            program.release_cleanup.notify_all();
+            failures +=
+                check(waiting && rejected_during_cleanup && scorer.get() && !executor.available() &&
+                          program.calls.load() == 1 && program.score_calls.load() == 0,
+                      "waiting scorer was not rejected during idle-maintenance teardown");
         } else {
-            failures += check(program.calls.load() == 2 && program.retry_delay >= 80ms &&
-                              program.retry_delay < 2s && executor.available(),
-                              "idle expiry allocation failure did not retry on a bounded no-ingress deadline");
+            failures += check(
+                program.calls.load() == 2 && program.retry_delay >= 80ms &&
+                    program.retry_delay < 2s && executor.available(),
+                "idle expiry allocation failure did not retry on a bounded no-ingress deadline");
         }
+    }
+    return failures;
+}
+
+namespace {
+
+class CancellationProgram final : public ProbeProgram {
+public:
+    enum class Case { Prefill, PrefillRollback, Decode, HeldCloseIdle, HeldCloseInFlight };
+    enum class Phase { Free, Prefilling, Decoding, Retained };
+    const Case scenario;
+    std::array<Phase, 2> phase{};
+    std::atomic<bool>* cancel_during_decode = nullptr;
+    std::uint32_t resolutions               = 0;
+    bool discarded_without_commit           = false;
+
+    explicit CancellationProgram(Case selected) : scenario(selected) {
+        script = CacheCase::RecoveryResidentHit;
+        if (scenario == Case::PrefillRollback) phase[0] = Phase::Retained;
+    }
+
+    [[nodiscard]] AdmissionResources admission_capacity() const noexcept override {
+        return {held_close() ? 2U : 1U, 2, 0};
+    }
+
+    [[nodiscard]] bool held_close() const {
+        return scenario == Case::HeldCloseIdle || scenario == Case::HeldCloseInFlight;
+    }
+
+    [[nodiscard]] ProbePlan plan_request_for_lane(std::uint32_t lane, const PreparedPrompt& prompt,
+                                                  const ProbePlan& base) override {
+        auto local = base;
+        local.allow_reuse &= has_retained_lane(lane);
+        return ProbeProgram::plan_request_for_lane(lane, prompt, local);
+    }
+
+    [[nodiscard]] bool can_admit_lane(std::uint32_t lane,
+                                      const ProbePlan&) const noexcept override {
+        return phase[lane] == Phase::Free || phase[lane] == Phase::Retained;
+    }
+
+    [[nodiscard]] bool has_retained_lane(std::uint32_t lane) const noexcept override {
+        return phase[lane] == Phase::Retained;
+    }
+
+    [[nodiscard]] bool retain_reusable_lane(std::uint32_t lane) {
+        if (phase[lane] == Phase::Decoding) phase[lane] = Phase::Retained;
+        return has_retained_lane(lane);
+    }
+
+    [[nodiscard]] bool revert_cancelled_prefill_lane(std::uint32_t lane) {
+        if (phase[lane] != Phase::Prefilling || scenario != Case::PrefillRollback) return false;
+        phase[lane] = Phase::Retained;
+        return true;
+    }
+
+    void abort_lane(std::uint32_t lane) noexcept override { phase[lane] = Phase::Free; }
+
+    PrefillStepResult start_prefill_lane(std::uint32_t lane, PreparedPrompt prompt, ProbePlan plan,
+                                         TransientRegion transient, const OutputSession* output,
+                                         bool pace) override {
+        auto step = ProbeProgram::start_prefill_lane(lane, std::move(prompt), plan, transient,
+                                                     output, pace);
+        if (prefill_count == 1 && !held_close()) {
+            step.complete     = scenario == Case::Decode;
+            phase[lane]       = step.complete ? Phase::Decoding : Phase::Prefilling;
+            step.round.tokens = std::span(&answer_, 1);
+        } else {
+            phase[lane]       = Phase::Free;
+            step.round.tokens = std::span(&stop_, 1);
+        }
+        return step;
+    }
+
+    [[nodiscard]] BatchedGeneratedRound decode_batch(std::span<const std::uint32_t> lanes,
+                                                     std::span<const RoundBudget>) override {
+        if (cancel_during_decode) cancel_during_decode->store(true, std::memory_order_release);
+        return {.tokens = std::span(batch_).first(lanes.size()), .row_stride = 1};
+    }
+
+    void resolve_pending_batch(std::span<const std::uint32_t> lanes,
+                               std::span<const std::uint32_t> accepted,
+                               std::span<const std::uint8_t> terminal,
+                               std::span<const std::uint8_t> discarded,
+                               std::span<const std::uint8_t>) override {
+        ++resolutions;
+        if (lanes.size() == 2) {
+            discarded_without_commit = lanes[0] == 0 && lanes[1] == 1 && accepted[0] == 0 &&
+                                       terminal[0] && discarded[0] && accepted[1] == 1 &&
+                                       terminal[1] && !discarded[1];
+        }
+        for (const auto lane : lanes) phase[lane] = Phase::Free;
+    }
+
+private:
+    const TokenId answer_ = 15;
+    const TokenId stop_   = kCallerStop;
+    const std::array<TokenId, 2> batch_{kCallerStop, kCallerStop};
+};
+
+struct CancellationProbe {
+    struct Package : ProbePackage {
+        using Program = CancellationProgram;
+    };
+
+    CancellationProgram* program;
+    ProbeLoaded* loaded;
+    ProbeMemory request_memory;
+};
+
+} // namespace
+
+namespace ninfer::runtime {
+
+template <>
+int drive_scripted_recovery<CancellationProbe>(ConcurrentExecutor<CancellationProbe>& executor) {
+    using Executor                = ConcurrentExecutor<CancellationProbe>;
+    using Request                 = Executor::Request;
+    using Case                    = CancellationProgram::Case;
+    auto& program                 = *executor.instance_.program;
+    auto& frontend                = executor.instance_.loaded->frontend;
+    auto input                    = thinking_input();
+    input.options.enable_thinking = false;
+    const auto submit             = [&] {
+        auto prompt        = frontend.prepare(input);
+        const auto summary = prompt.summary();
+        ResolvedRequestOptions options;
+        options.execution.requested_output_tokens = kOutputBudget;
+        options.execution.allow_prefix_reuse      = !program.held_close();
+        options.stop.token_ids                    = {kCallerStop};
+        return executor.submit(std::move(prompt), summary, 0, std::move(options),
+                               OutputDelivery::TerminalOnly);
+    };
+    int failures = 0;
+    if (!program.held_close()) {
+        std::unique_lock lock(executor.execution_mutex_);
+        auto first = submit();
+        (void)executor.try_admit_one();
+        const auto request = executor.slots_[0];
+        if (!request) return check(false, "cancellation fixture failed to stage the first lane");
+        failures += check(request->decode_ready == (program.scenario == Case::Decode),
+                          "fixture did not reach the requested cancellation boundary");
+        request->cancelled.store(true, std::memory_order_release);
+        executor.cancel_active_requests(executor.snapshot_cancellations());
+        failures += check(first.wait(nullptr, {}).finish_reason == FinishReason::Cancelled,
+                          "staged cancellation did not complete");
+        auto next = submit();
+        (void)executor.try_admit_one();
+        // If the first lane stayed in Prefilling the real admission policy cannot bind it.
+        const bool admitted = executor.pending_.empty();
+        lock.unlock();
+        if (!admitted) return failures + check(false, "cancelled prefill orphaned the lane");
+        const auto result = next.wait(nullptr, {});
+        failures += check(result.finish_reason == FinishReason::StopToken &&
+                              result.reused_prompt_tokens ==
+                                  (program.scenario == Case::Prefill ? 0 : kResidentTokens),
+                          "readmission did not preserve the reusable prefix");
+        return failures;
+    }
+
+    {
+        std::scoped_lock lock(executor.execution_mutex_);
+        // Seed both rows at a committed boundary. The tool's native close has been sampled;
+        // it is still held by stop matching, so no executable call can have been published.
+        const auto plant = [&](std::uint32_t lane, PromptInput request_input, StopPolicy stop) {
+            auto prompt  = frontend.prepare(std::move(request_input));
+            auto output  = frontend.make_output_session(prompt, stop);
+            auto summary = prompt.summary();
+            ResolvedRequestOptions options;
+            options.stop   = std::move(stop);
+            const auto now = Executor::Clock::now();
+            auto request   = std::make_shared<Request>(
+                lane + 1, std::move(prompt), std::move(output), summary, 0, std::move(options),
+                OutputDelivery::TerminalOnly, now + std::chrono::seconds(5), now, HostInputLease{},
+                false);
+            request->budget.emplace(128, FinishReason::OutputLimit);
+            request->lane                   = lane;
+            request->decode_ready           = true;
+            request->remaining_service_work = 128;
+            request->admission_resources    = {1, 1, 0};
+            request->window_budget_origin   = 128;
+            return request;
+        };
+        auto tool                      = input;
+        tool.options.require_tool_call = true;
+        tool.options.tool_jsons        = {
+            R"({"name":"f","parameters":{"type":"object","properties":{"obj":{"type":"object","additionalProperties":true}},"required":["obj"],"additionalProperties":false}})"};
+        StopPolicy held;
+        held.strings.push_back({.text = "</tool_call>X", .channel = OutputChannel::Content});
+        auto malformed   = plant(0, std::move(tool), std::move(held));
+        auto peer        = plant(1, input, {.token_ids = {kCallerStop}});
+        namespace fi     = targets::qwen3::frontend_internal;
+        const auto owned = resources(true);
+        const fi::Tokenizer tokenizer({.tokenizer_json         = owned.tokenizer_json,
+                                       .tokenizer_config_json  = owned.tokenizer_config_json,
+                                       .generation_config_json = owned.generation_config_json},
+                                      fi::TokenizerMode::Qwen4);
+        std::vector<TokenId> call{fi::kQwen4ToolOpenId};
+        const auto body = tokenizer.encode("\n<function=f>\n<parameter=obj>\n"
+                                           "{\"x\":1,\"x\":2}\n</parameter>\n</function>\n",
+                                           {.parse_added_tokens = false});
+        call.insert(call.end(), body.begin(), body.end());
+        call.push_back(fi::kQwen4ToolCloseId);
+        const auto decision = malformed->output.preview(call, 128, FinishReason::OutputLimit);
+        (void)malformed->output.commit_preview();
+        if (decision.accepted_tokens != call.size() || decision.finished() ||
+            !malformed->output.tool_calls().empty()) {
+            return check(false, "stop string did not hold the complete native close");
+        }
+        {
+            std::lock_guard queue_lock(executor.queue_mutex_);
+            executor.slots_[0] = malformed;
+            executor.slots_[1] = peer;
+        }
+        program.phase.fill(CancellationProgram::Phase::Decoding);
+        if (program.scenario == Case::HeldCloseInFlight) {
+            program.cancel_during_decode = &malformed->cancelled;
+        } else {
+            malformed->cancelled.store(true, std::memory_order_release);
+            executor.cancel_active_requests(executor.snapshot_cancellations());
+        }
+        executor.run_decode_round(executor.build_round_membership());
+        program.cancel_during_decode = nullptr;
+        bool local                   = false;
+        if (malformed->error) try {
+                std::rethrow_exception(malformed->error);
+            } catch (const RequestError& error) {
+                local = error.kind() == RequestErrorKind::Unavailable &&
+                        std::string_view(error.what()).find("undecodable tool call") !=
+                            std::string_view::npos;
+            }
+        failures += check(
+            local && peer->result.finish_reason == FinishReason::StopToken &&
+                peer->result.generated_token_ids == std::vector<TokenId>{kCallerStop} &&
+                program.resolutions == 1 &&
+                program.discarded_without_commit == (program.scenario == Case::HeldCloseInFlight),
+            "held native close did not fail just its own row after cancellation");
+    }
+    failures += check(executor.available() &&
+                          submit().wait(nullptr, {}).finish_reason == FinishReason::StopToken,
+                      "held-close cancellation prevented subsequent admission");
+    return failures;
+}
+
+} // namespace ninfer::runtime
+
+int run_cancellation_boundaries(Frontend& qwen3) {
+    const auto owned = resources(true);
+    auto qwen4       = FrontendTestAccess::create_component(owned, false);
+    using Case       = CancellationProgram::Case;
+    int failures     = 0;
+    for (const auto scenario : {Case::Prefill, Case::PrefillRollback, Case::Decode,
+                                Case::HeldCloseIdle, Case::HeldCloseInFlight}) {
+        CancellationProgram program(scenario);
+        ProbeLoaded loaded{program.held_close() ? qwen4 : qwen3};
+        CancellationProbe instance{&program, &loaded, {}};
+        auto options                = engine_options();
+        options.max_concurrency     = program.admission_capacity().active_lanes;
+        options.generation_recovery = false;
+        ninfer::runtime::ConcurrentExecutor<CancellationProbe> executor(instance, ProbeDevice{},
+                                                                        options);
+        failures += ninfer::runtime::drive_scripted_recovery(executor);
     }
     return failures;
 }
@@ -5159,7 +5475,9 @@ public:
         DecodeAllocation,
         StableDecodeAllocation,
         PrefillInvariant,
-        RequestLocal
+        RequestLocal,
+        ScoreIo,
+        ScoreInvariant
     };
 
     explicit AvailabilityProgram(Fault fault) : fault_(fault) {}
@@ -5169,15 +5487,7 @@ public:
                                                        const OutputSession* output,
                                                        bool pace) override {
         if (!injected_) {
-            {
-                std::unique_lock lock(mutex_);
-                prefill_entered_ = true;
-                cv_.notify_all();
-                if (!cv_.wait_for(lock, std::chrono::seconds(5),
-                                  [&] { return release_prefill_; })) {
-                    throw std::runtime_error("availability prefill gate timed out");
-                }
-            }
+            hold_execution();
             injected_ = true;
             if (fault_ == Fault::PrefillAllocation) { throw std::bad_alloc(); }
             if (fault_ == Fault::PrefillInvariant) {
@@ -5206,6 +5516,15 @@ public:
         throw std::bad_alloc();
     }
 
+    ninfer::ScoreResult score(PreparedPrompt, ProbePlan, TransientRegion,
+                              const ninfer::ScoreOptions&) {
+        hold_execution();
+        if (fault_ == Fault::ScoreInvariant) {
+            throw std::invalid_argument("scoring injected plan/transient mismatch");
+        }
+        throw std::runtime_error("scoring injected exhausted demand EIO");
+    }
+
     std::uint32_t decode_calls = 0;
 
     void shutdown_kv_tiers(const ninfer::LoadProgress& = {}) override {
@@ -5218,15 +5537,24 @@ public:
         }
     }
 
-    bool wait_for_prefill() { return wait_for(prefill_entered_); }
+    bool wait_for_execution() { return wait_for(execution_entered_); }
 
     bool wait_for_shutdown() { return wait_for(shutdown_entered_); }
 
-    void release_prefill() { release(release_prefill_); }
+    void release_execution() { release(release_execution_); }
 
     void release_shutdown() { release(release_shutdown_); }
 
 private:
+    void hold_execution() {
+        std::unique_lock lock(mutex_);
+        execution_entered_ = true;
+        cv_.notify_all();
+        if (!cv_.wait_for(lock, std::chrono::seconds(5), [&] { return release_execution_; })) {
+            throw std::logic_error("availability execution gate timed out");
+        }
+    }
+
     bool wait_for(const bool& flag) {
         std::unique_lock lock(mutex_);
         return cv_.wait_for(lock, std::chrono::seconds(5), [&] { return flag; });
@@ -5244,11 +5572,86 @@ private:
     const std::int32_t row_count_ = 1;
     std::mutex mutex_;
     std::condition_variable cv_;
-    bool prefill_entered_  = false;
-    bool shutdown_entered_ = false;
-    bool release_prefill_  = false;
-    bool release_shutdown_ = false;
+    bool execution_entered_ = false;
+    bool shutdown_entered_  = false;
+    bool release_execution_ = false;
+    bool release_shutdown_  = false;
 };
+
+int run_scoring_availability(Frontend& frontend, AvailabilityProgram::Fault fault) {
+    AvailabilityProgram program(fault);
+    ProbeLoaded loaded{frontend};
+
+    struct ScoreProbe {
+        struct Package : ProbePackage {
+            using Program = AvailabilityProgram;
+        };
+
+        AvailabilityProgram* program;
+        ProbeLoaded* loaded;
+        ProbeMemory request_memory;
+    };
+
+    ScoreProbe instance{&program, &loaded, {}};
+    auto options                = engine_options();
+    options.generation_recovery = false;
+    ninfer::runtime::ConcurrentExecutor<ScoreProbe> executor(instance, ProbeDevice{}, options);
+    const auto submit = [&] {
+        auto prompt        = frontend.prepare(thinking_input());
+        const auto summary = prompt.summary();
+        ninfer::runtime::ResolvedRequestOptions request;
+        request.execution.requested_output_tokens = kOutputBudget;
+        return executor.submit(std::move(prompt), summary, 0, std::move(request),
+                               ninfer::OutputDelivery::TerminalOnly);
+    };
+    bool caller_error = false;
+    try {
+        std::vector<PreparedPrompt> prompts;
+        prompts.push_back(frontend.prepare(thinking_input()));
+        const std::array score_options{ninfer::ScoreOptions{}};
+        (void)executor.score_many(std::move(prompts), score_options,
+                                  ninfer::CancellationView([]() -> bool {
+                                      throw std::invalid_argument("caller cancellation callback");
+                                  }));
+    } catch (const std::invalid_argument&) { caller_error = executor.available(); }
+    const auto expect_fault = [fault](auto&& operation) {
+        try {
+            operation();
+        } catch (const std::invalid_argument& error) {
+            return fault == AvailabilityProgram::Fault::ScoreInvariant &&
+                   std::string_view(error.what()) == "scoring injected plan/transient mismatch";
+        } catch (const std::runtime_error& error) {
+            return fault == AvailabilityProgram::Fault::ScoreIo &&
+                   std::string_view(error.what()) == "scoring injected exhausted demand EIO";
+        }
+        return false;
+    };
+    auto score   = std::async(std::launch::async, [&] {
+        return expect_fault([&] {
+            std::vector<PreparedPrompt> prompts;
+            prompts.push_back(frontend.prepare(thinking_input()));
+            const std::array score_options{ninfer::ScoreOptions{}};
+            (void)executor.score_many(std::move(prompts), score_options, {});
+        });
+    });
+    int failures = check(caller_error, "score cancellation callback failed the Engine");
+    failures += check(program.wait_for_execution(), "scoring did not take execution ownership");
+    auto queued = submit();
+    program.release_execution();
+    failures += check(program.wait_for_shutdown() && !executor.available(),
+                      "scoring did not enter fatal cleanup or stop admission");
+    bool rejected = false;
+    try {
+        auto unexpected = submit();
+    } catch (const ninfer::RequestError& error) {
+        rejected = error.kind() == ninfer::RequestErrorKind::Unavailable;
+    }
+    program.release_shutdown();
+    failures +=
+        check(rejected && score.get() && expect_fault([&] { (void)queued.wait(nullptr, {}); }),
+              "fatal scoring fault did not reject admission and fail its queued peer");
+    return failures;
+}
 
 int run_executor_availability(Frontend& frontend) {
     int failures = 0;
@@ -5275,11 +5678,11 @@ int run_executor_availability(Frontend& frontend) {
         };
         failures += check(executor.available(), "idle executor was unavailable");
         auto first = submit();
-        failures += check(program.wait_for_prefill(), "availability prefill did not start");
+        failures += check(program.wait_for_execution(), "availability prefill did not start");
         std::optional<decltype(first)> queued;
         if (fault != Fault::StableDecodeAllocation) { queued.emplace(submit()); }
         failures += check(executor.available(), "busy executor was unavailable");
-        program.release_prefill();
+        program.release_execution();
         if (fault != Fault::RequestLocal) {
             failures += check(program.wait_for_shutdown(), "fatal worker did not clean up tiers");
             failures +=
@@ -5353,6 +5756,9 @@ int main(int argc, char** argv) {
             CacheCase::AdmitDiskRestoreThenCold,
         };
         int failures = run_integrity_failure(frontend);
+        failures += run_cancellation_boundaries(frontend);
+        failures += run_scoring_availability(frontend, AvailabilityProgram::Fault::ScoreIo) +
+                    run_scoring_availability(frontend, AvailabilityProgram::Fault::ScoreInvariant);
         failures += run_admission_credit_eviction(frontend);
         failures += run_chunked_continuation(frontend, false);
         failures += run_chunked_continuation(frontend, true);
@@ -5430,8 +5836,8 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        failures += run_retry_lifecycle<false>(frontend);
-        failures += run_retry_lifecycle<true>(frontend);
+        failures += run_retry_lifecycle(frontend, true);
+        failures += run_retry_lifecycle(frontend, false);
         failures += run_admission_defers_for_reclaim(frontend);
         failures += run_cache_maintenance_idle(frontend);
         failures += run_idle_deadline_retry(frontend);

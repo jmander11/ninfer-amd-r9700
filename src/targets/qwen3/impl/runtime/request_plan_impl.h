@@ -208,7 +208,8 @@ ProgramImplCore::plan_request_base(const PreparedPromptData& prompt,
                 throw std::invalid_argument("vision item consumer span exceeds prompt");
             }
             if (schedule::VisionContext::workspace_bytes(item, weights_profile) > work.capacity()) {
-                throw std::invalid_argument("vision item exceeds the Program workspace envelope");
+                throw RequestError(RequestErrorKind::MediaBudgetExceeded,
+                                   "vision item exceeds the Program workspace envelope");
             }
             cold_vision_uses.push_back(VisionUseSpan{begin, first, end});
             previous_end = end;

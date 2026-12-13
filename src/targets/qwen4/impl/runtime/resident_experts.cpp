@@ -4,7 +4,6 @@
 #include "core/host_memory.h"
 #include "targets/qwen4/impl/runtime/stream_safety.h"
 #include "core/startup_phase.h"
-#include "targets/qwen4_35b_a3b/impl/expert_placement_prior.h"
 
 #include <algorithm>
 #include <array>
@@ -22,10 +21,9 @@
 namespace ninfer::targets::qwen4 {
 namespace {
 
-constexpr std::size_t kUploadSlots = 3;
+constexpr std::size_t kUploadSlots   = 3;
 constexpr std::size_t kSlotAlignment = ops::kMoeRecordAlignment;
-constexpr std::size_t kTableBytes = kExpertRecordCount * sizeof(std::uint64_t);
-static_assert(qwen4_35b_a3b::kExpertRouteCounts.size() == kExpertRecordCount);
+constexpr std::size_t kTableBytes    = kExpertRecordCount * sizeof(std::uint64_t);
 
 void check_upload(hipError_t error, const char* operation) {
     if (error != hipSuccess) {
@@ -41,8 +39,10 @@ public:
     explicit UploadSlot(std::size_t bytes) : buffer_(bytes) {
         check_upload(hipEventCreateWithFlags(&done_, hipEventDisableTiming), "create H2D fence");
     }
+
     ~UploadSlot() { (void)hipEventDestroy(done_); }
-    UploadSlot(const UploadSlot&) = delete;
+
+    UploadSlot(const UploadSlot&)            = delete;
     UploadSlot& operator=(const UploadSlot&) = delete;
 
     [[nodiscard]] std::byte* borrow() {
@@ -58,7 +58,7 @@ public:
 private:
     PinnedHostBuffer buffer_;
     hipEvent_t done_ = nullptr;
-    bool pending_ = false;
+    bool pending_    = false;
 };
 
 void check_vram(std::size_t free, std::size_t reserved, std::size_t resident) {
@@ -95,29 +95,30 @@ void preflight_host(const ResidentExpertOptions& options, std::size_t tail_growt
                     std::size_t upload_bytes) {
     // ExpertRecordSource streams through four ordinary-RAM O_DIRECT read slots, each with
     // at most one extra alignment block. Include the simultaneously live pinned H2D slots.
-    constexpr auto read_bytes = 4 * (kExpertRecordsPerRead * kExpertRecordBytes +
-                                     artifact::Reader::direct_io_alignment);
+    constexpr auto read_bytes =
+        4 * (kExpertRecordsPerRead * kExpertRecordBytes + artifact::Reader::direct_io_alignment);
     constexpr auto allocation_padding = 1U << 20; // host slab alignment and bookkeeping
-    const auto pinned = tail_growth + upload_bytes;
+    const auto pinned                 = tail_growth + upload_bytes;
     require_host_memory(host_memory_budget(), options.future_host_bytes,
-                        kHostMemoryHeadroomBytes + pinned + read_bytes + kTableBytes + allocation_padding,
+                        kHostMemoryHeadroomBytes + pinned + read_bytes + kTableBytes +
+                            allocation_padding,
                         "Qwen4 expert tail, record staging and resident host tiers");
     const auto gtt = available_pinned_host_memory();
     if (pinned > gtt || options.future_pinned_bytes > gtt - pinned)
-        throw std::runtime_error("Qwen4 expert tail, upload staging and pinned tiers exceed GTT budget");
+        throw std::runtime_error(
+            "Qwen4 expert tail, upload staging and pinned tiers exceed GTT budget");
 }
 
 ResidentExpertPlan plan_from_budget(std::size_t budget, ExpertTailPolicy policy,
-                                    std::span<const std::uint32_t> prior = {}) {
-    if (prior.empty()) { prior = qwen4_35b_a3b::kExpertRouteCounts; }
+                                    std::span<const std::uint32_t> prior) {
     if (prior.size() != kExpertRecordCount) {
         throw std::invalid_argument("Qwen4 expert placement prior must rank every record");
     }
     const auto resident_count = std::min(budget / kExpertRecordBytes, kExpertRecordCount);
-    const auto tail_count = kExpertRecordCount - resident_count;
-    ResidentExpertPlan plan{.tail = {},
+    const auto tail_count     = kExpertRecordCount - resident_count;
+    ResidentExpertPlan plan{.tail           = {},
                             .resident_bytes = resident_count * kExpertRecordBytes,
-                            .tail_bytes = tail_count * kExpertRecordBytes};
+                            .tail_bytes     = tail_count * kExpertRecordBytes};
     if (tail_count == 0) { return plan; }
     if (policy == ExpertTailPolicy::RequireAllResident) {
         throw std::runtime_error("Qwen4 expert placement requires the full routed bank in VRAM");
@@ -141,9 +142,10 @@ ResidentExpertPlan plan_resident_experts(std::size_t free_vram_bytes,
         throw std::invalid_argument("Qwen4 expert placement cannot combine a diagnostic cap and "
                                     "an explicit Program budget");
     }
-    check_vram(free_vram_bytes, options.reserved_vram_bytes, options.program_budget_bytes.value_or(0));
+    check_vram(free_vram_bytes, options.reserved_vram_bytes,
+               options.program_budget_bytes.value_or(0));
     const auto available = free_vram_bytes - options.reserved_vram_bytes;
-    const auto budget = options.program_budget_bytes.value_or(
+    const auto budget    = options.program_budget_bytes.value_or(
         std::min(available, options.diagnostic_cap_bytes.value_or(kExpertBankBytes)));
     return plan_from_budget(budget, options.policy, prior);
 }
@@ -163,10 +165,11 @@ Tensor ResidentExperts::layer_table(std::int32_t layer) const {
 
 ResidentExpertPlan ResidentExperts::place(const ExpertRecordSource& source,
                                           const ResidentExpertOptions& options,
+                                          std::span<const std::uint32_t> prior,
                                           const artifact::LoadProgress* progress) {
     if (state_ != State::Empty) {
         throw std::logic_error(state_ == State::Placing ? "Qwen4 expert placement is in progress"
-                                                       : "Qwen4 experts are already placed");
+                                                        : "Qwen4 experts are already placed");
     }
     if (source.record_count() != kExpertRecordCount) {
         throw std::invalid_argument("Qwen4 expert placement requires the full record bank");
@@ -176,7 +179,7 @@ ResidentExpertPlan ResidentExperts::place(const ExpertRecordSource& source,
     try {
         const StartupPhase phase("expert-record-pass");
         notify_progress(progress, 0);
-        plan = place_records(source, options, progress);
+        plan = place_records(source, options, prior, progress);
     } catch (...) {
         state_ = State::Empty;
         throw;
@@ -193,20 +196,22 @@ ResidentExpertPlan ResidentExperts::place(const ExpertRecordSource& source,
 
 ResidentExpertPlan ResidentExperts::place_records(const ExpertRecordSource& source,
                                                   const ResidentExpertOptions& options,
+                                                  std::span<const std::uint32_t> prior,
                                                   const artifact::LoadProgress* progress) {
-    auto plan = plan_resident_experts(device_.available_vram(), options);
+    auto plan          = plan_resident_experts(device_.available_vram(), options, prior);
     const auto reserve = options.reserved_vram_bytes;
-    const bool can_grow_tail = options.policy == ExpertTailPolicy::AllowMappedTail &&
-                               !options.program_budget_bytes;
+    const bool can_grow_tail =
+        options.policy == ExpertTailPolicy::AllowMappedTail && !options.program_budget_bytes;
     MappedExpertTail tail;
     std::array<std::optional<UploadSlot>, kUploadSlots> staging;
-    const auto slot_bytes = std::min(plan.resident_bytes, kExpertRecordsPerRead * kExpertRecordBytes);
+    const auto slot_bytes =
+        std::min(plan.resident_bytes, kExpertRecordsPerRead * kExpertRecordBytes);
     preflight_host(options, plan.tail_bytes, kUploadSlots * slot_bytes);
     if (slot_bytes != 0) {
         for (auto& slot : staging) { slot.emplace(slot_bytes); }
     }
     const auto reduce_resident = [&](std::size_t budget) {
-        plan = plan_from_budget(budget, options.policy);
+        plan = plan_from_budget(budget, options.policy, prior);
         if (plan.resident_bytes == 0) {
             for (auto& slot : staging) { slot.reset(); }
         }
@@ -219,7 +224,8 @@ ResidentExpertPlan ResidentExperts::place_records(const ExpertRecordSource& sour
         const auto count = plan.tail.count();
         if (count > tail.records()) {
             // Round the incremental check up to include the partial chunk being replaced.
-            const auto growth = count - tail.records() + tail.records() % kMappedExpertRecordsPerChunk;
+            const auto growth =
+                count - tail.records() + tail.records() % kMappedExpertRecordsPerChunk;
             preflight_host(options, growth * kExpertRecordBytes, 0);
             tail.grow_to(count);
         }
@@ -232,9 +238,7 @@ ResidentExpertPlan ResidentExperts::place_records(const ExpertRecordSource& sour
         check_vram(free, reserve, options.program_budget_bytes.value_or(plan.resident_bytes));
         auto slab = try_resident_slab(plan.resident_bytes);
         if (!slab) {
-            if (!can_grow_tail) {
-                check_upload(hipErrorOutOfMemory, "allocate planned VRAM slab");
-            }
+            if (!can_grow_tail) { check_upload(hipErrorOutOfMemory, "allocate planned VRAM slab"); }
             // The allocator may reject a near-limit request despite the free-byte estimate.
             reduce_resident(plan.resident_bytes - kExpertRecordBytes);
             continue;
@@ -272,15 +276,15 @@ ResidentExpertPlan ResidentExperts::place_records(const ExpertRecordSource& sour
     const auto stream = device_.load_stream;
     std::vector<std::uint64_t> addresses(kExpertRecordCount);
     std::size_t resident_bytes = 0;
-    std::size_t tail_rank = 0;
-    std::size_t next_staging = 0;
-    bool work_pending = false;
+    std::size_t tail_rank      = 0;
+    std::size_t next_staging   = 0;
+    bool work_pending          = false;
     try {
         source.stream([&](std::size_t first, std::span<const std::byte> records) {
-            auto& staging_slot = staging[next_staging];
-            std::byte* pinned = nullptr;
+            auto& staging_slot      = staging[next_staging];
+            std::byte* pinned       = nullptr;
             const std::size_t count = records.size() / kExpertRecordBytes;
-            const auto chunk_begin = resident_bytes;
+            const auto chunk_begin  = resident_bytes;
             for (std::size_t i = 0; i < count;) {
                 const auto index = first + i;
                 if (plan.tail[index]) {
@@ -291,7 +295,7 @@ ResidentExpertPlan ResidentExperts::place_records(const ExpertRecordSource& sour
                     ++i;
                     continue;
                 }
-                const auto start = i;
+                const auto start      = i;
                 const auto run_offset = resident_bytes;
                 do {
                     addresses[first + i] = reinterpret_cast<std::uint64_t>(slots + resident_bytes);
@@ -320,8 +324,9 @@ ResidentExpertPlan ResidentExperts::place_records(const ExpertRecordSource& sour
             throw artifact::ArtifactError("routed-expert pass did not cover the placement");
         }
         work_pending = true;
-        check_upload(hipMemcpyAsync(table_.p, addresses.data(), kTableBytes, hipMemcpyHostToDevice,
-                                    stream), "upload address table");
+        check_upload(
+            hipMemcpyAsync(table_.p, addresses.data(), kTableBytes, hipMemcpyHostToDevice, stream),
+            "upload address table");
         check_upload(hipStreamSynchronize(stream), "complete record and table uploads");
     } catch (...) {
         // Includes failures enqueueing an event or throwing from load progress with DMA pending.
@@ -329,7 +334,7 @@ ResidentExpertPlan ResidentExperts::place_records(const ExpertRecordSource& sour
         throw;
     }
     resident_ = std::move(resident);
-    tail_ = std::move(tail);
+    tail_     = std::move(tail);
     return plan;
 }
 

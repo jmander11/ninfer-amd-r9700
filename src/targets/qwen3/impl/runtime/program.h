@@ -769,6 +769,7 @@ private:
                                 ScoreResult& result);
     void accumulate_decode_nll(const Tensor& logits, TokenId target, ScoreResult& result,
                                DeviceArena& score_workspace);
+    void fund_score_lane(const RequestPlan& plan);
     void run_prefill_score(PreparedPromptData&& prompt, RequestPlan&& plan,
                            runtime::TransientRegion transient, std::span<const TokenId> ids,
                            std::uint32_t skip, ScoreResult& result);

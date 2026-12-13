@@ -102,12 +102,13 @@ set_target_properties(ninfer_qwen4_engine_real_test PROPERTIES LINKER_LANGUAGE H
   HIP_ARCHITECTURES gfx1201)
 target_link_libraries(ninfer_qwen4_engine_real_test PRIVATE ninfer_engine)
 target_link_options(ninfer_qwen4_engine_real_test PRIVATE
-    "LINKER:--wrap=hipMemcpyAsync" "LINKER:--wrap=hipGraphLaunch" "LINKER:--wrap=pread")
+    "LINKER:--wrap=hipMemcpyAsync" "LINKER:--wrap=hipGraphLaunch"
+    "LINKER:--wrap=hipGraphUpload" "LINKER:--wrap=hipStreamSynchronize" "LINKER:--wrap=pread")
 
 # Explicit artifact/table paths are supplied by the caller, as for the real binding test.
 foreach(mode IN ITEMS program-parity reuse-parity verify-parity resident-tail automatic-pool
-    dflash-program dflash-engine dflash-acceptance dflash-retained dflash-ram-tiers
-    dflash-disk-tiers dflash-live-tiers cancel-reuse)
+    dflash-program dflash-engine dflash-demand-io score-demand-io dflash-acceptance dflash-retained
+    dflash-ram-tiers dflash-disk-tiers dflash-disk-overlap dflash-live-tiers cancel-reuse)
   foreach(codec IN ITEMS nvfp4 tq-k4-v3)
     set(test ninfer_qwen4_${mode}_${codec}_real_test)
     add_test(NAME ${test} COMMAND ninfer_qwen4_engine_real_test --${mode} ${codec})
@@ -241,11 +242,14 @@ ninfer_add_r9700_test(ninfer_frontend_test
   SOURCES targets/qwen3/test_frontend.cpp
   LIBRARIES ninfer_engine)
 target_compile_definitions(ninfer_frontend_test PRIVATE NINFER_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
-set(NINFER_QWEN4_FRONTEND_DIR "${PROJECT_SOURCE_DIR}/profiles/qwen4/s9a-artifact-frontend"
-    CACHE PATH "Qwen4 frontend resources extracted from the converted .ninfer artifact")
-add_test(NAME ninfer_qwen4_frontend_qual COMMAND ninfer_frontend_test --qwen4)
-set_tests_properties(ninfer_qwen4_frontend_qual PROPERTIES LABELS "host"
-    ENVIRONMENT "NINFER_QWEN4_FRONTEND_DIR=${NINFER_QWEN4_FRONTEND_DIR};NINFER_VERIFY_HOST_ENCODE=1;HIP_VISIBLE_DEVICES=;ROCR_VISIBLE_DEVICES=")
+add_test(NAME ninfer_qwen4_frontend_render_test COMMAND ninfer_frontend_test --qwen4-render)
+set_tests_properties(ninfer_qwen4_frontend_render_test PROPERTIES LABELS "host")
+set(NINFER_QWEN4_FRONTEND_DIR "" CACHE PATH "Qwen4 frontend resources extracted from the converted .ninfer artifact")
+if(NINFER_QWEN4_FRONTEND_DIR)
+  add_test(NAME ninfer_qwen4_frontend_qual COMMAND ninfer_frontend_test --qwen4)
+  set_tests_properties(ninfer_qwen4_frontend_qual PROPERTIES LABELS "host"
+      ENVIRONMENT "NINFER_QWEN4_FRONTEND_DIR=${NINFER_QWEN4_FRONTEND_DIR};NINFER_VERIFY_HOST_ENCODE=1;HIP_VISIBLE_DEVICES=;ROCR_VISIBLE_DEVICES=")
+endif()
 ninfer_add_r9700_test(ninfer_qwen3_adaptive_draft_test
   SOURCES targets/qwen3/test_adaptive_draft.cpp)
 ninfer_add_r9700_test(ninfer_qwen3_runtime_mechanisms_test
@@ -397,6 +401,8 @@ target_link_libraries(ninfer_r9700_qwen4_hyper_connection_qual PRIVATE ninfer_r9
 # The registry probe is declared with the core qualifiers and becomes a linked observable test
 # only when the public Engine target is available.
 target_link_libraries(ninfer_r9700_registry_qual PRIVATE ninfer_engine)
+add_test(NAME ninfer_r9700_registry_qual COMMAND ninfer_r9700_registry_qual)
+set_tests_properties(ninfer_r9700_registry_qual PROPERTIES LABELS "host")
 
 set(ninfer_r9700_valid_sparse_artifact
   ${CMAKE_CURRENT_BINARY_DIR}/r9700-candidate-valid.ninfer)
@@ -509,7 +515,6 @@ set(ninfer_r9700_qualifiers
   ninfer_r9700_core_qual
   ninfer_r9700_artifact_qual
   ninfer_r9700_kv_capacity_qual
-  ninfer_r9700_registry_qual
   ninfer_r9700_instruction_qual
   ninfer_r9700_kv_qual
   ninfer_r9700_qwen4_qsa_append_qual
@@ -586,6 +591,17 @@ ninfer_add_r9700_test(ninfer_r9700_engine_logprobs_real_test
   LIBRARIES ninfer_engine)
 set_tests_properties(ninfer_r9700_engine_logprobs_real_test PROPERTIES
   LABELS "r9700;real" SKIP_RETURN_CODE 77 TIMEOUT 600 RESOURCE_LOCK r9700_device)
+target_link_options(ninfer_r9700_engine_logprobs_real_test PRIVATE
+  "LINKER:--wrap=hipGraphUpload" "LINKER:--wrap=hipStreamSynchronize"
+  "LINKER:--wrap=hipGraphExecDestroy" "LINKER:--wrap=hipGraphLaunch")
+foreach(codec IN ITEMS nvfp4 fp8-int4 tq-k4-v3)
+  set(upload_test ninfer_r9700_graph_upload_failure_${codec}_real_test)
+  set(score_test ninfer_r9700_score_reclaim_${codec}_real_test)
+  add_test(NAME ${upload_test} COMMAND ninfer_r9700_engine_logprobs_real_test --upload-failure ${codec})
+  add_test(NAME ${score_test} COMMAND ninfer_r9700_engine_logprobs_real_test --score-reclaim ${codec})
+  set_tests_properties(${upload_test} ${score_test} PROPERTIES LABELS "r9700;real"
+    SKIP_RETURN_CODE 77 TIMEOUT 360 RESOURCE_LOCK r9700_device)
+endforeach()
 
 ninfer_add_r9700_test(ninfer_r9700_output_constraint_real_test
   SOURCES targets/qwen3_8_27b/test_output_constraint_real.cpp

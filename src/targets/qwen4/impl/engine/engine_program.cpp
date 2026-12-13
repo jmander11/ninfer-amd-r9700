@@ -145,15 +145,16 @@ struct EngineProgram::Impl {
     };
 
     Impl(DeviceContext& context, const ModelView& model, const ExpertRecordSource& experts,
-         const NgramHashConstants& hash, const std::filesystem::path& table, ProgramOptions opts,
-         std::size_t dense_bytes, const artifact::LoadProgress* progress,
-         DiskArtifactIdentity identity)
+         std::span<const std::uint32_t> expert_prior, const NgramHashConstants& hash,
+         const std::filesystem::path& table, ProgramOptions opts, std::size_t dense_bytes,
+         const artifact::LoadProgress* progress, DiskArtifactIdentity identity)
         : device(context), options(opts), dense_device_bytes(dense_bytes),
           free_after_dense(context.available_vram()), layout(opts.lanes), backing(layout.bytes),
           host_input(sizeof(SampleInput)), host_output(sizeof(SampleOutput)),
           host_masks(sizeof(std::uint32_t) * kWords * opts.lanes),
           workspace(layout.workspace.bind(storage())),
-          program(context, model, experts, hash, table, sampler_already_allocated(opts), progress),
+          program(context, model, experts, expert_prior, hash, table,
+                  sampler_already_allocated(opts), progress),
           idle(opts.idle_timeout) {
         if (!opts.speculation_log.empty()) {
             numeric.emplace(opts.speculation_log, opts.draft_tokens.value_or(0),
@@ -525,12 +526,13 @@ struct EngineProgram::Impl {
 };
 
 EngineProgram::EngineProgram(DeviceContext& device, const ModelView& model,
-                             const ExpertRecordSource& experts, const NgramHashConstants& hash,
-                             const std::filesystem::path& table, ProgramOptions opts,
-                             std::size_t dense_device_bytes, const artifact::LoadProgress* progress,
-                             DiskArtifactIdentity identity)
-    : impl_(std::make_unique<Impl>(device, model, experts, hash, table, opts, dense_device_bytes,
-                                   progress, std::move(identity))) {}
+                             const ExpertRecordSource& experts,
+                             std::span<const std::uint32_t> expert_prior,
+                             const NgramHashConstants& hash, const std::filesystem::path& table,
+                             ProgramOptions opts, std::size_t dense_device_bytes,
+                             const artifact::LoadProgress* progress, DiskArtifactIdentity identity)
+    : impl_(std::make_unique<Impl>(device, model, experts, expert_prior, hash, table, opts,
+                                   dense_device_bytes, progress, std::move(identity))) {}
 
 EngineProgram::~EngineProgram() = default;
 
@@ -875,25 +877,31 @@ BatchedGeneratedRound EngineProgram::decode_batch(std::span<const std::uint32_t>
                                    entry.output,
                                    entry.execution.token_logprobs};
         }
-        const auto timing = kv_ram_copies_ready() ? AdaptiveTimingSample::Clean
-                                                  : AdaptiveTimingSample::KvCopyOverlap;
+        const bool measure  = self.options.adaptive_draft || self.numeric.has_value();
+        const bool ram_idle = !measure || kv_ram_copies_ready();
+        const auto disk_epoch =
+            measure && self.disk ? self.disk->idle_gpu_copy_epoch() : std::nullopt;
         if (self.numeric) {
-            self.spec_timing               = {};
-            self.spec_timing.timing_sample = timing;
+            self.spec_timing = {};
             for (auto lane : members) {
                 self.spec_timing.max_context = std::max(
                     self.spec_timing.max_context, self.program.position(static_cast<int>(lane)));
             }
         }
         self.pending_spec =
-            self.program.speculate(std::span(self.spec_rows).first(members.size()), timing,
+            self.program.speculate(std::span(self.spec_rows).first(members.size()),
                                    self.numeric ? &self.spec_timing.candidates : nullptr);
-        const auto& packet   = *self.pending_spec;
-        round.tokens         = packet.tokens;
-        round.logprobs       = packet.logprobs;
-        round.row_counts     = packet.counts;
-        round.row_errors     = packet.errors;
-        round.row_stride     = static_cast<std::uint32_t>(packet.width);
+        const bool disk_idle = !measure || !self.disk ||
+                               (disk_epoch && self.disk->gpu_copy_epoch_unchanged(*disk_epoch));
+        self.spec_timing.timing_sample = ram_idle && disk_idle
+                                             ? AdaptiveTimingSample::Clean
+                                             : AdaptiveTimingSample::KvCopyOverlap;
+        const auto& packet             = *self.pending_spec;
+        round.tokens                   = packet.tokens;
+        round.logprobs                 = packet.logprobs;
+        round.row_counts               = packet.counts;
+        round.row_errors               = packet.errors;
+        round.row_stride               = static_cast<std::uint32_t>(packet.width);
         const double seconds = std::chrono::duration<double>(Clock::now() - started).count();
         if (self.numeric) self.spec_timing.host_decode_ms = seconds * 1000;
         for (auto lane : members) {
@@ -1019,7 +1027,7 @@ void EngineProgram::Impl::resolve_speculation(std::span<const std::uint32_t> mem
             (*log_rows)[row].prior = program.draft_evidence(members[row]);
         }
     }
-    program.resolve_speculation(accepted);
+    program.resolve_speculation(accepted, spec_timing.timing_sample);
     for (std::size_t row = 0; row < members.size(); ++row) {
         const auto lane  = members[row];
         auto& entry      = lanes[lane];
@@ -1557,15 +1565,11 @@ SpeculativeStats EngineProgram::speculative_stats_lane(std::uint32_t lane) const
     return impl_->lanes.at(lane).speculative;
 }
 
-void EngineProgram::validate_score_options(const ScoreOptions& options) {
-    if (options.schedule != ScoreSchedule::Prefill) {
-        throw std::invalid_argument("Qwen4 supports only the prefill scoring schedule");
-    }
-}
-
 ScoreResult EngineProgram::score(qwen3::PreparedPrompt&& prompt, RequestPlan&& plan,
                                  TransientRegion, const ScoreOptions& options) {
-    validate_score_options(options);
+    if (options.schedule != ScoreSchedule::Prefill) {
+        throw std::logic_error("invalid execution schedule for Qwen4 scoring");
+    }
     auto& self         = *impl_;
     auto data          = qwen3::PreparedPromptAccess::take(std::move(prompt));
     const auto n       = plan.summary().prompt_tokens;

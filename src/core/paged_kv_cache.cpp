@@ -2,6 +2,7 @@
 
 #include "core/capacity_exhausted.h"
 #include "core/device.h"
+#include "core/runtime_hip_error.h"
 
 #include <algorithm>
 #include <cstring>
@@ -192,7 +193,8 @@ std::uint32_t PagedKVPool::free_pages() const noexcept {
 bool PagedKVPool::pages_free(std::uint32_t first, std::uint32_t count) const noexcept {
     if (first > page_group_count() || count > page_group_count() - first) return false;
     if (!count) return true;
-    const auto it = std::lower_bound(free_page_ids_.begin(), free_page_ids_.end(), static_cast<std::int32_t>(first));
+    const auto it = std::lower_bound(free_page_ids_.begin(), free_page_ids_.end(),
+                                     static_cast<std::int32_t>(first));
     return free_page_ids_.end() - it >= count && *it == static_cast<std::int32_t>(first) &&
            it[count - 1] == static_cast<std::int32_t>(first + count - 1);
 }
@@ -833,14 +835,17 @@ void pack_paged_kv_logical_page_to_host(const PagedKVAllocation& allocation,
         const std::size_t bpp = plane_page_bytes(plane, order);
         auto* base            = static_cast<unsigned char*>(plane.data);
         if (order == PagedKVPlaneOrder::PageMajor) {
-            HIP_CHECK(hipMemcpyAsync(out, base + static_cast<std::int64_t>(page_id) * plane.nb[3],
-                                     bpp, hipMemcpyDeviceToHost, stream));
+            check_hip(hipMemcpyAsync(out, base + static_cast<std::int64_t>(page_id) * plane.nb[3],
+                                     bpp, hipMemcpyDeviceToHost, stream),
+                      "copy KV page to host");
         } else {
-            HIP_CHECK(hipMemcpy2DAsync(
-                out, static_cast<std::size_t>(plane.nb[2]),
-                base + static_cast<std::int64_t>(page_id) * plane.nb[2],
-                static_cast<std::size_t>(plane.nb[3]), static_cast<std::size_t>(plane.nb[2]),
-                static_cast<std::size_t>(plane.ne[3]), hipMemcpyDeviceToHost, stream));
+            check_hip(hipMemcpy2DAsync(out, static_cast<std::size_t>(plane.nb[2]),
+                                       base + static_cast<std::int64_t>(page_id) * plane.nb[2],
+                                       static_cast<std::size_t>(plane.nb[3]),
+                                       static_cast<std::size_t>(plane.nb[2]),
+                                       static_cast<std::size_t>(plane.ne[3]), hipMemcpyDeviceToHost,
+                                       stream),
+                      "copy KV page planes to host");
         }
         out += bpp;
     }

@@ -1,6 +1,7 @@
 #include "core/decode_graph.h"
 #include "ninfer/ops/moe_experts.h"
 #include "targets/qwen4/impl/runtime/resident_experts.h"
+#include "targets/qwen4_35b_a3b/impl/expert_placement_prior.h"
 #include "targets/qwen4_35b_a3b/impl/load/binder.h"
 
 #include <algorithm>
@@ -16,19 +17,19 @@
 #include <thread>
 #include <unordered_set>
 
-namespace q = ninfer::targets::qwen4;
+namespace q    = ninfer::targets::qwen4;
 namespace leaf = ninfer::targets::qwen4_35b_a3b;
-namespace ops = ninfer::ops;
+namespace ops  = ninfer::ops;
 using namespace ninfer;
 
 namespace {
 
-constexpr std::size_t kForcedTail = q::kMappedExpertRecordsPerChunk + 16;
+constexpr std::size_t kForcedTail    = q::kMappedExpertRecordsPerChunk + 16;
 constexpr std::size_t kReadbackBatch = 32;
-constexpr std::size_t kReserve = 512U << 20;
-constexpr double kGiB = 1ULL << 30;
-constexpr int kThreads = 256;
-constexpr auto kRecordVectors = q::kExpertRecordBytes / sizeof(uint4);
+constexpr std::size_t kReserve       = 512U << 20;
+constexpr double kGiB                = 1ULL << 30;
+constexpr int kThreads               = 256;
+constexpr auto kRecordVectors        = q::kExpertRecordBytes / sizeof(uint4);
 static_assert(kRecordVectors % kThreads == 0);
 
 void expect(bool ok, const char* message) {
@@ -38,7 +39,7 @@ void expect(bool ok, const char* message) {
 // Read through the actual device address, even if HIP can access that address from the CPU.
 __global__ void read_records(const std::uint64_t* addresses, std::size_t first, uint4* output) {
     const auto* record = reinterpret_cast<const uint4*>(addresses[first + blockIdx.y]);
-    const auto i = blockIdx.x * blockDim.x + threadIdx.x;
+    const auto i       = blockIdx.x * blockDim.x + threadIdx.x;
     output[blockIdx.y * kRecordVectors + i] = record[i];
 }
 
@@ -66,8 +67,8 @@ void check_release(const char* mode, const DeviceContext& device, Memory baselin
     // amdgpu can defer freeing physical allocations. Allow for persistent HIP runtime overhead,
     // but distinguish it from the routed slab and the multi-chunk mapped tail.
     constexpr std::size_t slack = 64U << 20;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    auto current = memory(device);
+    const auto deadline         = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    auto current                = memory(device);
     while (current.vram_free + slack < baseline.vram_free ||
            current.gtt_free + slack < baseline.gtt_free) {
         if (std::chrono::steady_clock::now() >= deadline) { break; }
@@ -91,17 +92,22 @@ Route choose_route(const q::ResidentExpertPlan& plan) {
         const auto first = static_cast<std::size_t>(route.layer) * q::kMoeExperts;
         std::size_t cold = 0;
         for (int e = 0; e < q::kMoeExperts; ++e) { cold += plan.tail[first + e] ? 1 : 0; }
-        if (cold >= route.experts.size() / 2 &&
-            q::kMoeExperts - cold >= route.experts.size() / 2) { break; }
+        if (cold >= route.experts.size() / 2 && q::kMoeExperts - cold >= route.experts.size() / 2) {
+            break;
+        }
     }
     expect(route.layer < q::kLayers, "test placement needs a mixed route");
-    const auto first = static_cast<std::size_t>(route.layer) * q::kMoeExperts;
+    const auto first     = static_cast<std::size_t>(route.layer) * q::kMoeExperts;
     std::size_t selected = 0;
     for (int expert = 0; expert < q::kMoeExperts && selected < route.experts.size() / 2; ++expert) {
-        if (plan.tail[first + static_cast<std::size_t>(expert)]) { route.experts[selected++] = expert; }
+        if (plan.tail[first + static_cast<std::size_t>(expert)]) {
+            route.experts[selected++] = expert;
+        }
     }
     for (int expert = 0; expert < q::kMoeExperts && selected < route.experts.size(); ++expert) {
-        if (!plan.tail[first + static_cast<std::size_t>(expert)]) { route.experts[selected++] = expert; }
+        if (!plan.tail[first + static_cast<std::size_t>(expert)]) {
+            route.experts[selected++] = expert;
+        }
     }
     expect(selected == route.experts.size(), "test needs a mixed route");
     return route;
@@ -111,16 +117,16 @@ void check_bytes(const q::ResidentExperts& placement, const q::ResidentExpertPla
                  const artifact::Reader& oracle, const leaf::LoadedModel& model,
                  const DeviceContext& device) {
     const auto records = oracle.payload("text/routed_experts/records").data;
-    const auto scales = oracle.payload("text/routed_experts/matrix_scales").data;
-    const auto table = placement.layer_table(0);
+    const auto scales  = oracle.payload("text/routed_experts/matrix_scales").data;
+    const auto table   = placement.layer_table(0);
     std::unordered_set<void*> mapped_chunks;
     std::size_t tail_records = 0;
-    std::uint64_t next_vram = 0;
+    std::uint64_t next_vram  = 0;
     for (int layer = 0; layer < q::kLayers; ++layer) {
         const auto first = static_cast<std::size_t>(layer) * q::kMoeExperts;
         std::array<std::uint64_t, q::kMoeExperts> addresses;
-        HIP_CHECK(hipMemcpy(addresses.data(), placement.layer_table(layer).data,
-                            sizeof(addresses), hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(addresses.data(), placement.layer_table(layer).data, sizeof(addresses),
+                            hipMemcpyDeviceToHost));
         std::array<float, q::kMoeExperts * 3> scales_read;
         const auto bank = model.view().layers[static_cast<std::size_t>(layer)].experts;
         HIP_CHECK(hipMemcpy(scales_read.data(), bank.matrix_scales.data, sizeof(scales_read),
@@ -140,10 +146,11 @@ void check_bytes(const q::ResidentExperts& placement, const q::ResidentExpertPla
             expect(!attr.isManaged && attr.device == device.device && attr.devicePointer == ptr &&
                        (host || attr.type == hipMemoryTypeDevice),
                    "expert address lacks VRAM or mapped-host backing");
-            expect(host == plan.tail[first + e], "actual expert backing differs from cold-tail plan");
+            expect(host == plan.tail[first + e],
+                   "actual expert backing differs from cold-tail plan");
             if (host) {
                 ++tail_records;
-                void* base = nullptr;
+                void* base        = nullptr;
                 std::size_t bytes = 0;
                 HIP_CHECK(hipMemGetAddressRange(&base, &bytes, ptr));
                 const auto offset = address - reinterpret_cast<std::uint64_t>(base);
@@ -162,8 +169,8 @@ void check_bytes(const q::ResidentExperts& placement, const q::ResidentExpertPla
         }
     }
     expect(tail_records == plan.tail.count(), "unexpected number of mapped-host records");
-    const auto expected_chunks = (tail_records + q::kMappedExpertRecordsPerChunk - 1) /
-                                 q::kMappedExpertRecordsPerChunk;
+    const auto expected_chunks =
+        (tail_records + q::kMappedExpertRecordsPerChunk - 1) / q::kMappedExpertRecordsPerChunk;
     expect(mapped_chunks.size() == expected_chunks && (tail_records == 0 || expected_chunks > 1),
            "forced tail must span multiple actual mapped allocations");
 
@@ -183,7 +190,9 @@ void check_bytes(const q::ResidentExperts& placement, const q::ResidentExpertPla
         if (std::memcmp(actual, expected.data(), bytes) != 0) {
             std::size_t i = 0;
             for (; i < bytes; i += q::kExpertRecordBytes) {
-                if (std::memcmp(actual + i, expected.data() + i, q::kExpertRecordBytes) != 0) { break; }
+                if (std::memcmp(actual + i, expected.data() + i, q::kExpertRecordBytes) != 0) {
+                    break;
+                }
             }
             throw std::runtime_error("device record " +
                                      std::to_string(first + i / q::kExpertRecordBytes) +
@@ -211,25 +220,26 @@ Output replay_mixed_route(const DeviceContext& device, DecodeGraphExecutable& gr
 
 constexpr q::ResidentExpertOptions kAllResident{.reserved_vram_bytes = kReserve};
 constexpr q::ResidentExpertOptions kMixed{
-    .reserved_vram_bytes = kReserve,
-    .policy = q::ExpertTailPolicy::AllowMappedTail,
+    .reserved_vram_bytes  = kReserve,
+    .policy               = q::ExpertTailPolicy::AllowMappedTail,
     .diagnostic_cap_bytes = q::kExpertBankBytes - kForcedTail * q::kExpertRecordBytes};
 
 void interrupt_placement(q::ResidentExperts& placement, const q::ExpertRecordSource& source) {
     struct ProgressInterrupted {};
-    const auto progress = artifact::LoadProgress{.callback = [&](std::string_view, std::uint64_t done,
-                                                               std::uint64_t) {
-        if (done == 0) {
-            try {
-                placement.place(source, kAllResident);
-            } catch (const std::logic_error&) { return; }
-            throw std::runtime_error("progress callback could reenter placement");
-        }
-        // Fail with the first upload potentially in flight; the same owner must accept a retry.
-        throw ProgressInterrupted{};
-    }};
+
+    const auto progress = artifact::LoadProgress{
+        .callback = [&](std::string_view, std::uint64_t done, std::uint64_t) {
+            if (done == 0) {
+                try {
+                    placement.place(source, kAllResident, leaf::kExpertRouteCounts);
+                } catch (const std::logic_error&) { return; }
+                throw std::runtime_error("progress callback could reenter placement");
+            }
+            // Fail with the first upload potentially in flight; the same owner must accept a retry.
+            throw ProgressInterrupted{};
+        }};
     try {
-        placement.place(source, kAllResident, &progress);
+        placement.place(source, kAllResident, leaf::kExpertRouteCounts, &progress);
     } catch (const ProgressInterrupted&) { return; }
     throw std::runtime_error("progress callback could not interrupt an in-flight placement");
 }
@@ -238,7 +248,7 @@ Output run_placement(DeviceContext& device, const leaf::LoadedModel& model,
                      const artifact::Reader& oracle, const Route& route, bool forced_tail) {
     const char* mode = forced_tail ? "multi-chunk-tail" : "all-resident";
     q::ResidentExperts placement(device);
-    auto bank = model.view().layers[static_cast<std::size_t>(route.layer)].experts;
+    auto bank         = model.view().layers[static_cast<std::size_t>(route.layer)].experts;
     bank.expert_table = placement.layer_table(route.layer);
     Output x;
     for (std::size_t i = 0; i < x.size(); ++i) {
@@ -277,16 +287,18 @@ Output run_placement(DeviceContext& device, const leaf::LoadedModel& model,
         interrupt_placement(placement, source);
         check_release("interrupted placement released", device, before_interruption);
     }
-    const auto before = memory(device);
-    std::size_t last = 0;
-    const auto progress = artifact::LoadProgress{.callback = [&](std::string_view phase,
-                                                               std::uint64_t done,
-                                                               std::uint64_t total) {
-        expect(phase == "experts" && total == q::kExpertBankBytes && done >= last && done <= total,
-               "bad expert load progress");
-        last = done;
-        if (forced_tail && done == total) { throw std::runtime_error("completion observer failed"); }
-    }};
+    const auto before   = memory(device);
+    std::size_t last    = 0;
+    const auto progress = artifact::LoadProgress{
+        .callback = [&](std::string_view phase, std::uint64_t done, std::uint64_t total) {
+            expect(phase == "experts" && total == q::kExpertBankBytes && done >= last &&
+                       done <= total,
+                   "bad expert load progress");
+            last = done;
+            if (forced_tail && done == total) {
+                throw std::runtime_error("completion observer failed");
+            }
+        }};
     auto options = forced_tail ? kMixed : kAllResident;
     if (forced_tail) {
         // Make the requested cap an exact fit before allocations. On this route, any measured
@@ -296,7 +308,7 @@ Output run_placement(DeviceContext& device, const leaf::LoadedModel& model,
         options.reserved_vram_bytes = before.vram_free - *options.diagnostic_cap_bytes;
     }
     const auto start = std::chrono::steady_clock::now();
-    const auto plan = placement.place(source, options, &progress);
+    const auto plan  = placement.place(source, options, leaf::kExpertRouteCounts, &progress);
     const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
     expect(last == q::kExpertBankBytes, "expert progress did not complete");
     expect(forced_tail ? plan.tail.count() >= kForcedTail : plan.tail.none(),
@@ -305,15 +317,15 @@ Output run_placement(DeviceContext& device, const leaf::LoadedModel& model,
     expect(after.vram_free >= options.reserved_vram_bytes, "placement consumed its reservation");
     std::cout << std::fixed << std::setprecision(3) << mode << " records=" << q::kExpertRecordCount
               << " resident_bytes=" << plan.resident_bytes << " tail_bytes=" << plan.tail_bytes
-              << " seconds=" << elapsed.count() << " GiB/s="
-              << q::kExpertBankBytes / (elapsed.count() * kGiB) << '\n';
+              << " seconds=" << elapsed.count()
+              << " GiB/s=" << q::kExpertBankBytes / (elapsed.count() * kGiB) << '\n';
     report_memory(mode, before, after);
     check_bytes(placement, plan, oracle, model, device);
 
     // Separate integration check: replay a graph captured before any records were placed.
     if (forced_tail) {
         const auto first = static_cast<std::size_t>(route.layer) * q::kMoeExperts;
-        const auto cold = std::ranges::count_if(route.experts, [&](auto expert) {
+        const auto cold  = std::ranges::count_if(route.experts, [&](auto expert) {
             return plan.tail[first + static_cast<std::size_t>(expert)];
         });
         expect(cold > 0 && static_cast<std::size_t>(cold) < route.experts.size(),
@@ -333,13 +345,14 @@ int main() {
         }
         DeviceContext device;
         const auto baseline = memory(device);
-        const auto model = [&] {
+        const auto model    = [&] {
             const artifact::Reader reader(path);
             return std::make_unique<leaf::LoadedModel>(reader, device);
         }();
         const auto dense = memory(device);
         report_memory("dense", baseline, dense);
-        const auto route = choose_route(q::plan_resident_experts(dense.vram_free, kMixed));
+        const auto route = choose_route(
+            q::plan_resident_experts(dense.vram_free, kMixed, leaf::kExpertRouteCounts));
         const artifact::Reader oracle(path);
         const auto full = run_placement(device, *model, oracle, route, false);
         check_release("all-resident released", device, dense);

@@ -24,6 +24,7 @@
 #include "core/dtype.h"
 #include "core/roctx.h"
 #include "core/host_copy.h"
+#include "core/runtime_hip_error.h"
 
 #include <hip/hip_runtime.h>
 
@@ -135,18 +136,15 @@ runtime::RoundLogprobs round_logprob_spans(const qwen3::RoundLogprobRecords<Slot
 // select, host packing, and KV materialize stay outside decode.ms so tok_s
 // matches the GPU round the engine log times, not the CPU setup around it.
 double synchronize_round_seconds(DeviceContext& device, Clock::time_point started) {
-    device.synchronize();
+    check_hip(hipEventRecord(device.host_wait, device.stream), "record 27B decode round fence");
+    check_hip(hipEventSynchronize(device.host_wait), "complete 27B decode round");
     return std::chrono::duration<double>(Clock::now() - started).count();
 }
 
-// Drains in-flight device work on an error path before lane state is released. The original
-// exception is the one the caller rethrows or reports, so a second device failure here must not
-// replace it.
+// No new event submission on unwind: prove the streams drained before recycling lane state.
 void synchronize_all_while_unwinding(DeviceContext& device) noexcept {
-    try {
-        device.synchronize_all();
-        // NOLINTNEXTLINE(bugprone-empty-catch): the caller's original error takes precedence
-    } catch (...) {}
+    HIP_CHECK(hipStreamSynchronize(device.stream));
+    HIP_CHECK(hipStreamSynchronize(device.copy_stream));
 }
 
 std::int32_t checked_i32(std::uint32_t value, const char* label) {
@@ -294,7 +292,7 @@ struct TokenMaskRoundGuard {
     ~TokenMaskRoundGuard() {
         // Enqueue failures can unwind with a publish/acquire still in flight. Keep the
         // matcher alive until that work drains, including during Program construction.
-        if (!finished) { (void)hipStreamSynchronize(stream); }
+        if (!finished) { HIP_CHECK(hipStreamSynchronize(stream)); }
         exchange.disarm();
     }
 
@@ -313,7 +311,7 @@ struct TokenMaskRoundGuard {
 
 template <class Prepare>
 void instantiate_graph_family(DecodeGraphFamily& family, const char* label, DeviceContext& device,
-                              Prepare&& prepare, qwen3::TokenMaskExchange& token_masks) {
+                              Prepare&& prepare, qwen3::TokenMaskExchange& token_masks) try {
     if (family.profiles.empty()) {
         throw std::logic_error(std::string(label) + " Device Graph family has no profiles");
     }
@@ -323,6 +321,8 @@ void instantiate_graph_family(DecodeGraphFamily& family, const char* label, Devi
         profile.executable.instantiate(profile.definition);
         profile.executable.upload(device.stream);
     }
+    // Upload can succeed at submission and report OOM only at completion.
+    check_hip(hipStreamSynchronize(device.stream), "complete 27B decode graph upload");
     for (DecodeGraphProfile& profile : family.profiles) {
         // B, K and the target structural class fix the kernel routes. Warm the
         // largest frontier in each class after uploading every immutable graph.
@@ -335,12 +335,18 @@ void instantiate_graph_family(DecodeGraphFamily& family, const char* label, Devi
             });
         if (has_larger_representative) { continue; }
         prepare(profile.min_execution_frontier, profile.batch_size, profile.draft_tokens);
-        device.synchronize();
+        check_hip(hipStreamSynchronize(device.stream), "prepare 27B decode graph warmup");
         TokenMaskRoundGuard token_mask_round(token_masks, device);
         profile.executable.launch(device.stream);
-        device.synchronize();
+        check_hip(hipStreamSynchronize(device.stream), "complete 27B decode graph warmup");
         token_mask_round.finish();
     }
+} catch (...) {
+
+    // During Program construction no Program destructor will fence already submitted work.
+    // Only a failed drain, not the original upload or warmup error, is unsafe to unwind.
+    HIP_CHECK(hipStreamSynchronize(device.stream));
+    throw;
 }
 
 } // namespace
@@ -6686,24 +6692,30 @@ void ProgramImplCore::accumulate_prefill_nll(std::span<const TokenId> ids,
         Tensor target_tensor = score_workspace.alloc(DType::I32, {width});
         Tensor nll           = score_workspace.alloc(DType::FP32, {width});
         Tensor argmax        = score_workspace.alloc(DType::I32, {width});
-        HIP_CHECK(hipMemcpyAsync(target_tensor.data, targets.data() + begin,
-                                 static_cast<std::size_t>(width) * sizeof(std::int32_t),
-                                 hipMemcpyHostToDevice, device.stream));
-        if (linear_execution != nullptr) {
-            linear_execution->linear(hidden, model.output_head, logits, score_workspace,
-                                     device.stream);
-        } else {
-            ops::linear(hidden, model.output_head, logits, score_workspace, device.stream);
+        try {
+            check_hip(hipMemcpyAsync(target_tensor.data, targets.data() + begin,
+                                     target_tensor.bytes(), hipMemcpyHostToDevice, device.stream),
+                      "upload 27B prefill score labels");
+            if (linear_execution != nullptr) {
+                linear_execution->linear(hidden, model.output_head, logits, score_workspace,
+                                         device.stream);
+            } else {
+                ops::linear(hidden, model.output_head, logits, score_workspace, device.stream);
+            }
+            ops::nll_from_logits(logits, target_tensor, nll, TextConfig::token_domain,
+                                 device.stream);
+            ops::argmax(logits, argmax, TextConfig::token_domain, device.stream);
+            check_hip(hipMemcpyAsync(host_nll.data(), nll.data, nll.bytes(), hipMemcpyDeviceToHost,
+                                     device.stream),
+                      "read 27B prefill score NLL");
+            check_hip(hipMemcpyAsync(host_argmax.data(), argmax.data, argmax.bytes(),
+                                     hipMemcpyDeviceToHost, device.stream),
+                      "read 27B prefill score argmax");
+            check_hip(hipStreamSynchronize(device.stream), "complete 27B prefill score readback");
+        } catch (...) {
+            HIP_CHECK(hipStreamSynchronize(device.stream)); // Keep the local score buffers alive.
+            throw;
         }
-        ops::nll_from_logits(logits, target_tensor, nll, TextConfig::token_domain, device.stream);
-        ops::argmax(logits, argmax, TextConfig::token_domain, device.stream);
-        HIP_CHECK(hipMemcpyAsync(host_nll.data(), nll.data,
-                                 static_cast<std::size_t>(width) * sizeof(float),
-                                 hipMemcpyDeviceToHost, device.stream));
-        HIP_CHECK(hipMemcpyAsync(host_argmax.data(), argmax.data,
-                                 static_cast<std::size_t>(width) * sizeof(std::int32_t),
-                                 hipMemcpyDeviceToHost, device.stream));
-        HIP_CHECK(hipStreamSynchronize(device.stream));
         for (std::int32_t i = 0; i < width; ++i) {
             const double value = static_cast<double>(host_nll[static_cast<std::size_t>(i)]);
             record_score_nll(result, value);
@@ -6724,26 +6736,63 @@ void ProgramImplCore::accumulate_decode_nll(const Tensor& logits, TokenId target
     Tensor nll                     = score_workspace.alloc(DType::FP32, {1});
     Tensor argmax                  = score_workspace.alloc(DType::I32, {1});
     const std::int32_t host_target = target;
-    HIP_CHECK(hipMemcpyAsync(target_tensor.data, &host_target, sizeof(host_target),
-                             hipMemcpyHostToDevice, device.stream));
-    ops::nll_from_logits(logits, target_tensor, nll, TextConfig::token_domain, device.stream);
-    ops::argmax(logits, argmax, TextConfig::token_domain, device.stream);
-    float host_nll           = 0.0f;
-    std::int32_t host_argmax = 0;
-    HIP_CHECK(hipMemcpyAsync(&host_nll, nll.data, sizeof(host_nll), hipMemcpyDeviceToHost,
-                             device.stream));
-    HIP_CHECK(hipMemcpyAsync(&host_argmax, argmax.data, sizeof(host_argmax), hipMemcpyDeviceToHost,
-                             device.stream));
-    HIP_CHECK(hipStreamSynchronize(device.stream));
+    float host_nll                 = 0.0f;
+    std::int32_t host_argmax       = 0;
+    try {
+        check_hip(hipMemcpyAsync(target_tensor.data, &host_target, sizeof(host_target),
+                                 hipMemcpyHostToDevice, device.stream),
+                  "upload 27B decode score label");
+        ops::nll_from_logits(logits, target_tensor, nll, TextConfig::token_domain, device.stream);
+        ops::argmax(logits, argmax, TextConfig::token_domain, device.stream);
+        check_hip(hipMemcpyAsync(&host_nll, nll.data, sizeof(host_nll), hipMemcpyDeviceToHost,
+                                 device.stream),
+                  "read 27B decode score NLL");
+        check_hip(hipMemcpyAsync(&host_argmax, argmax.data, sizeof(host_argmax),
+                                 hipMemcpyDeviceToHost, device.stream),
+                  "read 27B decode score argmax");
+        check_hip(hipStreamSynchronize(device.stream), "complete 27B decode score readback");
+    } catch (...) {
+        HIP_CHECK(hipStreamSynchronize(device.stream));
+        throw;
+    }
     const double value = static_cast<double>(host_nll);
     record_score_nll(result, value);
     if (std::isfinite(value)) { result.argmax_token_ids.push_back(host_argmax); }
+}
+
+void ProgramImplCore::fund_score_lane(const RequestPlan& plan) {
+    constexpr std::uint32_t lane = 0;
+    const auto reserved          = plan.summary().admission;
+    if (reserved.main_kv_pages > admission_capacity().main_kv_pages) {
+        throw RequestError(RequestErrorKind::Overloaded,
+                           "scoring sequence exceeds the resolved GPU KV capacity");
+    }
+    if (!can_admit_lane_after_retained_eviction(lane, plan)) {
+        throw std::logic_error("idle 27B score has an inconsistent KV reservation");
+    }
+    while (!can_admit_lane(lane, plan)) {
+        std::optional<std::uint32_t> oldest;
+        for (std::uint32_t other = 1; other < max_concurrency; ++other) {
+            if (has_retained_lane(other) && (!oldest || retained_lane_precedes(other, *oldest))) {
+                oldest = other;
+            }
+        }
+        if (!oldest) throw std::logic_error("idle 27B scoring lost reclaimable KV");
+        // Optional resident prefixes must not block scoring. Preserve them when the RAM tier
+        // can take them, and fence the copy before releasing their backing pages.
+        (void)capture_retained_lane(*oldest);
+        wait_kv_ram_copies();
+        // Charge this copy to lifetime totals, not to the next generation.
+        (void)harvest_kv_ram_copy_seconds();
+        evict_retained_lane(*oldest);
+    }
 }
 
 void ProgramImplCore::run_prefill_score(PreparedPromptData&& prompt, RequestPlan&& plan,
                                         runtime::TransientRegion transient,
                                         std::span<const TokenId> ids, std::uint32_t skip,
                                         ScoreResult& result) {
+    fund_score_lane(plan);
     std::uint32_t cursor = 0;
     try {
         runtime::PrefillStepResult step =
@@ -6770,15 +6819,10 @@ void ProgramImplCore::run_decode_score(PreparedPromptData&& prompt,
                                        runtime::TransientRegion transient,
                                        std::span<const TokenId> ids, std::uint32_t prefix,
                                        ScoreResult& result) {
-    if (speculative_backend == SpeculativeBackend::DFlash) {
-        throw std::invalid_argument(
-            "decode score does not yet teacher-force DFlash; use ordinary or MTP");
-    }
-    if (prompt.has_media()) { throw std::invalid_argument("decode score is text-only"); }
     const auto n = static_cast<std::uint32_t>(ids.size());
-    if (prefix == 0 || prefix + 1 >= n ||
-        prefix > static_cast<std::uint32_t>(prompt.token_ids.size())) {
-        throw std::invalid_argument("decode score prefix is outside the prompt");
+    if (speculative_backend == SpeculativeBackend::DFlash || prompt.has_media() || prefix == 0 ||
+        prefix + 1 >= n || prompt.token_ids.size() != n) {
+        throw std::logic_error("invalid execution inputs for decode scoring");
     }
 
     const std::size_t old_n = prompt.token_ids.size();
@@ -6797,11 +6841,11 @@ void ProgramImplCore::run_decode_score(PreparedPromptData&& prompt,
     prompt.positions = std::move(prefix_positions);
     prompt.identity.rewrite_checkpoint.reset();
 
-    DeviceArena score_workspace(4096);
     runtime::ResolvedExecutionOptions execution;
     execution.sampling.temperature    = 0.0F;
     execution.requested_output_tokens = n - prefix;
     execution.allow_prefix_reuse      = false;
+    execution.cache_write             = false;
     RequestBasePlan base              = plan_request_base(prompt, execution);
     // Teacher forcing owns one idle, complete scoring reservation and has no live scheduler
     // to grant generation windows. Keep its complete represented token extent funded.
@@ -6810,6 +6854,8 @@ void ProgramImplCore::run_decode_score(PreparedPromptData&& prompt,
     base.impl_->text_kv_page_entitlement     = base.impl_->summary.admission.main_kv_pages;
     base.impl_->backend_kv_page_entitlement  = base.impl_->summary.admission.backend_kv_pages;
     RequestPlan plan                         = plan_request_for_lane(0, prompt, base);
+    fund_score_lane(plan);
+    DeviceArena score_workspace(4096);
 
     try {
         runtime::PrefillStepResult step =
@@ -6870,7 +6916,6 @@ void ProgramImplCore::run_decode_score(PreparedPromptData&& prompt,
 
 ScoreResult ProgramImplCore::score(PreparedPromptData&& prompt, RequestPlan&& plan,
                                    runtime::TransientRegion transient, ScoreOptions options) {
-    flush_deferred_gdn_folds();
     const auto started                   = Clock::now();
     const std::uint32_t prompt_tokens    = static_cast<std::uint32_t>(prompt.token_ids.size());
     const std::vector<TokenId> token_ids = prompt.token_ids;

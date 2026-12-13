@@ -68,8 +68,9 @@ struct ProgramMemory {
 class Program {
 public:
     Program(DeviceContext& device, const ModelView& model, const ExpertRecordSource& experts,
-            const NgramHashConstants& ngram, const std::filesystem::path& ngram_path,
-            ProgramOptions options, const artifact::LoadProgress* progress = nullptr);
+            std::span<const std::uint32_t> expert_prior, const NgramHashConstants& ngram,
+            const std::filesystem::path& ngram_path, ProgramOptions options,
+            const artifact::LoadProgress* progress = nullptr);
 
     static constexpr bool prefill_mixable = false;
     void open(int lane, int reserve_tokens);
@@ -138,18 +139,19 @@ public:
     [[nodiscard]] DecodeResult decode(std::span<const DecodeRow> rows,
                                       const DecodeEpilogue& epilogue = {});
     [[nodiscard]] DecodeResult decode_eager_diagnostic(std::span<const DecodeRow> rows);
-    [[nodiscard]] SpecResult
-    speculate(std::span<const SpecRow> rows,
-              runtime::AdaptiveTimingSample timing_sample = runtime::AdaptiveTimingSample::Clean,
-              DraftCandidates* trace                      = nullptr);
-    void resolve_speculation(std::span<const std::uint32_t> counts);
+    [[nodiscard]] SpecResult speculate(std::span<const SpecRow> rows,
+                                       DraftCandidates* trace = nullptr);
+    void resolve_speculation(
+        std::span<const std::uint32_t> counts,
+        runtime::AdaptiveTimingSample timing_sample = runtime::AdaptiveTimingSample::Clean);
 
 private:
     friend class ProgramParityAccess;
     Program(DeviceContext& device, const ModelView& model, const ExpertRecordSource& experts,
-            const NgramHashConstants& ngram, const std::filesystem::path& ngram_path,
-            ProgramOptions options, const artifact::LoadProgress* progress,
-            StateLayout state_layout, ForwardLayout forward_layout);
+            std::span<const std::uint32_t> expert_prior, const NgramHashConstants& ngram,
+            const std::filesystem::path& ngram_path, ProgramOptions options,
+            const artifact::LoadProgress* progress, StateLayout state_layout,
+            ForwardLayout forward_layout);
 
     void unpack_continuation(int lane, const ContinuationHeader&, std::span<const std::byte>,
                              hipMemcpyKind, hipStream_t);
@@ -177,7 +179,6 @@ private:
         SpecResult packet;
         std::array<runtime::AdaptiveDraftState*, kMaxLanes> states;
         std::uint32_t context;
-        runtime::AdaptiveTimingSample timing_sample;
     };
 
     std::optional<PendingDraft> pending_draft_;

@@ -1,6 +1,9 @@
 #include "targets/qwen4_35b_a3b/impl/package.h"
 
+#include "targets/qwen4_35b_a3b/impl/expert_placement_prior.h"
+
 #include "artifact/reader.h"
+#include "core/diagnostic_path.h"
 #include "targets/qwen3/impl/frontend/digest.h"
 #include "targets/qwen4/impl/engine/engine_program.h"
 
@@ -8,6 +11,9 @@
 #include <limits>
 
 namespace ninfer::targets::qwen4_35b_a3b {
+
+static_assert(kExpertRouteCounts.size() == qwen4::kExpertRecordCount);
+
 namespace {
 constexpr auto kMiB = 1ULL << 20;
 
@@ -140,6 +146,9 @@ void Package::validate_options(const EngineOptions& o) {
         *q.ngram_ram_capacity_mib > std::numeric_limits<std::size_t>::max() / kMiB) {
         throw std::invalid_argument("Qwen4 --ngram-ram-capacity is too large");
     }
+    reject_diagnostic_alias(q.speculation_log, o.artifact_path, "--speculation-log",
+                            "model artifact");
+    reject_diagnostic_alias(q.speculation_log, q.ngram_table, "--speculation-log", "n-gram table");
     std::error_code ec;
     if (!std::filesystem::is_regular_file(q.ngram_table, ec)) {
         throw std::invalid_argument("Qwen4 requires a readable --ngram-table file: " +
@@ -157,8 +166,8 @@ Instance::Instance(std::unique_ptr<Loaded> model, DeviceContext& device, const E
     : loaded(std::move(model)),
       program(std::make_unique<Package::Program>(
           device, loaded->model.view(), qwen4::ExpertRecordSource(loaded->model.expert_records()),
-          loaded->model.ngram_constants(), o.qwen4.ngram_table, program_options(o),
-          loaded->model.materialization_stats().device_capacity_bytes, progress,
+          kExpertRouteCounts, loaded->model.ngram_constants(), o.qwen4.ngram_table,
+          program_options(o), loaded->model.materialization_stats().device_capacity_bytes, progress,
           disk_identity(reader, o))),
       capacity(o.max_context),
       kv_capacity_resolution(program->capacity_resolution(o.kv_capacity.mode)) {}

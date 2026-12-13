@@ -37,6 +37,7 @@ std::condition_variable read_changed;
 std::set<off_t> blocked_pages;
 bool gate_reads = false;
 std::atomic<off_t> bad_offset{-1};
+std::atomic<int> failed_reads{0}, fail_reads_left{0};
 } // namespace
 
 extern "C" ssize_t __real_pread(int, void*, std::size_t, off_t);
@@ -52,8 +53,12 @@ extern "C" ssize_t __wrap_pread(int fd, void* bytes, std::size_t size, off_t off
             }
         }
         if (offset == bad_offset.load()) {
-            errno = EIO;
-            return -1;
+            const int left = fail_reads_left.load();
+            if (left < 0 || (left > 0 && fail_reads_left.fetch_sub(1) > 0)) {
+                ++failed_reads;
+                errno = EIO;
+                return -1;
+            }
         }
     }
     return __real_pread(fd, bytes, size, offset);
@@ -121,12 +126,26 @@ void host_contract() {
                   "page stride/duplicates/row order");
         }
     };
+    // A transient page failure is retried before copying records into the gather result.
+    bad_offset      = 2 * kRowStorePageBytes;
+    fail_reads_left = 1;
+    failed_reads    = 0;
     store.gather(ids, out, RowReplay::Deferred);
-    check(store.pages_read() == 3, "one read per missed page");
+    check(failed_reads == 1 && store.pages_read() == 3, "transient EIO or page dedup failed");
     compare();
     store.gather(ids, out, RowReplay::Immediate);
     check(store.pages_read() == 3 && store.cached_row_accesses() == ids.size(), "row cache replay");
     compare();
+    // Row 93 was not gathered; its page must still fail after exactly three attempts.
+    bad_offset      = 4 * kRowStorePageBytes;
+    fail_reads_left = -1;
+    failed_reads    = 0;
+    std::array<std::uint8_t, 130> failed{};
+    rejects([&] { store.gather(std::array<std::int64_t, 1>{93}, failed, RowReplay::Immediate); },
+            "persistent page EIO did not fail");
+    check(failed_reads == 3 && std::ranges::all_of(failed, [](auto byte) { return byte == 0; }),
+          "persistent EIO did not stop at the read boundary");
+    bad_offset = -1;
     std::atomic<int> samples{0};
     store.sample_pages(2, {}, [&](std::size_t, const RowPages& page) {
         check(page.first_row() == 0 || page.first_row() == 62, "wrong stride sample");
@@ -437,6 +456,7 @@ void table_contract(const std::filesystem::path& path, const NgramHashConstants&
         const auto prefetched = table.store().pages_read();
         // Demand really faults on the bad lane; the healthy entry, although part of the same
         // failed prefetch, must fall through to a successful demand read.
+        fail_reads_left = -1;
         rejects(
             [&] {
                 static_cast<void>(feeder.gather_proposals(std::span(lanes).last(1),

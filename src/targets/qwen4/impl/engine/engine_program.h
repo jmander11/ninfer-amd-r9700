@@ -39,9 +39,9 @@ class EngineProgram {
 public:
     static constexpr bool exact_continuation_admission = true;
     EngineProgram(DeviceContext&, const ModelView&, const ExpertRecordSource&,
-                  const NgramHashConstants&, const std::filesystem::path&, ProgramOptions,
-                  std::size_t dense_device_bytes, const artifact::LoadProgress*,
-                  DiskArtifactIdentity);
+                  std::span<const std::uint32_t> expert_prior, const NgramHashConstants&,
+                  const std::filesystem::path&, ProgramOptions, std::size_t dense_device_bytes,
+                  const artifact::LoadProgress*, DiskArtifactIdentity);
     ~EngineProgram();
 
     [[nodiscard]] RequestBasePlan plan_request_base(const qwen3::PreparedPrompt&,
@@ -160,7 +160,6 @@ public:
     [[nodiscard]] SpeculativeStats speculative_stats_lane(std::uint32_t) const;
     [[nodiscard]] runtime::AdaptiveDraftState adaptive_draft_evidence_lane(std::uint32_t) const;
 
-    static void validate_score_options(const ScoreOptions&);
     ScoreResult score(qwen3::PreparedPrompt&&, RequestPlan&&, runtime::TransientRegion,
                       const ScoreOptions&);
     [[nodiscard]] MemorySummary memory_summary() const;

@@ -117,16 +117,18 @@ std::size_t StartupMemoryPlan::device_reservation_bytes() const {
 }
 
 Program::Program(DeviceContext& device, const ModelView& model, const ExpertRecordSource& records,
-                 const NgramHashConstants& ngram, const std::filesystem::path& ngram_path,
-                 ProgramOptions options, const artifact::LoadProgress* progress)
-    : Program(device, model, records, ngram, ngram_path, options, progress,
+                 std::span<const std::uint32_t> expert_prior, const NgramHashConstants& ngram,
+                 const std::filesystem::path& ngram_path, ProgramOptions options,
+                 const artifact::LoadProgress* progress)
+    : Program(device, model, records, expert_prior, ngram, ngram_path, options, progress,
               plan_state(options.lanes, options.draft_tokens ? verify_width(options) + 1 : 1),
               plan_forward(chunk_limit(options), options.prefill_activation, options.context_tokens,
                            options.select_budget, options.lanes, verify_width(options))) {}
 
 Program::Program(DeviceContext& device, const ModelView& model, const ExpertRecordSource& records,
-                 const NgramHashConstants& ngram, const std::filesystem::path& ngram_path,
-                 ProgramOptions o, const artifact::LoadProgress* progress, StateLayout state_layout,
+                 std::span<const std::uint32_t> expert_prior, const NgramHashConstants& ngram,
+                 const std::filesystem::path& ngram_path, ProgramOptions o,
+                 const artifact::LoadProgress* progress, StateLayout state_layout,
                  ForwardLayout forward_layout)
     : chunk_(chunk_limit(o)), experts_(device),
       table_({.path       = ngram_path,
@@ -176,7 +178,14 @@ Program::Program(DeviceContext& device, const ModelView& model, const ExpertReco
         const StartupPhase phase("qwen4-decode-graph-upload");
         state_.attach_pool(o.codec, pages);
         memory_.free_before_graphs = device.available_vram();
-        forward_.capture_decode_graphs();
+        try {
+            forward_.capture_decode_graphs();
+        } catch (...) {
+            // Capture has fenced its work before unwinding the bound capture lanes.
+            forward_.clear_decode_graphs();
+            state_.detach_pool();
+            throw;
+        }
         memory_.free_after_graphs = device.available_vram();
     };
     const auto discard = [&](std::size_t before_pool) {
@@ -209,12 +218,12 @@ Program::Program(DeviceContext& device, const ModelView& model, const ExpertReco
         capture(memory_.pages);
         expert_options.policy               = ExpertTailPolicy::AllowMappedTail;
         expert_options.diagnostic_cap_bytes = o.diagnostic_expert_cap_bytes;
-        placement                           = experts_.place(records, expert_options, progress);
+        placement = experts_.place(records, expert_options, expert_prior, progress);
     } else {
         // All nonpool allocations, including the full expert slab, precede the actual solve.
         // Expert upload slots are transient; do not subtract them from the steady KV budget.
         if (subtract_floor(device.available_vram(), reserve) < kExpertBankBytes) fail_context();
-        placement         = experts_.place(records, expert_options, progress);
+        placement         = experts_.place(records, expert_options, expert_prior, progress);
         std::uint32_t fit = min_pages - 1, over = max_pages + 1;
         auto before_pool    = device.available_vram();
         const auto estimate = fit_pages(o, subtract_floor(before_pool, reserve));
@@ -302,8 +311,7 @@ DecodeResult Program::decode_eager_diagnostic(std::span<const DecodeRow> rows) {
     return forward_.decode(rows, DecodeExecution::EagerDiagnostic);
 }
 
-SpecResult Program::speculate(std::span<const SpecRow> rows,
-                              runtime::AdaptiveTimingSample timing_sample, DraftCandidates* trace) {
+SpecResult Program::speculate(std::span<const SpecRow> rows, DraftCandidates* trace) {
     if (pending_draft_ || rows.empty() || rows.size() > static_cast<std::size_t>(state_.lanes_))
         throw std::logic_error("Qwen4: invalid speculative membership or unresolved round");
     constexpr std::array<std::uint32_t, kDflashWidth> arms{0, 1, 2, 3, 4, 5, 6, 7};
@@ -345,14 +353,15 @@ SpecResult Program::speculate(std::span<const SpecRow> rows,
                                        std::span(caps).first(rows.size()),
                                        round_timer_ ? &*round_timer_ : nullptr);
     packet.choice = choice;
-    if (adaptive_draft_) pending_draft_ = PendingDraft{packet, states, context, timing_sample};
+    if (adaptive_draft_) pending_draft_ = PendingDraft{packet, states, context};
     return packet;
 }
 
-void Program::resolve_speculation(std::span<const std::uint32_t> counts) {
+void Program::resolve_speculation(std::span<const std::uint32_t> counts,
+                                  runtime::AdaptiveTimingSample timing_sample) {
     forward_.resolve_speculation(counts);
     if (!pending_draft_) return;
-    const auto& [packet, states, context, timing_sample] = *pending_draft_;
+    const auto& [packet, states, context] = *pending_draft_;
     std::array<runtime::AdaptiveDraftObservation, kMaxLanes> observations{};
     for (std::size_t row = 0; row < counts.size(); ++row) {
         observations[row] = {states[row], static_cast<std::uint32_t>(packet.extents[row]),

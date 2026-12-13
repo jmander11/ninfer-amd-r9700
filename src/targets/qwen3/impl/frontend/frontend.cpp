@@ -1108,15 +1108,47 @@ public:
             raw_frozen         = found != std::string_view::npos;
         }
 
+        void complete_call(PublishedOutput& output, ToolCall call) {
+            if (!call.arguments_json.starts_with(streamed_arguments) ||
+                (!active_name.empty() && active_name != call.name)) {
+                throw std::logic_error("tool argument stream lost its prefix invariant");
+            }
+            if (active_name.empty()) {
+                active_name = call.name;
+                emit(output, ToolCallDeltaKind::Start);
+            }
+            if (call.arguments_json.size() > streamed_arguments.size()) {
+                emit(output, ToolCallDeltaKind::Arguments,
+                     call.arguments_json.substr(streamed_arguments.size()));
+            }
+            emit(output, ToolCallDeltaKind::Completed);
+            calls.push_back(std::move(call));
+            reset_stream();
+        }
+
+        void reset_stream() {
+            active_name.clear();
+            streamed_arguments.clear();
+            streamed_raw_bytes = 0;
+            raw_started = raw_frozen = false;
+            undecoded_close          = 0;
+        }
+
+        void interrupt_call(PublishedOutput& output) {
+            if (!active_name.empty()) emit(output, ToolCallDeltaKind::Incomplete);
+            reset_stream();
+        }
+
         void filter_native(PublishedOutput& output, const TokenGrammarData& grammar,
                            bool terminal) {
             PublishedOutput visible;
             for (auto& delta : output) {
                 if (!delta.tool_call) {
-                    if (delta.channel == OutputChannel::Reasoning || !selected_tool) {
+                    if (delta.channel == OutputChannel::Reasoning || pending.empty()) {
                         append_delta(visible, delta.channel, std::move(delta.text));
-                    } else if (!pending.empty()) {
+                    } else {
                         pending += delta.text;
+                        stream_prefix(visible, grammar);
                     }
                     continue;
                 }
@@ -1131,18 +1163,17 @@ public:
                     pending += kToolClose;
                     auto call = grammar.decode_call(pending);
                     if (!call) {
-                        throw std::logic_error("Qwen4 grammar accepted an undecodable tool call");
+                        throw RequestError(RequestErrorKind::Unavailable,
+                                           "Qwen4 generated an undecodable tool call");
                     }
-                    active_name = call->name;
-                    emit(visible, ToolCallDeltaKind::Start);
-                    emit(visible, ToolCallDeltaKind::Arguments, call->arguments_json);
-                    emit(visible, ToolCallDeltaKind::Completed);
-                    calls.push_back(std::move(*call));
-                    active_name.clear();
+                    complete_call(visible, std::move(*call));
                     pending.clear();
                 }
             }
-            if (terminal) { pending.clear(); }
+            if (terminal) {
+                interrupt_call(visible);
+                pending.clear();
+            }
             output = std::move(visible);
         }
 
@@ -1195,25 +1226,7 @@ public:
                         const auto end = close + kToolClose.size();
                         if (auto call =
                                 grammar.decode_call(std::string_view(pending).substr(0, end))) {
-                            // stream_prefix publishes only a guaranteed prefix of this native
-                            // decoder result, including literal closing markup and whitespace.
-                            if (!call->arguments_json.starts_with(streamed_arguments))
-                                throw std::logic_error(
-                                    "tool argument stream lost its prefix invariant");
-                            if (active_name.empty()) {
-                                active_name = call->name;
-                                emit(visible, ToolCallDeltaKind::Start);
-                            }
-                            if (call->arguments_json.size() > streamed_arguments.size())
-                                emit(visible, ToolCallDeltaKind::Arguments,
-                                     call->arguments_json.substr(streamed_arguments.size()));
-                            emit(visible, ToolCallDeltaKind::Completed);
-                            calls.push_back(std::move(*call));
-                            active_name.clear();
-                            streamed_arguments.clear();
-                            streamed_raw_bytes = 0;
-                            raw_started = raw_frozen = false;
-                            undecoded_close          = 0;
+                            complete_call(visible, std::move(*call));
                             pending.erase(0, end);
                             completed = true;
                             break;
@@ -1229,11 +1242,7 @@ public:
             // or leak its markup into a streamed prose answer.
             if (terminal) {
                 selected_tool = selected_tool || pending.starts_with("<tool_call");
-                if (!active_name.empty()) {
-                    emit(visible, ToolCallDeltaKind::Incomplete);
-                    active_name.clear();
-                    streamed_arguments.clear();
-                }
+                interrupt_call(visible);
                 const bool separator =
                     !calls.empty() &&
                     std::all_of(pending.begin(), pending.end(),

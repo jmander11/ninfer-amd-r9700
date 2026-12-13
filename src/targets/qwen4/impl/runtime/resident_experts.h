@@ -20,7 +20,7 @@ enum class ExpertTailPolicy { RequireAllResident, AllowMappedTail };
 
 struct ResidentExpertOptions {
     std::size_t reserved_vram_bytes = 0;
-    ExpertTailPolicy policy = ExpertTailPolicy::RequireAllResident;
+    ExpertTailPolicy policy         = ExpertTailPolicy::RequireAllResident;
     // A test-only ceiling on the automatic budget, not a required number of bytes.
     std::optional<std::size_t> diagnostic_cap_bytes = std::nullopt;
     // An explicit Program budget must fit (even before rounding to whole records).
@@ -34,15 +34,15 @@ struct ResidentExpertOptions {
 struct ResidentExpertPlan {
     std::bitset<kExpertRecordCount> tail; // layer-major
     std::size_t resident_bytes = 0;
-    std::size_t tail_bytes = 0;
+    std::size_t tail_bytes     = 0;
 };
 
 // Plan from free VRAM after caller-owned allocations. Whole slots only; overflow goes to the
-// coldest experts (ascending prior, then index). An empty prior selects the checkpoint prior.
+// coldest experts (ascending supplied prior, then index).
 // No HIP calls. place() refines this plan with actual mapping and slab costs.
-[[nodiscard]] ResidentExpertPlan plan_resident_experts(
-    std::size_t free_vram_bytes, const ResidentExpertOptions& options,
-    std::span<const std::uint32_t> prior = {});
+[[nodiscard]] ResidentExpertPlan plan_resident_experts(std::size_t free_vram_bytes,
+                                                       const ResidentExpertOptions& options,
+                                                       std::span<const std::uint32_t> prior);
 
 // Owns the fixed routed records and an I64 table holding their U64 address bits. Dense binding
 // already supplies each layer's FP32 [3,256] multipliers and shared expert. Those stay in the
@@ -53,18 +53,20 @@ struct ResidentExpertPlan {
 class ResidentExperts {
 public:
     explicit ResidentExperts(DeviceContext& device);
-    ResidentExperts(const ResidentExperts&) = delete;
+    ResidentExperts(const ResidentExperts&)            = delete;
     ResidentExperts& operator=(const ResidentExperts&) = delete;
 
     // The address is stable even before place(), for graph capture only. Do not execute an Op
     // reading this view until place() returns. Settle all consumers before destroying the owner.
     [[nodiscard]] Tensor layer_table(std::int32_t layer) const;
+
     [[nodiscard]] bool placed() const noexcept { return state_ == State::Placed; }
 
     // Resolve measured AMD VRAM/GTT costs before streaming once into fixed slots. Return the
     // actual plan. Progress may abort the pass before commit; completion is a best-effort
     // notification only. Recursive and repeated placement are rejected.
     ResidentExpertPlan place(const ExpertRecordSource& source, const ResidentExpertOptions& options,
+                             std::span<const std::uint32_t> prior,
                              const artifact::LoadProgress* progress = nullptr);
 
 private:
@@ -72,6 +74,7 @@ private:
 
     ResidentExpertPlan place_records(const ExpertRecordSource& source,
                                      const ResidentExpertOptions& options,
+                                     std::span<const std::uint32_t> prior,
                                      const artifact::LoadProgress* progress);
 
     DeviceContext& device_;

@@ -3,6 +3,7 @@
 
 #include "core/device.h"
 #include "core/host_copy.h"
+#include "core/runtime_hip_error.h"
 #include "runtime/contract/types.h"
 
 #include <zstd.h>
@@ -44,6 +45,25 @@ namespace {
 
 std::mutex g_location_mu;
 std::unordered_set<std::string> g_locations;
+
+// Direct-spill submissions run on one disk worker. Odd epochs cover submission
+// through the stream fence, not the subsequent SSD writes.
+class DirectGpuCopy {
+public:
+    explicit DirectGpuCopy(std::atomic<std::uint64_t>& epoch) : epoch_(&epoch) { ++*epoch_; }
+
+    ~DirectGpuCopy() { finish(); }
+
+    DirectGpuCopy(const DirectGpuCopy&)            = delete;
+    DirectGpuCopy& operator=(const DirectGpuCopy&) = delete;
+
+    void finish() {
+        if (auto* epoch = std::exchange(epoch_, nullptr)) ++*epoch;
+    }
+
+private:
+    std::atomic<std::uint64_t>* epoch_;
+};
 
 // Runs one step whose failure the disk cache tolerates by design and must not propagate to the
 // caller: durability work (manifest rewrite, directory fsync, eviction persistence) that a later
@@ -611,7 +631,7 @@ Fp8KInt4VSemanticFingerprint decode_semantics(InBuf& r) {
     OutBuf w;
     if (fp.qwen4) {
         w.raw(kQwen4DiskFingerprintMagic, 8);
-        w.u32(kDiskFormatVersion); // shared pack, map, and page records
+        w.u32(kDiskFormatVersion);  // shared pack, map, and page records
         w.u32(fp.snapshot_version); // Qwen4 continuation schema
         w.str(fp.model_id);
         w.str(fp.weights_id);
@@ -784,29 +804,33 @@ constexpr std::array kExactKinds{DiskStateKind::Qwen4Current, DiskStateKind::Qwe
         if (bytes.size() >= 8 && std::memcmp(bytes.data(), kQwen4MetaMagic, 8) == 0) {
             InBuf r{bytes.data() + 8, bytes.data() + bytes.size()};
             DiskMeta meta;
-            meta.entry_id = r.u64();
+            meta.entry_id           = r.u64();
             meta.execution_frontier = meta.ledger_frontier = meta.text_kv_valid = r.u32();
-            meta.rewrite_frontier = r.u32();
-            const auto kind = r.u8();
+            meta.rewrite_frontier                                               = r.u32();
+            const auto kind                                                     = r.u8();
             if (!valid_rewrite_kind(kind)) return std::nullopt;
-            meta.rewrite_kind = static_cast<RewriteCheckpointKind>(kind);
+            meta.rewrite_kind      = static_cast<RewriteCheckpointKind>(kind);
             meta.rollback.frontier = r.u32();
-            meta.rollback.kind = ContextCheckpointKind::TurnRollback;
-            meta.hash_f.lo = r.u64();
-            meta.hash_c.lo = r.u64();
-            meta.rollback.hash.lo = r.u64();
-            meta.ledger_id = r.u64();
+            meta.rollback.kind     = ContextCheckpointKind::TurnRollback;
+            meta.hash_f.lo         = r.u64();
+            meta.hash_c.lo         = r.u64();
+            meta.rollback.hash.lo  = r.u64();
+            meta.ledger_id         = r.u64();
             for (auto& id : meta.qwen4_ids) id = r.u64();
             meta.hash_c_valid = meta.rewrite_valid = meta.rewrite_frontier != 0;
-            const auto pages = pages_for_tokens(meta.execution_frontier);
+            const auto pages                       = pages_for_tokens(meta.execution_frontier);
             if (!meta.execution_frontier || !meta.ledger_id || !meta.qwen4_ids[0] ||
                 meta.rewrite_frontier > meta.execution_frontier ||
                 meta.rollback.frontier > meta.execution_frontier ||
                 (meta.qwen4_ids[1] != 0) != meta.rewrite_valid ||
                 (meta.qwen4_ids[2] != 0) != (meta.rollback.frontier != 0) ||
-                r.remain() != std::uint64_t{pages} * 8) return std::nullopt;
+                r.remain() != std::uint64_t{pages} * 8)
+                return std::nullopt;
             meta.main_page_ids.resize(pages);
-            for (auto& id : meta.main_page_ids) { id = r.u64(); if (!id) return std::nullopt; }
+            for (auto& id : meta.main_page_ids) {
+                id = r.u64();
+                if (!id) return std::nullopt;
+            }
             return meta;
         }
         if (bytes.size() < 16 || std::memcmp(bytes.data(), kDiskMetaMagic, 8) != 0) {
@@ -1238,16 +1262,17 @@ make_disk_fingerprint(std::string model_id, std::string weights_id,
 }
 
 DiskFingerprint make_qwen4_disk_fingerprint(std::string model, std::string weights,
-    std::string content, Qwen4DiskProfile profile, const PagedKVPool& pool) {
+                                            std::string content, Qwen4DiskProfile profile,
+                                            const PagedKVPool& pool) {
     DiskFingerprint fp;
-    fp.qwen4 = std::move(profile);
-    fp.snapshot_version = 1;
-    fp.model_id = std::move(model);
-    fp.weights_id = std::move(weights);
+    fp.qwen4                    = std::move(profile);
+    fp.snapshot_version         = 1;
+    fp.model_id                 = std::move(model);
+    fp.weights_id               = std::move(weights);
     fp.artifact_tensor_identity = std::move(content);
     for (std::size_t i = 0; i < pool.plane_count(); ++i) {
-        fp.text_planes.push_back(make_plane_schema(pool.plane(i), pool.plane_order(i),
-                                                    pool.plane_intra_page_order(i)));
+        fp.text_planes.push_back(
+            make_plane_schema(pool.plane(i), pool.plane_order(i), pool.plane_intra_page_order(i)));
     }
     return fp;
 }
@@ -1287,10 +1312,12 @@ KVDiskCache::KVDiskCache(DiskOpenConfig config) : config_(std::move(config)) {
     const std::size_t hidden_bytes = static_cast<std::size_t>(config_.hidden_bytes);
     const std::size_t cyclic_bytes =
         static_cast<std::size_t>(config_.fingerprint.cyclic_lane_bytes);
-    const std::size_t exact_bytes = config_.fingerprint.qwen4 ? config_.fingerprint.qwen4->image_bytes : 0;
+    const std::size_t exact_bytes =
+        config_.fingerprint.qwen4 ? config_.fingerprint.qwen4->image_bytes : 0;
     restore_state_arena_bytes_ =
-        2 * (aligned_state_bytes(exact_bytes) + aligned_state_bytes(conv_bytes) + aligned_state_bytes(rec_bytes) +
-             aligned_state_bytes(hidden_bytes) + aligned_state_bytes(cyclic_bytes));
+        2 * (aligned_state_bytes(exact_bytes) + aligned_state_bytes(conv_bytes) +
+             aligned_state_bytes(rec_bytes) + aligned_state_bytes(hidden_bytes) +
+             aligned_state_bytes(cyclic_bytes));
     auto require_hip = [](hipError_t err, const char* what) {
         if (err != hipSuccess) {
             throw std::runtime_error(std::string(what) + ": " + hipGetErrorName(err));
@@ -1537,7 +1564,7 @@ void KVDiskCache::open_directory() {
     // Identify the store under its writer lock, before creating namespaces or cleaning tmp/.
     const auto fingerprint = config_.location / "FINGERPRINT";
     const auto initial_tmp = config_.location / "FINGERPRINT.new";
-    const bool has_fp = std::filesystem::exists(fingerprint);
+    const bool has_fp      = std::filesystem::exists(fingerprint);
     if (has_fp) {
         const auto stored = read_file_bytes(fingerprint);
         if (config_.fingerprint.qwen4) {
@@ -1549,7 +1576,9 @@ void KVDiskCache::open_directory() {
     } else {
         for (const auto& item : std::filesystem::recursive_directory_iterator(config_.location)) {
             if (item.path() == config_.location / "LOCK" ||
-                (item.path() == initial_tmp && std::filesystem::is_regular_file(item.symlink_status()))) continue;
+                (item.path() == initial_tmp &&
+                 std::filesystem::is_regular_file(item.symlink_status())))
+                continue;
             if (!std::filesystem::is_directory(item.symlink_status())) {
                 throw std::runtime_error("KV disk FINGERPRINT is missing from a non-empty tree");
             }
@@ -2672,13 +2701,17 @@ bool KVDiskCache::load_entry(std::uint64_t entry_id) {
             const auto bytes = restore_state_capacity_.exact_current;
             for (std::size_t i = 0; i < frontiers.size(); ++i) {
                 if (too_long) {
-                    objects_ok = objects_ok && header_ok(DiskObjectKind::State, meta.qwen4_ids[i], false, kExactKinds[i]);
+                    objects_ok = objects_ok && header_ok(DiskObjectKind::State, meta.qwen4_ids[i],
+                                                         false, kExactKinds[i]);
                 } else if (frontiers[i]) {
-                    record.exact_ready[i] = decode_state(meta.qwen4_ids[i], kExactKinds[i], bytes.data(), bytes.size()) &&
+                    record.exact_ready[i] =
+                        decode_state(meta.qwen4_ids[i], kExactKinds[i], bytes.data(),
+                                     bytes.size()) &&
                         config_.exact_image_ready(std::as_bytes(bytes), frontiers[i]);
                 }
             }
-            objects_ok = objects_ok && (too_long || std::ranges::any_of(record.exact_ready, std::identity{}));
+            objects_ok = objects_ok &&
+                         (too_long || std::ranges::any_of(record.exact_ready, std::identity{}));
         }
         auto pages_ok = [&](DiskObjectKind kind, const std::vector<std::uint64_t>& ids) {
             if (ids.empty()) { return true; }
@@ -4769,36 +4802,48 @@ std::optional<DiskMatch> KVDiskCache::plan_exact(std::span<const TokenId> prompt
     std::optional<DiskMatch> best;
     for (const auto id : fifo_) {
         const auto& entry = require(id);
-        if (entry.pinned || entry.unavailable || entry.evicting || !entry.meta.qwen4_ids[0]) continue;
-        const auto& m = entry.meta;
+        if (entry.pinned || entry.unavailable || entry.evicting || !entry.meta.qwen4_ids[0])
+            continue;
+        const auto& m        = entry.meta;
         const auto frontiers = exact_frontiers(m);
         const std::array paths{PrefixReusePath::AppendAtFrontier, rewrite_path(m.rewrite_kind),
                                PrefixReusePath::RestoreTurnRollback};
         const std::array hashes_at_head{m.hash_f, m.hash_c, m.rollback.hash};
         for (std::size_t i = 0; i < frontiers.size(); ++i) {
             const auto n = frontiers[i];
-            if (!entry.exact_ready[i] || n >= hashes.size() || n > prompt.size() || n > entry.ledger.size() ||
-                (best && n <= best->reuse_base) || hashes[n] != hashes_at_head[i].lo ||
-                !std::equal(prompt.begin(), prompt.begin() + n, entry.ledger.begin())) continue;
-            best = DiskMatch{entry.committed_generation, id, paths[i], n, m.hash_f, m.execution_frontier,
-                             entry.exact_ready[1] && m.rewrite_frontier <= n ? m.rewrite_frontier : 0};
+            if (!entry.exact_ready[i] || n >= hashes.size() || n > prompt.size() ||
+                n > entry.ledger.size() || (best && n <= best->reuse_base) ||
+                hashes[n] != hashes_at_head[i].lo ||
+                !std::equal(prompt.begin(), prompt.begin() + n, entry.ledger.begin()))
+                continue;
+            best =
+                DiskMatch{entry.committed_generation,
+                          id,
+                          paths[i],
+                          n,
+                          m.hash_f,
+                          m.execution_frontier,
+                          entry.exact_ready[1] && m.rewrite_frontier <= n ? m.rewrite_frontier : 0};
         }
     }
     return best;
 }
 
-bool KVDiskCache::exact_head_ready(std::uint64_t id, std::uint64_t generation,
-                                   PrefixReusePath path, std::uint32_t frontier) const {
+bool KVDiskCache::exact_head_ready(std::uint64_t id, std::uint64_t generation, PrefixReusePath path,
+                                   std::uint32_t frontier) const {
     std::lock_guard lock(mutex_);
     const auto it = entries_.find(id);
     if (it == entries_.end() || it->second.unavailable || it->second.evicting ||
-        it->second.committed_generation != generation) return false;
+        it->second.committed_generation != generation)
+        return false;
     const auto head = exact_head(it->second.meta, path);
-    return head && it->second.exact_ready[*head] && exact_frontiers(it->second.meta)[*head] == frontier;
+    return head && it->second.exact_ready[*head] &&
+           exact_frontiers(it->second.meta)[*head] == frontier;
 }
 
 bool KVDiskCache::covers_exact_image(DiskImageStamp image) const {
-    return exact_head_ready(image.entry, image.generation, PrefixReusePath::AppendAtFrontier, image.frontier);
+    return exact_head_ready(image.entry, image.generation, PrefixReusePath::AppendAtFrontier,
+                            image.frontier);
 }
 
 std::optional<DiskRestoredHost>
@@ -5053,7 +5098,7 @@ bool KVDiskCache::claim(std::uint64_t entry_id, PrefixHash128 expected_hash_f,
             if (expected_reuse == PrefixReusePath::FullReset) return expected_reuse_base == 0;
             const auto head = exact_head(record.meta, expected_reuse);
             return head && record.exact_ready[*head] &&
-                exact_frontiers(record.meta)[*head] == expected_reuse_base;
+                   exact_frontiers(record.meta)[*head] == expected_reuse_base;
         }
         if (expected_reuse != PrefixReusePath::FullReset) {
             return has_planned_head(record.meta, expected_reuse, expected_reuse_base);
@@ -5075,7 +5120,7 @@ bool KVDiskCache::claim(std::uint64_t entry_id, PrefixHash128 expected_hash_f,
     if (spill_ && idle_rewrite_of(entry_id)) {
         demote_reclaim_spill_locked();
         spill_->direct_yielded = spill_->direct_pages != nullptr;
-        spill_->cancelled = true;
+        spill_->cancelled      = true;
         // A batch or the commit in flight holds payload_io_inflight_; its worker drops the
         // session when it drains (finish_payload_io, should_abandon_commit).
         if (payload_io_inflight_ == 0) { discard_spill(lock); }
@@ -5913,8 +5958,9 @@ void KVDiskCache::reset_failed_spill(std::uint64_t epoch, std::unique_lock<std::
 }
 
 bool KVDiskCache::idle_rewrite_of(std::uint64_t entry_id) const noexcept {
-    return spill_ && (!spill_->emergency || spill_->reclaim ||
-                      (spill_->direct_pages && !spill_->committed)) &&
+    return spill_ &&
+           (!spill_->emergency || spill_->reclaim ||
+            (spill_->direct_pages && !spill_->committed)) &&
            spill_->child_id == entry_id &&
            (spill_->action == SpillSession::Action::Extend ||
             spill_->action == SpillSession::Action::Refresh);
@@ -5950,7 +5996,7 @@ void KVDiskCache::write_meta_bin(std::uint64_t entry_id, const DiskMeta& meta, b
         throw std::runtime_error("injected rollback meta write failure");
     }
     const auto meta_bytes = encode_meta(meta);
-    const auto* magic = config_.fingerprint.qwen4 ? kQwen4MetaMagic : kDiskMetaMagic;
+    const auto* magic     = config_.fingerprint.qwen4 ? kQwen4MetaMagic : kDiskMetaMagic;
     if (meta_bytes.size() < 16 || std::memcmp(meta_bytes.data(), magic, 8) != 0) {
         throw std::runtime_error("KV disk meta encoding failed");
     }
@@ -6009,9 +6055,9 @@ void KVDiskCache::persist_checkpoints(SpillSession& session, std::unique_lock<st
     };
     if (config_.fingerprint.qwen4) {
         for (std::size_t i = 0; i < kExactKinds.size(); ++i) {
-            const auto bytes = session.exact_images[i];
-            session.draft.qwen4_ids[i] = pack_buf(reinterpret_cast<const std::uint8_t*>(bytes.data()),
-                                                  bytes.size(), kExactKinds[i]);
+            const auto bytes           = session.exact_images[i];
+            session.draft.qwen4_ids[i] = pack_buf(
+                reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size(), kExactKinds[i]);
         }
         return;
     }
@@ -6100,7 +6146,7 @@ void KVDiskCache::spill_page_batch(SpillSession& session, std::span<const Job> j
     if (kv_pool == nullptr) { return; }
     const std::uint8_t* image = main ? session.image.text : session.image.backend;
     const std::uint32_t pages = main ? session.image.text_pages : session.image.backend_pages;
-    const auto* direct = main ? session.direct_pages : nullptr;
+    const auto* direct        = main ? session.direct_pages : nullptr;
     if (image == nullptr && direct == nullptr) { return; }
     for (std::size_t i = 0; i < jobs.size(); ++i) {
         const Job& job = jobs[i];
@@ -6140,14 +6186,20 @@ void KVDiskCache::spill_page_batch(SpillSession& session, std::span<const Job> j
     try {
         auto* bounce = direct ? static_cast<std::uint8_t*>(direct_bounce_->data()) : nullptr;
         if (direct) {
-            if (jobs.size() * payload > direct_bounce_->size()) throw std::logic_error("disk spill bounce overflow");
+            if (jobs.size() * payload > direct_bounce_->size())
+                throw std::logic_error("disk spill bounce overflow");
+            const DirectGpuCopy transfer(direct_gpu_copy_epoch_);
             try {
                 for (std::size_t i = 0; i < jobs.size(); ++i) {
                     pack_paged_kv_logical_page_to_host(*direct, *kv_pool, jobs[i].logical_index,
                                                        bounce + i * payload, direct_stream_);
                 }
+                check_hip(hipStreamSynchronize(direct_stream_), "complete direct KV page spill");
+            } catch (...) {
+                // Optional spill can fail, but backing pages must remain owned until drained.
                 HIP_CHECK(hipStreamSynchronize(direct_stream_));
-            } catch (...) { (void)hipStreamSynchronize(direct_stream_); throw; }
+                throw;
+            }
         }
         records.reserve(jobs.size());
         for (const Job& job : jobs) {
@@ -6159,8 +6211,11 @@ void KVDiskCache::spill_page_batch(SpillSession& session, std::span<const Job> j
             std::memcpy(record.header.data(), kDiskPageMagic, 8);
             const std::uint32_t version = kDiskFormatVersion;
             std::memcpy(record.header.data() + 8, &version, 4);
-            if (direct) record.slices.emplace_back(bounce + (records.size() - 1) * payload, payload);
-            else ninfer::logical_page_host_slices(image, *kv_pool, pages, job.logical_index, record.slices);
+            if (direct)
+                record.slices.emplace_back(bounce + (records.size() - 1) * payload, payload);
+            else
+                ninfer::logical_page_host_slices(image, *kv_pool, pages, job.logical_index,
+                                                 record.slices);
             std::uint32_t page_crc = ~0U;
             record.parts.emplace_back(record.header.data(), kDiskPageHeaderBytes);
             for (const auto& slice : record.slices) {
@@ -6527,25 +6582,27 @@ bool KVDiskCache::prepare_spill(std::uint64_t ram_id, bool emergency,
         if (note_it == ram_notes_.end() || note_it->second.durable) { return false; }
     }
     SpillSession session;
-    session.ram_id = ram_id;
-    session.ticket = note_it->second.ticket;
+    session.ram_id    = ram_id;
+    session.ticket    = note_it->second.ticket;
     session.emergency = emergency;
     return install_spill(std::move(session), lock);
 }
 
 void KVDiskCache::set_exact_spill(SpillSession& s, std::span<const TokenId> ledger,
-                                 const std::array<ExactRamImage, 3>& heads) {
+                                  const std::array<ExactRamImage, 3>& heads) {
     if (ledger.empty() || ledger.size() != heads[0].frontier)
         throw std::logic_error("invalid disk continuation ledger");
     s.host.ledger.assign(ledger.begin(), ledger.end());
     s.host.execution_frontier = s.host.ledger_frontier = s.host.text_kv_valid = heads[0].frontier;
-    s.host.rewrite_frontier = heads[1].frontier;
+    s.host.rewrite_frontier                                                   = heads[1].frontier;
     s.host.rewrite_valid = heads[1].frontier != 0;
-    s.host.rewrite_kind = heads[1].path == PrefixReusePath::RestoreResponseCheckpoint
-        ? RewriteCheckpointKind::ResponseReplay : RewriteCheckpointKind::TurnClosure;
-    s.image.text_pages = pages_for_tokens(heads[0].frontier);
+    s.host.rewrite_kind  = heads[1].path == PrefixReusePath::RestoreResponseCheckpoint
+                               ? RewriteCheckpointKind::ResponseReplay
+                               : RewriteCheckpointKind::TurnClosure;
+    s.image.text_pages   = pages_for_tokens(heads[0].frontier);
     for (std::size_t i = 0; i < heads.size(); ++i) {
-        if (heads[i].frontier > ledger.size()) throw std::logic_error("invalid disk continuation head");
+        if (heads[i].frontier > ledger.size())
+            throw std::logic_error("invalid disk continuation head");
     }
     // The install step can replace the draft with a parent's metadata. Keep
     // the alternate heads on the source side until that decision is complete.
@@ -6553,11 +6610,11 @@ void KVDiskCache::set_exact_spill(SpillSession& s, std::span<const TokenId> ledg
 }
 
 bool KVDiskCache::install_spill(SpillSession session, std::unique_lock<std::mutex>& lock) {
-    const auto ram_id = session.ram_id;
-    const bool exact = config_.fingerprint.qwen4.has_value();
+    const auto ram_id               = session.ram_id;
+    const bool exact                = config_.fingerprint.qwen4.has_value();
     bool refresh_mtp_tail_identical = false;
-    bool acquired_disk_pin = false;
-    bool installed = false;
+    bool acquired_disk_pin          = false;
+    bool installed                  = false;
     try {
         if (ram_id) {
             // Source acquisition belongs to the timed spill and uses the same
@@ -6572,7 +6629,7 @@ bool KVDiskCache::install_spill(SpillSession session, std::unique_lock<std::mute
                 }
             } else {
                 session.image = config_.ram->host_kv(ram_id);
-                session.host = config_.ram->load_host(ram_id);
+                session.host  = config_.ram->load_host(ram_id);
             }
         }
         const std::uint64_t ticket = session.ticket;
@@ -6593,16 +6650,18 @@ bool KVDiskCache::install_spill(SpillSession session, std::unique_lock<std::mute
             session.child_id       = *id;
             session.draft.entry_id = session.child_id;
         } else {
-            const IndexEntry& parent   = require(ticket);
-            const DiskMeta& committed  = parent.meta;
-            const std::uint32_t e      = committed.execution_frontier;
-            const std::uint32_t e2     = session.host.execution_frontier;
-            const auto shared = exact ? static_cast<std::uint32_t>(
-                std::ranges::mismatch(session.host.ledger, parent.ledger).in1 - session.host.ledger.begin())
-                : static_cast<std::uint32_t>(longest_matching_prefix(
-                    session.host.ledger, session.host.identity, parent.ledger, parent.identity,
-                    static_cast<std::size_t>(std::min(e, e2)) + 1U));
-            const bool claimed_parent  = parent.pinned || session.direct_branch;
+            const IndexEntry& parent  = require(ticket);
+            const DiskMeta& committed = parent.meta;
+            const std::uint32_t e     = committed.execution_frontier;
+            const std::uint32_t e2    = session.host.execution_frontier;
+            const auto shared =
+                exact ? static_cast<std::uint32_t>(
+                            std::ranges::mismatch(session.host.ledger, parent.ledger).in1 -
+                            session.host.ledger.begin())
+                      : static_cast<std::uint32_t>(longest_matching_prefix(
+                            session.host.ledger, session.host.identity, parent.ledger,
+                            parent.identity, static_cast<std::size_t>(std::min(e, e2)) + 1U));
+            const bool claimed_parent = parent.pinned || session.direct_branch;
             if (!claimed_parent && e2 == e && shared >= e) {
                 // MTP slot E-1 also consumes ledger[E]. The execution-prefix
                 // identity alone does not prove the bridge tail is unchanged.
@@ -6643,10 +6702,11 @@ bool KVDiskCache::install_spill(SpillSession session, std::unique_lock<std::mute
         session.draft.rewrite_frontier        = session.host.rewrite_frontier;
         session.draft.hash_c_valid            = session.host.rewrite_valid;
         if (exact) {
-            session.draft.hash_f = {session.exact_heads[0].hash, 0};
-            session.draft.hash_c = {session.exact_heads[1].hash, 0};
+            session.draft.hash_f   = {session.exact_heads[0].hash, 0};
+            session.draft.hash_c   = {session.exact_heads[1].hash, 0};
             session.draft.rollback = {.frontier = session.exact_heads[2].frontier,
-                .hash = {session.exact_heads[2].hash, 0}, .kind = ContextCheckpointKind::TurnRollback};
+                                      .hash     = {session.exact_heads[2].hash, 0},
+                                      .kind     = ContextCheckpointKind::TurnRollback};
         } else {
             session.draft.hash_f = prefix_hash_at(session.host.ledger, session.host.identity,
                                                   session.host.execution_frontier);
@@ -6871,8 +6931,9 @@ bool KVDiskCache::install_spill(SpillSession session, std::unique_lock<std::mute
         }
         const std::uint64_t ledger_bytes = aligned_raw_bytes(
             static_cast<std::uint64_t>(session.host.ledger.size()) * sizeof(TokenId));
-        const std::uint64_t identity_bytes =
-            exact ? 0 : aligned_raw_bytes(static_cast<std::uint64_t>(session.host.identity.packed_bytes()));
+        const std::uint64_t identity_bytes = exact ? 0
+                                                   : aligned_raw_bytes(static_cast<std::uint64_t>(
+                                                         session.host.identity.packed_bytes()));
         // The old image stays owned until replacement publication, so admission
         // reserves every new extent without crediting the old image.
         const auto spill_extent = [&](std::uint64_t state_bytes) -> std::uint64_t {
@@ -6970,7 +7031,7 @@ bool KVDiskCache::install_spill(SpillSession session, std::unique_lock<std::mute
         {
             bool source_lost = false;
             if (session.action != SpillSession::Action::Create) {
-                const auto it = entries_.find(session.ticket);
+                const auto it      = entries_.find(session.ticket);
                 const bool claimed = rewrite_claimed();
                 if (session.direct_pages && claimed) {
                     direct_spill_->result.status = DeviceSpillResult::Status::Yielded;
@@ -6997,7 +7058,8 @@ bool KVDiskCache::install_spill(SpillSession session, std::unique_lock<std::mute
             return refuse(std::nullopt);
         }
         if (session.direct_pages && (worker_prepare_cancelled_.load(std::memory_order_acquire) ||
-                                     spill_source_quarantined(session))) return refuse(std::nullopt);
+                                     spill_source_quarantined(session)))
+            return refuse(std::nullopt);
         session.epoch = next_spill_epoch_++;
         if (next_spill_epoch_ == 0) { next_spill_epoch_ = 1; }
         if (spill_) { throw std::logic_error("concurrent KV disk spill installation"); }
@@ -7084,7 +7146,7 @@ void KVDiskCache::commit_spill(SpillSession& session, std::unique_lock<std::mute
     }
     session.draft.entry_id = session.child_id;
     const auto meta_bytes  = encode_meta(session.draft);
-    const auto* magic = config_.fingerprint.qwen4 ? kQwen4MetaMagic : kDiskMetaMagic;
+    const auto* magic      = config_.fingerprint.qwen4 ? kQwen4MetaMagic : kDiskMetaMagic;
     if (meta_bytes.size() < 16 || std::memcmp(meta_bytes.data(), magic, 8) != 0) {
         drop_spill(session);
         return;
@@ -7377,8 +7439,9 @@ void KVDiskCache::install_committed_entry(SpillSession& session, PreparedPublica
         session.committed = true;
         if (session.direct_pages && mark_durable) {
             direct_spill_->result = {DeviceSpillResult::Status::Durable,
-                {session.child_id, require(session.child_id).committed_generation,
-                 session.draft.execution_frontier}};
+                                     {session.child_id,
+                                      require(session.child_id).committed_generation,
+                                      session.draft.execution_frontier}};
         }
         bump_version();
         bump_durable_generation();
@@ -7414,8 +7477,10 @@ void KVDiskCache::install_committed_entry(SpillSession& session, PreparedPublica
                 .count();
         save_seconds_ += elapsed;
         pending_save_seconds_ += elapsed;
-        if (config_.fingerprint.qwen4 && !mark_durable) note_drop(KvDiskDropReason::Persist);
-        else ++captures_;
+        if (config_.fingerprint.qwen4 && !mark_durable)
+            note_drop(KvDiskDropReason::Persist);
+        else
+            ++captures_;
         // Any newly durable entry can satisfy a waiting reclaim.
         reclaim_ram_ = 0;
     }
@@ -7988,6 +8053,20 @@ void KVDiskCache::join_submitted_restore(hipStream_t stream) {
     }
 }
 
+std::optional<std::uint64_t> KVDiskCache::idle_gpu_copy_epoch() const {
+    const auto epoch = direct_gpu_copy_epoch_.load();
+    if (epoch % 2 != 0) return std::nullopt;
+    // Restore submission is Engine-owned; its already-queued DMA and scatter may
+    // continue after the scheduler proceeds to decode. SSD reads alone do not count.
+    for (const auto stream : {state_h2d_stream_, page_scatter_stream_}) {
+        if (!stream) continue;
+        const auto status = hipStreamQuery(stream);
+        if (status == hipErrorNotReady) return std::nullopt;
+        check_hip(status, "query KV disk copy stream");
+    }
+    return epoch == direct_gpu_copy_epoch_.load() ? std::optional{epoch} : std::nullopt;
+}
+
 bool KVDiskCache::restore_setup_ready(std::uint64_t entry_id) const {
     std::lock_guard lock(mutex_);
     if (stopping_) { return true; }
@@ -8011,13 +8090,15 @@ bool KVDiskCache::restore_setup_ready(std::uint64_t entry_id) const {
 
 std::uint64_t KVDiskCache::restore_device(std::uint64_t entry_id, const DiskRestoreTarget& target) {
     if (config_.fingerprint.qwen4) {
-        if (!target.exact_unpack || target.text_pool != config_.text_pool || !target.text || target.backend)
+        if (!target.exact_unpack || target.text_pool != config_.text_pool || !target.text ||
+            target.backend)
             throw std::invalid_argument("Qwen4 disk restore target does not match its pool");
     } else {
         if (target.text_pool == nullptr ||
             disk_semantics(target.text_semantics) != config_.fingerprint.text_semantics ||
             (target.backend_pool != nullptr) != target.backend_semantics.has_value() ||
-            target.backend_semantics.has_value() != config_.fingerprint.backend_semantics.has_value()) {
+            target.backend_semantics.has_value() !=
+                config_.fingerprint.backend_semantics.has_value()) {
             throw std::invalid_argument("disk restore fixed-codec identity mismatch");
         }
         validate_codec_pool(*target.text_pool, target.text_semantics);
@@ -8334,7 +8415,7 @@ void KVDiskCache::start_restore_state_h2d_locked(hipStream_t stream) {
             copies_timed_ = true;
         }
     }
-    bool copied_state   = false;
+    bool copied_state = false;
     if (restore_target_->exact_unpack) {
         state_arena_h2d_pending_ = true;
         restore_target_->exact_unpack(restore_state_slices_.exact_current,
@@ -9124,20 +9205,24 @@ void KVDiskCache::load_restore_state_locked(std::unique_lock<std::mutex>& lock) 
         if (config_.fingerprint.qwen4 && !abort_stale()) {
             const std::size_t head = use_head ? 2 : is_rewrite_checkpoint_restore(reuse) ? 1 : 0;
             state_slices.exact_current = restore_state_capacity_.exact_current;
-            auto current = state_slices.exact_current;
+            auto current               = state_slices.exact_current;
             std::vector<StateDecodeJob> jobs;
-            jobs.push_back({meta.qwen4_ids[head], kExactKinds[head], current.data(), current.size(), true});
+            jobs.push_back(
+                {meta.qwen4_ids[head], kExactKinds[head], current.data(), current.size(), true});
             if (unpack_rewrite && meta.rewrite_valid && meta.rewrite_frontier <= reuse_base) {
                 auto saved = head == 1 ? current : restore_state_capacity_.exact_rewrite;
                 state_slices.exact_rewrite = saved;
-                if (head != 1) jobs.push_back({meta.qwen4_ids[1], kExactKinds[1], saved.data(), saved.size(), true});
+                if (head != 1)
+                    jobs.push_back(
+                        {meta.qwen4_ids[1], kExactKinds[1], saved.data(), saved.size(), true});
             }
             // The index describes a previously validated generation. Recheck the bytes
             // actually read, independently of readiness, before submitting any state copy.
             failed = !decode_state_parallel(jobs) ||
-                !config_.exact_image_ready(std::as_bytes(current), reuse_base) ||
-                (!state_slices.exact_rewrite.empty() && !config_.exact_image_ready(
-                    std::as_bytes(state_slices.exact_rewrite), meta.rewrite_frontier));
+                     !config_.exact_image_ready(std::as_bytes(current), reuse_base) ||
+                     (!state_slices.exact_rewrite.empty() &&
+                      !config_.exact_image_ready(std::as_bytes(state_slices.exact_rewrite),
+                                                 meta.rewrite_frontier));
         } else if (!abort_stale()) {
             try {
                 checkpoint_prepare         = std::jthread([&] {

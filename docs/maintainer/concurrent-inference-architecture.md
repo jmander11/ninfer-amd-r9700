@@ -926,7 +926,7 @@ commit for surviving row b:
 
 An Op writes only the physical state permitted for this round and does not own the committed frontier. The graph also does not advance a compact-row position or selector in place into "next-round state"; the authoritative cursor is updated by `SequenceState` at the boundary commit, and the next round generates controls from the new row mapping. This lets rows move freely, without vectorized scalar helpers or persistent row-local state.
 
-An ordinary round licenses exactly one token for each uncancelled row. EOS, stop, or the generation limit can make that token a terminal token, but the model state and the output of the same row are not cut at different frontiers. Cancellation is the only ordinary boundary outcome that can discard a whole row's provisional result; that `SequenceState` is then released.
+An ordinary round licenses exactly one token for each healthy, uncancelled row. EOS, stop, or the generation limit can make that token a terminal token, but the model state and the output of the same row are not cut at different frontiers. Cancellation or a request-local failure discards the row's provisional result. A row whose output fails completed-call validation is retired; its peers resolve and publish normally.
 
 Qwen3 ordinary GDN calls the existing width-1 Snapshot leaf with `initial_state_slots=lanes` and `snapshot_base_slots=lanes`. After fully reading the row's initial checkpoint, the leaf overwrites the same current slot in place, so it produces no speculative trajectory and needs no additional state slot.
 
@@ -1164,8 +1164,10 @@ widths beyond the largest funded row, then scores the sum of per-row expected pu
 replay interval spans the prior committed-tap append through target verification and selection,
 including the PLE handoff; it excludes Engine resolution. The existing result fence settles the
 event without another wait. Timing is fitted at the original B, K and maximum committed context.
-Timing is ineligible when the KV copy stream is busy, including when a retired copy still owns DMA. Startup brackets with K1
-and the ceiling. Unknown arm costs can borrow from the width fit at the same or nearest B.
+Timing is ineligible when the KV copy stream or a disk restore stream is busy at the start, or when
+background direct-spill DMA overlaps the replay interval, even if it starts and finishes inside that
+interval. A copy still counts after its original request retires. SSD-only I/O does not count as a
+GPU copy. Startup brackets with K1 and the ceiling. Unknown arm costs can borrow from the width fit at the same or nearest B.
 There is no switch penalty or minimum K.
 
 Request-local evidence resets on a new request or law change. It ages on a completed K0 walk,
@@ -1235,9 +1237,9 @@ active slot/state:   admission ──────────── model finish
 retained state:                                 optional ───── eviction/reuse
 ```
 
-A GPU execution or state-integrity failure is an Engine-wide failure: admission stops, active and queued requests end with unavailable/failure, and serving can resume only after the Engine is recreated. The Scheduler does not guess that some row of a failed shared round can safely continue. Host-side invariant and allocation failures reaching the worker loop are Engine-wide too: the scheduler admits and grows only what its accounting proves fits, so a refused KV or arena reservation is a scheduler fault to surface, not memory pressure to absorb. The worker writes the failure, every lane's scheduling and entitlement state and both KV pools' page counters to stderr before failing the outstanding requests; a refused pool or arena reservation names the requested and available capacity.
+A GPU execution or state-integrity failure is an Engine-wide failure: admission stops, active and queued requests end with unavailable/failure, and serving can resume only after the Engine is recreated. The Scheduler does not guess that some row of a failed shared round can safely continue. Host-side invariant and allocation failures reaching the worker loop are Engine-wide too: the scheduler admits and grows only what its accounting proves fits, so a refused KV or arena reservation is a scheduler fault to surface, not memory pressure to absorb. The executor writes the failure, every lane's scheduling and entitlement state and both KV pools' page counters to stderr before failing the outstanding requests; a refused pool or arena reservation names the requested and available capacity.
 
-Target selection reports nonfinite eligible raw logits in lane-owned, per-verification-column status words. The Program clears them before each round and validates every live target column before returning generated tokens. Suppressed tokens do not set status, and status from inactive columns does not affect the publication decision. A reported nonfinite target logit is a state-integrity failure under the Engine-wide policy above. MTP proposal argmax returns an in-domain placeholder when no ordered maximum exists, keeping device gathers safe while the host awaits target validation. Immutable Device Graph replay uses the same status storage and publication checks as eager execution.
+Target selection reports nonfinite eligible raw logits in lane-owned, per-verification-column status words. The Program clears them before each round and validates every live target column before returning generated tokens. Suppressed tokens do not set status, and status from inactive columns does not affect the publication decision. A reported nonfinite target logit is a state-integrity failure under the Engine-wide policy above. MTP proposal argmax returns an in-domain placeholder when no ordered maximum exists, keeping device gathers safe while the host awaits target validation. Immutable Device Graph replay uses the same status storage and publication checks as eager execution. A Qwen4 n-gram page read retries the same aligned range up to twice on EIO, before that page supplies model input. Persistent demand-read failure remains Engine-wide, including through synchronous scoring; a failed DFlash gather is never submitted to target verification.
 
 ---
 
@@ -1374,7 +1376,9 @@ If T has already finished in time, or the early completion of another active req
 
 ### Idle maintenance and scoring ownership
 
-Idle KV copy readiness and spill submission run under execution ownership after rechecking the queue and active slots. Qwen4 also wakes without ingress at the next retained-lane deadline. It exempts the newest idle lane, otherwise expires the oldest eligible lane under whole-extent pressure, skips capturing disposable state, and retries failures without refreshing recency. In-flight preservation is polled even if pressure subsides or its lane becomes exempt; an exempt lane is not released. The queue mutex is released before any Program or HIP call. If scoring holds execution ownership while slots appear empty, the worker skips Program access and retries after a bounded wait. A short idle-maintenance mutex serializes this host submission section with `score_many` admission, so maintenance alone cannot make an otherwise idle Engine report overloaded. Scoring releases that mutex after reserving execution ownership; normal decode never takes it.
+Idle KV copy readiness and spill submission run under execution ownership after rechecking the queue and active slots. Qwen4 also wakes without ingress at the next retained-lane deadline. It exempts the newest idle lane, otherwise expires the oldest eligible lane under whole-extent pressure, skips capturing disposable state, and retries failures without refreshing recency. In-flight preservation is polled even if pressure subsides or its lane becomes exempt; an exempt lane is not released. The queue mutex is released before any Program or HIP call. If scoring holds execution ownership while slots appear empty, the worker skips Program access and retries after a bounded wait. A short idle-maintenance mutex serializes this host submission section with `score_many` admission, so maintenance alone cannot make an otherwise idle Engine report overloaded. Scoring releases that mutex after reserving execution ownership; normal decode never takes it. An idle-maintenance integrity failure closes admission before releasing execution, so a waiting scorer cannot enter the failed Program.
+
+The public Engine validates scoring inputs before execution. Idle scoring funds its target KV reservation before prefill or teacher-forced decode, reclaiming optional retained lanes when necessary. If the score cannot fit the resolved pool even without retention, it is refused without closing admission. A reservation failure after funding, an internal plan or state mismatch, and exhausted Qwen4 demand I/O are Engine-wide failures.
 
 ### Constrained output and grammar exchange
 

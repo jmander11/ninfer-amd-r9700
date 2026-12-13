@@ -910,6 +910,15 @@ int main() {
         writer.write_request_rejected(rejected_context);
         writer.write_request_error(context, "generation failed");
     }
+    const auto hard_link = std::filesystem::path(log_path.string() + ".hardlink");
+    std::filesystem::create_hard_link(log_path, hard_link);
+    bool protected_table_rejected = false;
+    try {
+        JsonlRequestLog unsafe(hard_link.string(), {}, log_path);
+    } catch (const std::invalid_argument&) { protected_table_rejected = true; }
+    std::filesystem::remove(hard_link);
+    failures +=
+        check(protected_table_rejected, "request log accepted a hard link to the n-gram table");
     std::ifstream input(log_path);
     std::string preparation_line;
     std::string first_line;

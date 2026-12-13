@@ -4,6 +4,7 @@
 #include "ninfer/ops/scalar.h"
 #include "targets/qwen4/impl/runtime/program.h"
 #include "targets/qwen4/impl/runtime/speculation.h"
+#include "targets/qwen4_35b_a3b/impl/expert_placement_prior.h"
 #include "targets/qwen4_35b_a3b/impl/load/binder.h"
 
 #include <ninfer/targets/qwen3/prepared_prompt.h>
@@ -1615,7 +1616,7 @@ int main(int argc, char** argv) {
         const ninfer::artifact::Reader reader(argv[2]);
         const leaf::LoadedModel model(reader, device, nullptr, options.draft_tokens.has_value());
         q::Program program(device, model.view(), q::ExpertRecordSource(model.expert_records()),
-                           model.ngram_constants(), argv[3], options);
+                           leaf::kExpertRouteCounts, model.ngram_constants(), argv[3], options);
         report(program, device);
         if (sizing) {
             program.open(0, 1);

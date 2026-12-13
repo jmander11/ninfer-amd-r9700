@@ -80,13 +80,13 @@ int main(int argc, char** argv) {
                                                             std::move(load_progress_options));
         const auto load_start = Clock::now();
         ninfer::serve::StartupWatchdog startup;
-        startup.progress("request log", 0);
-        server.open_request_log();
         startup.progress("artifact inspection", 0);
         ninfer::targets::TargetStartup artifact(options.artifact_path);
         const auto target = artifact.kind();
         parsed.resolve(target, artifact.has_qwen4_dflash_companion());
         ninfer::product::validate_startup_artifact(artifact, options);
+        startup.progress("request log", 0);
+        server.open_request_log();
         const auto rendered_progress = load_progress.callback();
         ninfer::LoadProgress guarded_progress{
             .callback = [&](std::string_view phase, std::uint64_t done, std::uint64_t total) {

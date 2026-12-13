@@ -99,7 +99,7 @@ struct DiskMatch {
     std::uint32_t reuse_base           = 0;
     PrefixHash128 hash_f{};
     std::uint32_t execution_frontier = 0;
-    std::uint32_t rewrite_frontier = 0; // exact continuation head, if present
+    std::uint32_t rewrite_frontier   = 0; // exact continuation head, if present
 };
 
 // A caller-owned pinned image set that the restore decodes one saved checkpoint slot (matched
@@ -176,7 +176,8 @@ struct DiskRestoreTarget {
 
     hipStream_t stream = nullptr;
     // The Qwen4 adapter validates its selected images before enqueuing state H2D.
-    std::function<void(std::span<const std::uint8_t>, std::span<const std::uint8_t>, hipStream_t)> exact_unpack;
+    std::function<void(std::span<const std::uint8_t>, std::span<const std::uint8_t>, hipStream_t)>
+        exact_unpack;
 };
 
 struct ExactDiskSource {
@@ -185,9 +186,9 @@ struct ExactDiskSource {
     std::array<std::span<const std::byte>, 3> state;
     std::array<std::span<const std::byte>, 3> headers;
     const PagedKVAllocation* pages = nullptr;
-    hipStream_t stream = nullptr;
-    std::uint64_t parent = 0;
-    bool branch = false;
+    hipStream_t stream             = nullptr;
+    std::uint64_t parent           = 0;
+    bool branch                    = false;
 };
 
 struct DiskImageStamp {
@@ -305,7 +306,8 @@ struct DiskOpenConfig {
 };
 
 [[nodiscard]] DiskFingerprint make_qwen4_disk_fingerprint(std::string model, std::string weights,
-    std::string content, Qwen4DiskProfile, const PagedKVPool&);
+                                                          std::string content, Qwen4DiskProfile,
+                                                          const PagedKVPool&);
 
 class KVDiskCache {
 public:
@@ -321,15 +323,16 @@ public:
                                                       std::span<const PrefixHash128> hash_chain,
                                                       const ReuseBackendPolicy& policy = {});
     [[nodiscard]] std::optional<DiskMatch> plan_exact(std::span<const TokenId>,
-                                                       std::span<const std::uint64_t>) const;
+                                                      std::span<const std::uint64_t>) const;
     // One bounded direct spill. The caller keeps mapped pages and state immutable
     // until finish_device_spill; no image-sized host KV allocation is made.
     [[nodiscard]] bool begin_device_spill(const ExactDiskSource&);
     [[nodiscard]] bool device_spill_pending() const;
-    [[nodiscard]] std::optional<DeviceSpillResult> finish_device_spill(bool wait, bool cancel = false);
+    [[nodiscard]] std::optional<DeviceSpillResult> finish_device_spill(bool wait,
+                                                                       bool cancel = false);
     [[nodiscard]] bool covers_exact_image(DiskImageStamp) const;
-    [[nodiscard]] bool exact_head_ready(std::uint64_t id, std::uint64_t generation,
-                                        PrefixReusePath, std::uint32_t frontier) const;
+    [[nodiscard]] bool exact_head_ready(std::uint64_t id, std::uint64_t generation, PrefixReusePath,
+                                        std::uint32_t frontier) const;
     // A nonzero `expected_committed_generation` that no longer matches the entry (a claim that
     // landed during an idle rewrite whose rollback failed) throws CacheRestoreFailure.
     [[nodiscard]] std::optional<DiskRestoredHost>
@@ -394,6 +397,14 @@ public:
     void pump_restore(hipStream_t stream);
     // Joins only already-submitted scatter copies; never waits for future SSD reads.
     void join_submitted_restore(hipStream_t stream);
+    // Decode timing: snapshot idle device streams, then compare the direct-spill epoch
+    // after replay to catch background DMA that began (even if it ended) during the round.
+    [[nodiscard]] std::optional<std::uint64_t> idle_gpu_copy_epoch() const;
+
+    [[nodiscard]] bool gpu_copy_epoch_unchanged(std::uint64_t epoch) const noexcept {
+        return direct_gpu_copy_epoch_.load() == epoch;
+    }
+
     void cancel_restore();
     // The non-blocking half of cancel_restore: stops issuing restore work. Reads, state decode
     // and H2D already in flight keep running until restore_cancel_settled().
@@ -785,8 +796,8 @@ private:
         std::array<std::span<const std::byte>, 3> exact_images{};
         std::array<ExactRamImage, 3> exact_heads{};
         const PagedKVAllocation* direct_pages = nullptr;
-        bool direct_branch = false;
-        bool direct_yielded = false;
+        bool direct_branch                    = false;
+        bool direct_yielded                   = false;
         RamRestoredHost host;
         std::vector<EncodedStateBlob> encoded_state;
         std::size_t next_encoded_state = 0;
@@ -1119,7 +1130,8 @@ private:
     bool install_spill(SpillSession, std::unique_lock<std::mutex>&);
     void start_device_spill(std::unique_lock<std::mutex>&);
     void reset_spill() noexcept;
-    void set_exact_spill(SpillSession&, std::span<const TokenId>, const std::array<ExactRamImage, 3>&);
+    void set_exact_spill(SpillSession&, std::span<const TokenId>,
+                         const std::array<ExactRamImage, 3>&);
     [[nodiscard]] bool device_spill_startable() const noexcept;
     void spill_one_page(SpillSession& session, std::uint32_t pool, std::uint32_t logical,
                         std::unique_lock<std::mutex>& lock);
@@ -1526,6 +1538,7 @@ private:
     std::atomic<bool> force_zstd_fail_{false};
     std::filesystem::path canonical_location_;
     std::vector<std::uint64_t> branch_shared_ids_;
+
     struct DirectSpill {
         enum class Phase { Requested, Preparing, Installed, Settled };
         Phase phase = Phase::Requested;
@@ -1534,10 +1547,12 @@ private:
         std::array<std::vector<std::byte>, 3> headers;
         DeviceSpillResult result;
     };
+
     std::optional<DirectSpill> direct_spill_;
     std::optional<PinnedHostBuffer> direct_bounce_, direct_states_;
+    std::atomic<std::uint64_t> direct_gpu_copy_epoch_{0};
     hipStream_t direct_stream_ = nullptr;
-    hipEvent_t direct_ready_ = nullptr;
+    hipEvent_t direct_ready_   = nullptr;
 };
 
 DiskFingerprint

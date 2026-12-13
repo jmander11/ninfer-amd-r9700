@@ -1,6 +1,6 @@
 #include "decode_graph.h"
 
-#include "device.h"
+#include "runtime_hip_error.h"
 
 #include <cstdio>
 #include <stdexcept>
@@ -58,7 +58,8 @@ DecodeGraphDefinition& DecodeGraphDefinition::operator=(DecodeGraphDefinition&& 
 
 void DecodeGraphDefinition::capture(hipStream_t stream, const std::function<void()>& body) {
     reset();
-    HIP_CHECK(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
+    check_hip(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal),
+              "begin HIP graph capture");
 
     try {
         body();
@@ -71,7 +72,7 @@ void DecodeGraphDefinition::capture(hipStream_t stream, const std::function<void
     const hipError_t error = hipStreamEndCapture(stream, &graph);
     if (error != hipSuccess) {
         destroy_graph(graph);
-        HIP_CHECK(error);
+        check_hip(error, "end HIP graph capture");
     }
     graph_ = graph;
 }
@@ -117,19 +118,19 @@ void DecodeGraphExecutable::instantiate(const DecodeGraphDefinition& definition)
         hipGraphInstantiate(&exec_, definition.graph_, &error_node, log, sizeof(log));
     if (error != hipSuccess) {
         destroy_graph_exec(exec_);
-        throw std::runtime_error(std::string("HIP Graph instantiate failed: ") +
-                                 hipGetErrorString(error) + ": " + log);
+        (void)hipGetLastError();
+        throw RuntimeHipError(error, std::string("instantiate HIP graph: ") + log);
     }
 }
 
 void DecodeGraphExecutable::upload(hipStream_t stream) {
     if (!ready()) { throw std::logic_error("cannot upload an empty HIP Graph executable"); }
-    HIP_CHECK(hipGraphUpload(exec_, stream));
+    check_hip(hipGraphUpload(exec_, stream), "upload HIP graph");
 }
 
 void DecodeGraphExecutable::launch(hipStream_t stream) {
     if (!ready()) { throw std::logic_error("cannot launch an empty HIP Graph executable"); }
-    HIP_CHECK(hipGraphLaunch(exec_, stream));
+    check_hip(hipGraphLaunch(exec_, stream), "launch HIP graph");
 }
 
 bool DecodeGraphExecutable::ready() const noexcept { return exec_ != nullptr; }

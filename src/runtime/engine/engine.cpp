@@ -202,9 +202,10 @@ Engine::Engine(EngineOptions options)
     : Engine(std::move(options), targets::TargetStartup(options.artifact_path)) {}
 
 Engine::Engine(EngineOptions&& options, targets::TargetStartup startup) {
-    if (options.artifact_path != startup.reader_.path()) {
+    if (std::filesystem::absolute(options.artifact_path) != startup.reader_.path()) {
         throw std::invalid_argument("Engine artifact_path differs from the inspected artifact");
     }
+    options.artifact_path = startup.reader_.path();
     targets::validate_target_startup(options, startup.kind());
     impl_ = std::make_shared<Impl>(std::move(options), startup.reader_, startup.kind(),
                                    startup.inspection_seconds());
@@ -384,6 +385,27 @@ std::vector<ScoreResult> Engine::score_many(std::vector<PreparedPrompt> prompts,
                                context_capacity_error(count, impl_->options.max_context));
         }
         const ScoreOptions& option = options[i];
+        switch (option.schedule) {
+        case ScoreSchedule::Prefill:
+            break;
+        case ScoreSchedule::Decode:
+            if (impl_->target_kind == targets::TargetKind::Qwen4_35B_A3B) {
+                throw std::invalid_argument("Qwen4 supports only the prefill scoring schedule");
+            }
+            if (impl_->options.speculative.backend == SpeculativeBackend::DFlash) {
+                throw std::invalid_argument(
+                    "decode score does not yet teacher-force DFlash; use ordinary or MTP");
+            }
+            if (prompt.impl_->summary.has_media) {
+                throw std::invalid_argument("decode score is text-only");
+            }
+            break;
+        default:
+            throw std::invalid_argument("unknown scoring schedule");
+        }
+        if (prompt.impl_->summary.has_media && !impl_->options.enable_vision) {
+            throw std::invalid_argument("Vision is disabled for this Engine");
+        }
         if (count < 2 || (option.schedule == ScoreSchedule::Decode && count < 3)) {
             throw std::invalid_argument("score sequence has too few tokens for its schedule");
         }

@@ -6,12 +6,16 @@
 
 #include "ninfer/engine.h"
 
+#include <hip/hip_runtime.h>
+
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <optional>
 #include <string>
@@ -22,6 +26,19 @@
 namespace {
 
 constexpr std::uint32_t kOutputs = 48;
+
+struct UploadFault {
+    int remaining        = 0;
+    bool at_completion   = false;
+    bool injected        = false;
+    bool drained         = false;
+    bool destroyed_early = false;
+    std::array<hipGraphExec_t, 2> queued{};
+    hipStream_t stream = nullptr;
+};
+
+UploadFault upload_fault;
+std::atomic<bool> hold_decode_for_submissions{false};
 
 // Same-route agreement: the scoring Engine replays the ordinary decode that produced the record,
 // so only the two FP32 log-sum-exp reductions differ.
@@ -349,13 +366,155 @@ int check_concurrent_rows(ninfer::Engine& engine, const Run& solo,
     return 0;
 }
 
+int qualify_upload_failure(ninfer::EngineOptions options) {
+    options.kv_capacity = ninfer::KvCapacityPolicy::explicit_capacity(2 * options.max_context);
+    for (const bool completion : {false, true}) {
+        upload_fault  = {.remaining = 2, .at_completion = completion};
+        bool reported = false;
+        try {
+            ninfer::Engine engine(options);
+        } catch (const std::runtime_error& error) {
+            const std::string_view operation =
+                completion ? "complete 27B decode graph upload" : "upload HIP graph";
+            reported = std::string_view(error.what()).find(operation) != std::string_view::npos;
+        }
+        if (!reported || !upload_fault.injected || !upload_fault.drained ||
+            upload_fault.destroyed_early || upload_fault.queued[0] || upload_fault.queued[1]) {
+            return fail("graph upload failure", "submitted uploads were not drained before unwind");
+        }
+        ninfer::Engine engine(options);
+        auto request                              = raw_options(std::nullopt);
+        request.execution.requested_output_tokens = 4;
+        const auto result = engine.generate(engine.prepare_tokens({42}), request);
+        if (result.generated_token_ids.size() != 4) {
+            return fail("graph upload failure",
+                        "Engine recreation did not decode with the same codec");
+        }
+        std::cout << "second upload OOM at " << (completion ? "completion" : "submission")
+                  << "; drain preceded executable destruction; recreation decoded\n";
+    }
+    return 0;
+}
+
+int qualify_score_reclaim(const ninfer::EngineOptions& options) {
+    ninfer::Engine engine(options);
+    auto request                              = raw_options(std::nullopt);
+    request.execution.requested_output_tokens = 4;
+    request.execution.allow_prefix_reuse      = true;
+    for (auto schedule : {ninfer::ScoreSchedule::Prefill, ninfer::ScoreSchedule::Decode}) {
+        auto one                    = engine.prepare_tokens(std::vector<ninfer::TokenId>(16, 42));
+        auto two                    = engine.prepare_tokens(std::vector<ninfer::TokenId>(16, 43));
+        hold_decode_for_submissions = true;
+        const auto release          = [] {
+            hold_decode_for_submissions = false;
+            hold_decode_for_submissions.notify_all();
+        };
+        ninfer::GenerationHandle first, second;
+        try {
+            first  = engine.submit(std::move(one), request);
+            second = engine.submit(std::move(two), request);
+        } catch (...) {
+            release();
+            throw;
+        }
+        release();
+        if (first.wait().generated_token_ids.size() != 4 ||
+            second.wait().generated_token_ids.size() != 4 ||
+            engine.runtime_stats().gpu_kv_main_entitled_pages != 2) {
+            return fail("score reclaim", "two one-page requests did not retire into retained KV");
+        }
+        const auto score = engine.score(
+            engine.prepare_tokens(std::vector<ninfer::TokenId>(options.max_context, 44)),
+            {.schedule = schedule, .skip_tokens = options.max_context - 2});
+        if (score.tokens_scored != 1 || score.non_finite || !engine.available() ||
+            engine.runtime_stats().gpu_kv_main_entitled_pages != 0) {
+            return fail("score reclaim", "full-context score failed to reclaim and release KV");
+        }
+    }
+    const auto next = engine.generate(engine.prepare_tokens({45}), request);
+    if (next.generated_token_ids.size() != 4) {
+        return fail("score reclaim", "subsequent generation did not complete");
+    }
+    std::cout << "both score schedules reclaimed retained KV; subsequent generation decoded\n";
+    return 0;
+}
+
 } // namespace
 
-int main() {
-    const char* artifact = std::getenv("NINFER_R9700_WEIGHTS");
-    if (artifact == nullptr || *artifact == '\0') {
+extern "C" hipError_t __real_hipGraphUpload(hipGraphExec_t, hipStream_t);
+extern "C" hipError_t __real_hipStreamSynchronize(hipStream_t);
+extern "C" hipError_t __real_hipGraphExecDestroy(hipGraphExec_t);
+extern "C" hipError_t __real_hipGraphLaunch(hipGraphExec_t, hipStream_t);
+
+extern "C" hipError_t __wrap_hipGraphUpload(hipGraphExec_t graph, hipStream_t stream) {
+    if (!upload_fault.remaining) return __real_hipGraphUpload(graph, stream);
+    const auto index = 2 - upload_fault.remaining--;
+    if (index == 1 && !upload_fault.at_completion) {
+        upload_fault.injected = true;
+        return hipErrorOutOfMemory;
+    }
+    const auto status = __real_hipGraphUpload(graph, stream);
+    if (status == hipSuccess) {
+        upload_fault.queued[index] = graph;
+        upload_fault.stream        = stream;
+    }
+    return status;
+}
+
+extern "C" hipError_t __wrap_hipStreamSynchronize(hipStream_t stream) {
+    const auto status = __real_hipStreamSynchronize(stream);
+    if (status == hipSuccess && upload_fault.queued[0] && stream == upload_fault.stream) {
+        if (upload_fault.at_completion && upload_fault.queued[1] && !upload_fault.injected) {
+            upload_fault.injected = true;
+            return hipErrorOutOfMemory;
+        }
+        if (upload_fault.injected) upload_fault.drained = true;
+    }
+    return status;
+}
+
+extern "C" hipError_t __wrap_hipGraphExecDestroy(hipGraphExec_t graph) {
+    for (auto& queued : upload_fault.queued) {
+        if (graph && graph == queued) {
+            upload_fault.destroyed_early |= !upload_fault.drained;
+            queued = nullptr;
+        }
+    }
+    return __real_hipGraphExecDestroy(graph);
+}
+
+extern "C" hipError_t __wrap_hipGraphLaunch(hipGraphExec_t graph, hipStream_t stream) {
+    hold_decode_for_submissions.wait(true);
+    return __real_hipGraphLaunch(graph, stream);
+}
+
+int main(int argc, char** argv) {
+    const char* weights = std::getenv("NINFER_R9700_WEIGHTS");
+    if (weights == nullptr || *weights == '\0') {
         std::cout << "skip: NINFER_R9700_WEIGHTS is not set\n";
         return 77;
+    }
+    const auto relative  = std::filesystem::absolute(weights)
+                               .lexically_relative(std::filesystem::current_path())
+                               .string();
+    const char* artifact = relative.c_str();
+    if (argc == 3) {
+        auto options                 = base_engine_options(artifact);
+        options.max_concurrency      = 2;
+        const std::string_view codec = argv[2];
+        if (codec == "fp8-int4")
+            options.kv_cache_format = ninfer::KvCacheFormat::Fp8KInt4V;
+        else if (codec == "tq-k4-v3")
+            options.kv_cache_format = ninfer::KvCacheFormat::TqK4V3;
+        else if (codec != "nvfp4")
+            return fail("arguments", "unknown KV codec");
+        const std::string_view mode = argv[1];
+        if (mode == "--upload-failure") return qualify_upload_failure(options);
+        if (mode == "--score-reclaim") return qualify_score_reclaim(options);
+    }
+    if (argc != 1) {
+        return fail("arguments",
+                    "expected --upload-failure CODEC, --score-reclaim CODEC or no arguments");
     }
 
     const std::string story =

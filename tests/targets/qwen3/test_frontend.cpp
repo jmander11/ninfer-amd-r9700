@@ -4297,7 +4297,12 @@ int test_qwen4_frontend() {
     failures +=
         check(verify_round(tools, open), "Qwen4 packed masks rejected a native call prefix");
     (void)tools.preview(open, 100, ninfer::FinishReason::OutputLimit);
-    failures += check(tools.commit_preview().empty(), "Qwen4 published an incomplete call header");
+    const auto header = tools.commit_preview();
+    using ninfer::ToolCallDeltaKind;
+    failures += check(header.size() == 1 && header[0].tool_call &&
+                          header[0].tool_call->kind == ToolCallDeltaKind::Start &&
+                          header[0].tool_call->name == "lookup" && tools.tool_calls().empty(),
+                      "Qwen4 did not provisionally publish the declared function header");
     auto premature = tokenizer.encode("<parameter=query>\n123 ");
     premature.push_back(fi::kQwen4ToolCloseId);
     failures +=
@@ -4305,8 +4310,25 @@ int test_qwen4_frontend() {
                   !verify_round(tools, std::array{248046}),
               "Qwen4 masks confused native close, literal markup or EOS inside an argument");
     (void)tools.preview(tool_body, 100, ninfer::FinishReason::OutputLimit);
-    failures +=
-        check(tools.commit_preview().empty(), "Qwen4 published arguments before a native close");
+    const auto prefix = tools.commit_preview();
+    failures += check(prefix.size() == 1 && prefix[0].tool_call &&
+                          prefix[0].tool_call->kind == ToolCallDeltaKind::Arguments &&
+                          prefix[0].tool_call->arguments == R"({"query":"123 </tool_call>)" &&
+                          tools.tool_calls().empty(),
+                      "Qwen4 did not publish only the stable argument prefix");
+    auto interrupted = frontend.make_output_session(tool_prompt, {});
+    (void)interrupted.preview(open, 100, ninfer::FinishReason::OutputLimit);
+    (void)interrupted.commit_preview();
+    (void)interrupted.preview(premature | std::views::take(premature.size() - 1),
+                              premature.size() - 1, ninfer::FinishReason::OutputLimit);
+    const auto incomplete = interrupted.commit_preview();
+    failures += check(incomplete.size() == 2 && incomplete[0].tool_call &&
+                          incomplete[0].tool_call->kind == ToolCallDeltaKind::Arguments &&
+                          incomplete[1].tool_call &&
+                          incomplete[1].tool_call->kind == ToolCallDeltaKind::Incomplete &&
+                          incomplete[1].tool_call->index == header[0].tool_call->index &&
+                          interrupted.tool_calls().empty(),
+                      "Qwen4 output limit did not finish the provisional Item as incomplete");
     const std::array close{fi::kQwen4ToolCloseId};
     (void)tools.preview(close, 100, ninfer::FinishReason::OutputLimit);
     tools.discard_preview();
@@ -4315,7 +4337,12 @@ int test_qwen4_frontend() {
     (void)tools.preview(close, 100, ninfer::FinishReason::OutputLimit);
     const auto published = tools.commit_preview();
     failures +=
-        check(published.size() == 3 && tools.tool_calls().size() == 1 &&
+        check(published.size() == 2 && published[0].tool_call && published[1].tool_call &&
+                  published[0].tool_call->kind == ToolCallDeltaKind::Arguments &&
+                  published[1].tool_call->kind == ToolCallDeltaKind::Completed &&
+                  tools.tool_calls().size() == 1 &&
+                  prefix[0].tool_call->arguments + published[0].tool_call->arguments ==
+                      tools.tool_calls().front().arguments_json &&
                   tools.tool_calls().front().name == "lookup" &&
                   nlohmann::ordered_json::parse(tools.tool_calls().front().arguments_json) ==
                       nlohmann::ordered_json{
@@ -4363,8 +4390,9 @@ int test_qwen4_frontend() {
     try {
         (void)object_output.preview(duplicate_keys, 100, ninfer::FinishReason::OutputLimit);
         object_output.discard_preview();
-    } catch (const std::logic_error& error) {
+    } catch (const ninfer::RequestError& error) {
         publication_error =
+            error.kind() == ninfer::RequestErrorKind::Unavailable &&
             std::string_view(error.what()).find("undecodable tool call") != std::string_view::npos;
     }
     failures +=
@@ -4381,6 +4409,23 @@ int test_qwen4_frontend() {
     optional_tools.options.require_tool_call = false;
     optional_tools.options.enable_thinking   = false;
     const auto optional_tool_prompt          = frontend.prepare(optional_tools);
+    auto interleaved          = frontend.make_output_session(optional_tool_prompt, {});
+    const auto call_header    = tokenizer.encode("<tool_call>\n<function=lookup>\n");
+    const auto publish_tokens = [&](const auto& ids) {
+        (void)interleaved.preview(ids, 100, ninfer::FinishReason::OutputLimit);
+        return interleaved.commit_preview();
+    };
+    for (const std::string_view prose : {" Between calls. ", " After both calls."}) {
+        (void)publish_tokens(call_header);
+        (void)publish_tokens(tool_body);
+        (void)publish_tokens(close);
+        const auto words = tokenizer.encode(std::string(prose));
+        failures +=
+            check(verify_round(interleaved, words) &&
+                      channel_text(publish_tokens(words), ninfer::OutputChannel::Content) == prose,
+                  "Qwen4 dropped prose outside a completed call");
+    }
+    failures += check(interleaved.tool_calls().size() == 2, "Qwen4 lost a call around prose");
     const auto stop_input = tokenizer.encode("Prefix <tool_call>\n<function=lookup>\n");
     auto stop_tokens      = stop_input;
     stop_tokens.insert(stop_tokens.end(), tool_body.begin(), tool_body.end());
@@ -4402,19 +4447,26 @@ int test_qwen4_frontend() {
             policy.strings.push_back({.text = std::string(text), .include_in_output = include});
             auto output = frontend.make_output_session(optional_tool_prompt, policy);
             std::string prose;
-            auto finish         = ninfer::FinishReason::None;
-            bool published_tool = false;
+            auto finish      = ninfer::FinishReason::None;
+            int started_tool = 0, incomplete_tool = 0, completed_tool = 0;
             for (const auto token : stop_tokens) {
                 finish = output.preview(std::array{token}, 100, ninfer::FinishReason::OutputLimit)
                              .finish_reason;
                 const auto deltas = output.commit_preview();
-                published_tool |= std::ranges::any_of(
-                    deltas, [](const auto& delta) { return delta.tool_call.has_value(); });
+                for (const auto& delta : deltas) {
+                    if (!delta.tool_call) continue;
+                    started_tool += delta.tool_call->kind == ToolCallDeltaKind::Start;
+                    incomplete_tool += delta.tool_call->kind == ToolCallDeltaKind::Incomplete;
+                    completed_tool += delta.tool_call->kind == ToolCallDeltaKind::Completed;
+                }
                 prose += channel_text(deltas, ninfer::OutputChannel::Content);
                 if (finish != ninfer::FinishReason::None) { break; }
             }
             const auto expected_prose = include && text == "x <tool" ? "Prefix " : expected;
-            if (finish != ninfer::FinishReason::StopString || published_tool ||
+            const bool ends_inside    = text == "</tool_call>" || text.starts_with("</function>") ||
+                                        text == "/tool_call>after";
+            if (finish != ninfer::FinishReason::StopString || completed_tool ||
+                started_tool != ends_inside || incomplete_tool != ends_inside ||
                 !output.tool_calls().empty() || prose != expected_prose) {
                 std::cerr << "Qwen4 tool delimiter stop failed: " << text << " (include=" << include
                           << ", prose=\"" << prose << "\")\n";
@@ -4455,15 +4507,18 @@ int test_qwen4_frontend() {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--qwen4-render") {
+        return test_qwen4_render() == 0 ? 0 : 1;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--qwen4") {
         try {
-            return (test_qwen4_render() + test_qwen4_frontend()) == 0 ? 0 : 1;
+            return test_qwen4_frontend() == 0 ? 0 : 1;
         } catch (const std::exception& error) {
             std::cerr << "Qwen4 frontend qualification: " << error.what() << '\n';
             return 1;
         }
     }
-    if (argc != 1) { return check(false, "usage: ninfer_frontend_test [--qwen4]"); }
+    if (argc != 1) { return check(false, "usage: ninfer_frontend_test [--qwen4|--qwen4-render]"); }
     if (std::getenv("NINFER_BENCH_ENCODE") != nullptr) { return run_encode_bench(); }
     const FrontendResources owned = resources();
     const Frontend frontend       = FrontendFactory::create_component(owned);

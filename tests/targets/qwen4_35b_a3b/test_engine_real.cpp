@@ -6,10 +6,12 @@
 #include "ninfer/ops/qsa.h"
 #include "targets/registry.h"
 #include "targets/qwen3/impl/frontend/encoded_history_cache.h"
+#include "targets/qwen3/impl/frontend/tokenizer.h"
 #include "targets/qwen3/impl/runtime/kv_disk_cache.h"
 #include "targets/qwen4/impl/engine/engine_program.h"
 #include "targets/qwen4/impl/runtime/idle_extents.h"
 #include "targets/qwen4/impl/runtime/speculation.h"
+#include "targets/qwen4_35b_a3b/impl/expert_placement_prior.h"
 #include "targets/qwen4_35b_a3b/impl/load/binder.h"
 
 #include <algorithm>
@@ -53,8 +55,6 @@ public:
         return f.layout_.ple_rows.bind(f.storage()).slice(2, 0, count);
     }
 
-    static void settle_ple(Program& p) { p.feeder_.settle(); }
-
     static Tensor verify_taps(Program& p, int column, int count) {
         auto& s = *p.forward_.spec_;
         return s.layout.taps.bind(s.storage())
@@ -94,8 +94,19 @@ bool speculative_graph_launched = false; // Engine worker only
 std::atomic<bool> inject_qsa_failure{false};
 std::atomic<bool> inject_sampler_failure{false};
 std::atomic<bool> inject_late_spec_status{false};
-std::atomic<bool> inject_demand_read_failure{false};
+std::atomic<bool> inject_direct_copy_oom{false};
+const ninfer::Engine* late_verifier_engine = nullptr;
+std::uint64_t committed_at_late_verifier   = 0;
+int inject_upload_oom_after                = 0; // Engine construction thread only
+int inject_completion_oom_after            = 0;
+std::atomic<hipStream_t> upload_completion_stream{nullptr};
+bool upload_completion_oom     = false;
+bool upload_completion_drained = false;
+std::atomic<int> demand_errors_on_launch{0}, demand_errors_left{0};
+std::atomic<off_t> demand_fault_page{-1};
 std::atomic<std::size_t> scripted_position{0};
+constexpr std::uint64_t kToolScriptSeed = 686733;
+std::atomic<bool> tool_script{false}, tool_script_first{false}, tool_script_shared_close{false};
 std::vector<ninfer::TokenId> scripted_samples;
 // Sampler readback ABI: IDs and status first, then selected and alternative logprobs.
 constexpr auto kLanes = ninfer::targets::qwen4::kMaxLanes;
@@ -103,6 +114,19 @@ constexpr auto kSamplerBytes =
     kLanes * (sizeof(ninfer::TokenId) + sizeof(std::uint32_t) + sizeof(float) +
               ninfer::kMaximumTopLogprobs * (sizeof(ninfer::TokenId) + sizeof(float)));
 bool poison_sampler = false;
+
+// A submitting thread may be descheduled between submissions. Block the first prefill
+// sample until the qualifier has queued every row, without holding up ingress.
+struct PrefillSampleGate {
+    static inline std::atomic<bool> held{false};
+
+    PrefillSampleGate() { held = true; }
+
+    ~PrefillSampleGate() {
+        held = false;
+        held.notify_all();
+    }
+};
 
 struct RamCopyGate {
     std::atomic<bool> armed{false}, entered{false}, released{true};
@@ -130,18 +154,21 @@ std::atomic<std::uint64_t> restore_copies{0};
 constexpr auto kSavedCounts = ninfer::targets::qwen4::kTokenDomain;
 std::atomic<const std::int32_t*> last_saved_counts{nullptr};
 
-void poison_padding_status(void* arg) {
-    static_cast<SpecEgress*>(arg)->status[2 * ninfer::targets::qwen4::kDflashWidth + 7] = 1;
+void poison_qsa_failed_sample_and_padding(void* arg) {
+    auto& result     = *static_cast<SpecEgress*>(arg);
+    result.counts[1] = 0; // Row 1 already failed QSA; its sampler extent is not authoritative.
+    result.status[2 * ninfer::targets::qwen4::kDflashWidth + 7] = 1;
 }
 
 void poison_late_status(void* arg) {
     auto& result    = *static_cast<SpecEgress*>(arg);
     constexpr int w = ninfer::targets::qwen4::kDflashWidth;
-    // Fixed K7, but the licensed physical columns can be clipped per request.
-    // Only inject into a real column that was not part of the sampled walk.
-    if (spec_ingress && result.counts[1] < spec_ingress->valid[1] &&
-        inject_late_spec_status.exchange(false))
+    // Fix this row's sampled walk at the root so the fault is always late, but funded.
+    if (spec_ingress && spec_ingress->valid[1] > 1 && inject_late_spec_status.exchange(false)) {
+        result.counts[1]                              = 1;
+        result.accepted[1]                            = 0;
         result.status[w + spec_ingress->valid[1] - 1] = 1;
+    }
 }
 
 void script_spec_egress(void* arg) {
@@ -164,15 +191,37 @@ void script_spec_egress(void* arg) {
     result.counts[0]   = n;
     result.accepted[0] = n - 1;
 }
+
+void script_tool_egress(int rows) {
+    constexpr int w = ninfer::targets::qwen4::kDflashWidth;
+    for (int row = 0; row < rows; ++row) {
+        if (spec_ingress->configs[row].seed != kToolScriptSeed) continue;
+        const auto i = scripted_position.fetch_add(1);
+        if (i >= scripted_samples.size()) {
+            spec_egress->status[row * w] = 1;
+            return;
+        }
+        spec_egress->tokens[row * w] = scripted_samples[i];
+        spec_egress->counts[row]     = 1;
+        spec_egress->accepted[row]   = 0;
+        if (scripted_samples[i] == 248059 && rows > 1) tool_script_shared_close = true;
+        return;
+    }
+}
 } // namespace
 
 extern "C" ssize_t __real_pread(int, void*, std::size_t, off_t);
 
 extern "C" ssize_t __wrap_pread(int fd, void* data, std::size_t bytes, off_t offset) {
     if (bytes == ninfer::kRowStorePageBytes && offset >= ninfer::kRowStorePageBytes &&
-        inject_demand_read_failure.exchange(false)) {
-        errno = EIO;
-        return -1;
+        demand_errors_left > 0) {
+        off_t unset = -1;
+        demand_fault_page.compare_exchange_strong(unset, offset);
+        // Only fail repeated attempts on one page, even when the gather reads in parallel.
+        if (offset == demand_fault_page && demand_errors_left.fetch_sub(1) > 0) {
+            errno = EIO;
+            return -1;
+        }
     }
     return __real_pread(fd, data, bytes, offset);
 }
@@ -180,8 +229,39 @@ extern "C" ssize_t __wrap_pread(int fd, void* data, std::size_t bytes, off_t off
 extern "C" hipError_t __real_hipGraphLaunch(hipGraphExec_t, hipStream_t);
 
 extern "C" hipError_t __wrap_hipGraphLaunch(hipGraphExec_t graph, hipStream_t stream) {
-    if (scripted_dflash) speculative_graph_launched = true;
+    if (scripted_dflash || tool_script) speculative_graph_launched = true;
+    if (const int errors = demand_errors_on_launch.exchange(0)) {
+        demand_fault_page  = -1;
+        demand_errors_left = errors;
+    }
     return __real_hipGraphLaunch(graph, stream);
+}
+
+extern "C" hipError_t __real_hipGraphUpload(hipGraphExec_t, hipStream_t);
+
+extern "C" hipError_t __wrap_hipGraphUpload(hipGraphExec_t graph, hipStream_t stream) {
+    if (inject_upload_oom_after > 0 && --inject_upload_oom_after == 0) return hipErrorOutOfMemory;
+    const auto status = __real_hipGraphUpload(graph, stream);
+    if (status == hipSuccess && inject_completion_oom_after > 0 &&
+        --inject_completion_oom_after == 0) {
+        upload_completion_stream = stream;
+    }
+    return status;
+}
+
+extern "C" hipError_t __real_hipStreamSynchronize(hipStream_t);
+
+extern "C" hipError_t __wrap_hipStreamSynchronize(hipStream_t stream) {
+    const auto status = __real_hipStreamSynchronize(stream);
+    if (status == hipSuccess && stream && stream == upload_completion_stream) {
+        if (!upload_completion_oom) {
+            upload_completion_oom = true;
+            return hipErrorOutOfMemory;
+        }
+        upload_completion_drained = true;
+        upload_completion_stream  = nullptr;
+    }
+    return status;
 }
 
 extern "C" hipError_t __real_hipMemcpyAsync(void*, const void*, std::size_t, hipMemcpyKind,
@@ -190,10 +270,12 @@ extern "C" hipError_t __real_hipMemcpyAsync(void*, const void*, std::size_t, hip
 extern "C" hipError_t __wrap_hipMemcpyAsync(void* dst, const void* src, std::size_t size,
                                             hipMemcpyKind kind, hipStream_t stream) {
     using Result = ninfer::ops::QsaAppendResult;
-    if (kind == hipMemcpyDeviceToHost && size > 60U * 1024U * 1024U &&
-        direct_gate.armed.exchange(false)) {
-        const auto error = hipLaunchHostFunc(stream, RamCopyGate::wait_at_copy, &direct_gate);
-        if (error != hipSuccess) return error;
+    if (kind == hipMemcpyDeviceToHost && size > 60U * 1024U * 1024U) {
+        if (inject_direct_copy_oom.exchange(false)) return hipErrorOutOfMemory;
+        if (direct_gate.armed.exchange(false)) {
+            const auto error = hipLaunchHostFunc(stream, RamCopyGate::wait_at_copy, &direct_gate);
+            if (error != hipSuccess) return error;
+        }
     }
     if (kind == hipMemcpyDeviceToHost && size == kSavedCounts * sizeof(std::int32_t)) {
         last_saved_counts = static_cast<const std::int32_t*>(dst);
@@ -219,9 +301,17 @@ extern "C" hipError_t __wrap_hipMemcpyAsync(void* dst, const void* src, std::siz
     if (kind == hipMemcpyDeviceToHost && size == sizeof(SpecEgress)) {
         // During graph capture this is the fixed readback address, not a live result.
         spec_egress = static_cast<SpecEgress*>(dst);
-    } else if (kind == hipMemcpyDeviceToHost && size == sizeof(Result) &&
+    } else if (kind == hipMemcpyDeviceToHost && size % sizeof(Result) == 0 &&
+               size <= kLanes * sizeof(Result) && (tool_script || size == sizeof(Result)) &&
                std::exchange(speculative_graph_launched, false)) {
-        const auto error = hipLaunchHostFunc(stream, script_spec_egress, spec_egress);
+        const auto error = tool_script ? hipLaunchHostFunc(
+                                             stream,
+                                             [](void* count) {
+                                                 script_tool_egress(static_cast<int>(
+                                                     reinterpret_cast<std::uintptr_t>(count)));
+                                             },
+                                             reinterpret_cast<void*>(size / sizeof(Result)))
+                                       : hipLaunchHostFunc(stream, script_spec_egress, spec_egress);
         if (error != hipSuccess) return error;
     }
     // After a four-row graph has run, simulate a failed status only for its second row.
@@ -233,23 +323,28 @@ extern "C" hipError_t __wrap_hipMemcpyAsync(void* dst, const void* src, std::siz
             if (error != hipSuccess) return error;
             if (spec_egress) {
                 const auto status_error =
-                    hipLaunchHostFunc(stream, poison_padding_status, spec_egress);
+                    hipLaunchHostFunc(stream, poison_qsa_failed_sample_and_padding, spec_egress);
                 if (status_error != hipSuccess) return status_error;
             }
         }
         if (inject_late_spec_status) {
+            // This is before the worker has consumed the four-row result. Earlier legal
+            // smaller rounds are not part of the failed round's publication count.
+            committed_at_late_verifier =
+                late_verifier_engine->runtime_stats().committed_decode_tokens;
             const auto error = hipLaunchHostFunc(stream, poison_late_status, spec_egress);
             if (error != hipSuccess) return error;
         }
         poison_sampler = inject_sampler_failure.exchange(false);
     } else if (kind == hipMemcpyDeviceToHost && size == kSamplerBytes) {
+        PrefillSampleGate::held.wait(true);
         auto* base = const_cast<std::byte*>(static_cast<const std::byte*>(src));
         if (std::exchange(poison_sampler, false)) {
             auto* status     = base + (kLanes + 1) * sizeof(ninfer::TokenId);
             const auto error = hipMemsetD32Async(status, 1, 1, stream);
             if (error != hipSuccess) return error;
         }
-        if (!scripted_samples.empty()) {
+        if ((!tool_script && !scripted_samples.empty()) || tool_script_first.exchange(false)) {
             const auto i = scripted_position.fetch_add(1);
             if (i >= scripted_samples.size()) return hipErrorInvalidValue;
             const auto error = hipMemsetD32Async(base, scripted_samples[i], 1, stream);
@@ -682,14 +777,18 @@ void dflash_transaction(Engine& engine) {
     prompts[1]           = engine.prepare_tokens(failed_input);
     std::array<GenerationHandle, 4> handles;
     inject_qsa_failure = true;
-    for (std::size_t row = 0; row < handles.size(); ++row) {
-        auto row_opts                         = opts;
-        row_opts.execution.allow_prefix_reuse = true;
-        if (row == 2) row_opts.execution.requested_output_tokens = 2; // root-only row in a W8 round
-        if (row == 3) row_opts.execution.requested_output_tokens = 128;
-        handles[row] =
-            engine.submit(std::move(prompts[row]), row_opts,
-                          row == 3 ? OutputDelivery::Streaming : OutputDelivery::TerminalOnly);
+    {
+        const PrefillSampleGate gate;
+        for (std::size_t row = 0; row < handles.size(); ++row) {
+            auto row_opts                         = opts;
+            row_opts.execution.allow_prefix_reuse = true;
+            if (row == 2)
+                row_opts.execution.requested_output_tokens = 2; // root-only row in a W8 round
+            if (row == 3) row_opts.execution.requested_output_tokens = 128;
+            handles[row] =
+                engine.submit(std::move(prompts[row]), row_opts,
+                              row == 3 ? OutputDelivery::Streaming : OutputDelivery::TerminalOnly);
+        }
     }
     CancelAfterDelta sink;
     const auto cancelled =
@@ -732,31 +831,228 @@ void dflash_transaction(Engine& engine) {
     check(after_fault.reused_prompt_tokens == 0, "unready QSA image ranked as a reusable prefix");
     std::cout << "DFlash C4: padding status ignored; row-local QSA fault, cancellation and logprob "
                  "alignment passed\n";
+}
 
-    // A bad but real logit column beyond the licensed chain must fail only its row.
-    auto wide                              = opts;
-    wide.execution.requested_output_tokens = 64;
+void fatal_spec_sampler_failure(Engine& engine) {
+    // A funded column beyond the sampled walk still belongs to target integrity.
+    const std::vector<TokenId> ids(qwen4_real::kProse.begin(), qwen4_real::kProse.begin() + 128);
+    std::array<PreparedPrompt, 4> prompts;
+    std::array<GenerationHandle, 4> handles;
+    auto wide                        = request(64);
+    wide.stop.include_model_defaults = false;
+    wide.output.raw                  = true;
     for (auto& prompt : prompts) prompt = engine.prepare_tokens(ids);
+    late_verifier_engine    = &engine;
     inject_late_spec_status = true;
-    for (std::size_t row = 0; row < handles.size(); ++row)
-        handles[row] = engine.submit(std::move(prompts[row]), wide, OutputDelivery::TerminalOnly);
-    // Retained-lane recency can permute compact row order relative to FIFO submission.
-    int late_failures = 0;
-    for (auto& handle : handles) {
-        try {
-            check(handle.wait().generated_token_ids.size() == 64,
-                  "late verifier failure changed a healthy peer");
-        } catch (const RequestError& e) {
-            if (std::string_view(e.what()).find("speculative sampling failed") ==
-                std::string_view::npos)
-                throw;
-            ++late_failures;
-        }
+    {
+        const PrefillSampleGate gate;
+        for (std::size_t row = 0; row < handles.size(); ++row)
+            handles[row] =
+                engine.submit(std::move(prompts[row]), wide, OutputDelivery::TerminalOnly);
     }
-    check(late_failures == 1 && !inject_late_spec_status,
-          "late verifier status was not isolated to one row");
-    check(engine.available(), "late verifier status escaped its row");
-    std::cout << "DFlash C4: status after the licensed prefix failed only the affected row\n";
+    for (auto& handle : handles) {
+        bool failed = false;
+        try {
+            (void)handle.wait();
+        } catch (const std::runtime_error& e) {
+            failed = std::string_view(e.what()).find("sampler produced invalid logits or token") !=
+                     std::string_view::npos;
+        }
+        check(failed, "late verifier integrity error did not fail every request");
+    }
+    check(!inject_late_spec_status && !engine.available() &&
+              engine.runtime_stats().committed_decode_tokens == committed_at_late_verifier,
+          "late verifier status committed a round or left the Engine available");
+    late_verifier_engine = nullptr;
+    std::cout << "DFlash C4: funded status beyond the sampled prefix is Engine-fatal\n";
+}
+
+void malformed_tool_publication(Engine& engine, const std::filesystem::path& artifact_path) {
+    namespace fi = targets::qwen3::frontend_internal;
+    const artifact::Reader reader(artifact_path);
+    const auto resource = [&](std::string_view name) {
+        const auto bytes = reader.payload(name).data;
+        return std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    };
+    const fi::Tokenizer tokenizer(
+        {.tokenizer_json         = resource("frontend/tokenizer.json"),
+         .tokenizer_config_json  = resource("frontend/tokenizer_config.json"),
+         .generation_config_json = resource("frontend/generation_config.json")},
+        fi::TokenizerMode::Qwen4);
+    scripted_samples =
+        tokenizer.encode("<tool_call>\n<function=inspect>\n<parameter=payload>\n"
+                         "{\"x\":1,\"x\":2}\n</parameter>\n</function>\n</tool_call>");
+    auto prompt                      = chat("Inspect the payload.");
+    prompt.options.require_tool_call = true;
+    prompt.options.tool_jsons        = {
+        R"({"type":"function","function":{"name":"inspect","parameters":{"type":"object","properties":{"payload":{"type":"object","additionalProperties":true}},"required":["payload"],"additionalProperties":false}}})"};
+    auto tool                             = engine.prepare(std::move(prompt));
+    auto peer                             = engine.prepare_tokens({42});
+    auto opts                             = request(128);
+    opts.execution.sampling.seed          = kToolScriptSeed;
+    constexpr std::uint32_t peer_limit    = 384;
+    auto peer_opts                        = request(peer_limit);
+    peer_opts.output.raw                  = true;
+    peer_opts.stop.include_model_defaults = false;
+    scripted_position                     = 0;
+    tool_script = tool_script_first = true;
+    auto malformed = engine.submit(std::move(tool), opts, OutputDelivery::Streaming);
+    auto healthy   = engine.submit(std::move(peer), peer_opts);
+
+    struct Sink final : OutputSink {
+        bool started = false, completed = false;
+
+        void publish(OutputDelta delta) override {
+            if (!delta.tool_call) return;
+            started |= delta.tool_call->kind == ToolCallDeltaKind::Start &&
+                       delta.tool_call->name == "inspect";
+            completed |= delta.tool_call->kind == ToolCallDeltaKind::Completed;
+        }
+    } sink;
+
+    bool local = false;
+    try {
+        (void)malformed.wait(&sink);
+    } catch (const RequestError& e) {
+        local = e.kind() == RequestErrorKind::Unavailable &&
+                std::string_view(e.what()).find("undecodable tool call") != std::string_view::npos;
+    }
+    const auto samples = scripted_samples.size();
+    // Wait for the remaining worker before mutating its read-only fixture.
+    check(healthy.wait().generated_token_ids.size() == peer_limit,
+          "malformed tool publication disrupted a peer");
+    tool_script = false;
+    scripted_samples.clear();
+    check(local && scripted_position == samples && tool_script_shared_close && sink.started &&
+              !sink.completed && engine.available() &&
+              engine.generate(engine.prepare_tokens({43}), request(1)).generated_token_ids.size() ==
+                  1,
+          "malformed tool close escaped its row or became executable");
+    std::cout << "duplicate object keys failed only the tool request in a shared decode round\n";
+
+    auto strings                      = chat("Inspect the text.");
+    strings.options.require_tool_call = true;
+    strings.options.tool_jsons        = {
+        R"({"type":"function","function":{"name":"inspect","parameters":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}}})"};
+    constexpr std::string_view envelope =
+        "<tool_call>\n<function=inspect>\n<parameter=text>\nvalue\n</parameter>\n"
+        "</function>\n</tool_call>";
+    const auto draft = std::string(envelope) + " Between." + std::string(envelope) + " After." +
+                       "<tool_call>\n<function=inspect>\n<parameter=text>\npartial";
+
+    struct Stream final : OutputSink {
+        std::string text;
+        std::vector<ToolCallDelta> events;
+
+        void publish(OutputDelta delta) override {
+            if (delta.tool_call)
+                events.push_back(std::move(*delta.tool_call));
+            else if (delta.channel == OutputChannel::Content)
+                text += delta.text;
+        }
+    } stream;
+
+    scripted_samples                       = tokenizer.encode(draft);
+    opts.execution.requested_output_tokens = static_cast<std::uint32_t>(scripted_samples.size());
+    scripted_position                      = 0;
+    tool_script = tool_script_first = true;
+    const auto result =
+        engine.submit(engine.prepare(std::move(strings)), opts, OutputDelivery::Streaming)
+            .wait(&stream);
+    tool_script = false;
+    scripted_samples.clear();
+    check(result.finish_reason == FinishReason::OutputLimit && result.tool_calls.size() == 2 &&
+              result.content == " Between. After." && stream.text == result.content,
+          "Qwen4 lost prose surrounding calls or published an unfinished call");
+    std::string third_id, partial;
+    for (const auto& event : stream.events) {
+        if (event.index != 2) continue;
+        if (event.kind == ToolCallDeltaKind::Start) third_id = event.id;
+        if (event.kind == ToolCallDeltaKind::Arguments) partial += event.arguments;
+        check(event.kind != ToolCallDeltaKind::Completed && !third_id.empty() &&
+                  third_id == event.id && event.name == "inspect",
+              "interrupted tool event did not retain its provisional header identity");
+    }
+    check(!stream.events.empty() && stream.events.back().index == 2 &&
+              stream.events.back().kind == ToolCallDeltaKind::Incomplete &&
+              partial == R"({"text":"partial)",
+          "output limit did not interrupt the provisionally streamed call");
+}
+
+void dflash_demand_io(Engine& engine) {
+    auto opts                        = request(24);
+    opts.output.raw                  = true;
+    opts.stop.include_model_defaults = false;
+    const std::vector<TokenId> ids(qwen4_real::kCode.begin(), qwen4_real::kCode.begin() + 129);
+    demand_errors_on_launch = 1;
+    const auto retried      = engine.generate(engine.prepare_tokens(ids), opts);
+    check(demand_fault_page > 0 && demand_errors_left == 0 && engine.available(),
+          "transient demand EIO was not retried transparently");
+    const auto baseline = engine.generate(engine.prepare_tokens(ids), opts);
+    check(retried.generated_token_ids.size() == 24 &&
+              baseline.generated_token_ids == retried.generated_token_ids,
+          "demand retry changed the generated tokens");
+
+    const auto committed = engine.runtime_stats().committed_decode_tokens;
+    const std::vector<TokenId> cold(qwen4_real::kProse.begin(), qwen4_real::kProse.begin() + 129);
+    demand_errors_on_launch = 5;
+    bool failed             = false;
+    try {
+        (void)engine.generate(engine.prepare_tokens(cold), opts);
+    } catch (const std::runtime_error& e) {
+        failed = std::string_view(e.what()).find("pread at ") != std::string_view::npos;
+    }
+    check(failed && demand_fault_page > 0 && demand_errors_left.exchange(0) == 2 &&
+              !engine.available() && engine.runtime_stats().committed_decode_tokens == committed,
+          "persistent demand EIO did not fail the Engine before verification after three reads");
+    std::cout << "demand EIO: one-shot retry preserved tokens; persistent fault stopped decode\n";
+}
+
+void score_demand_io(Engine& engine) {
+    const std::vector<TokenId> ids(qwen4_real::kCode.begin(), qwen4_real::kCode.begin() + 65);
+    for (const auto options :
+         {ScoreOptions{.schedule = ScoreSchedule::Decode},
+          ScoreOptions{.schedule = static_cast<ScoreSchedule>(255)},
+          ScoreOptions{.skip_tokens = static_cast<std::uint32_t>(ids.size())}}) {
+        bool rejected = false;
+        try {
+            (void)engine.score(engine.prepare_tokens(ids), options);
+        } catch (const std::invalid_argument&) { rejected = true; }
+        check(rejected && engine.available(), "caller score validation was not request-local");
+    }
+    bool cancellation_local = false;
+    try {
+        std::vector<PreparedPrompt> batch;
+        batch.push_back(engine.prepare_tokens(ids));
+        (void)engine.score_many(std::move(batch), {ScoreOptions{}},
+                                CancellationView([] { return true; }));
+    } catch (const RequestError& error) {
+        cancellation_local = error.kind() == RequestErrorKind::Cancelled && engine.available();
+    }
+    check(cancellation_local && engine.score(engine.prepare_tokens(ids)).tokens_scored != 0,
+          "score validation or cancellation made the idle Engine unusable");
+
+    // Use a different prompt so the fault lands on a demand miss, not a cached score row.
+    const std::vector<TokenId> cold(qwen4_real::kProse.begin(), qwen4_real::kProse.begin() + 129);
+    demand_fault_page  = -1;
+    demand_errors_left = 5;
+    bool failed        = false;
+    try {
+        (void)engine.score(engine.prepare_tokens(cold));
+    } catch (const std::runtime_error& error) {
+        failed = std::string_view(error.what()).find("pread at ") != std::string_view::npos;
+    }
+    check(failed && demand_fault_page > 0 && demand_errors_left.exchange(0) == 2 &&
+              !engine.available(),
+          "exhausted scoring EIO did not make the Engine unavailable after three reads");
+    bool rejected = false;
+    try {
+        auto unexpected = engine.submit(engine.prepare_tokens({42}), request(1));
+    } catch (const RequestError& error) {
+        rejected = error.kind() == RequestErrorKind::Unavailable;
+    }
+    check(rejected, "Engine admitted new generation after a fatal scoring EIO");
+    std::cout << "score demand EIO: fatal after three reads; later admission rejected\n";
 }
 
 void dflash_publication(Engine& engine) {
@@ -1511,38 +1807,69 @@ void disk_identity(EngineOptions o) {
     reject(o, "template resource digest");
 }
 
-void disk_overlap(EngineOptions o) {
-    const TierDirectory directory(o.kv_disk_location);
-    Engine engine(o);
-    (void)engine.generate(engine.prepare_tokens(std::vector<TokenId>(65, 501)), reuse_request());
-    auto long_request                        = reuse_request(200, false, false);
-    long_request.stop.include_model_defaults = false;
-    long_request.output.raw                  = true;
-    auto donor =
-        engine.submit(engine.prepare_tokens({441}), long_request, OutputDelivery::TerminalOnly);
-    check(wait_for_tier([&] { return engine.runtime_stats().decode_ready_requests == 1; }),
-          "no decode donor");
-    direct_gate.arm();
-
-    struct Release {
-        ~Release() { direct_gate.release(); }
-    } release;
-
-    auto pending = engine.submit(engine.prepare_tokens({442}), reuse_request());
-    check(wait_for_tier([&] { return direct_gate.entered.load(); }),
-          "direct spill never held the immutable source");
-    const auto before = engine.runtime_stats();
-    const bool moved  = wait_for_tier([&] {
-        return engine.runtime_stats().committed_decode_tokens > before.committed_decode_tokens + 2;
-    });
-    direct_gate.release();
-    check(moved, "direct spill stalled an unrelated decode lane");
-    check(pending.wait().generated_token_ids.size() == 1 &&
-              donor.wait().generated_token_ids.size() == 200,
-          "oversize copy affected a request lifetime");
-    check(engine.runtime_stats().kv_disk_captures == 1,
-          "oversize ticket was not published exactly once");
+void disk_overlap(EngineOptions o, const TierDirectory& directory) {
+    o.kv_disk_location = directory.path / "cache";
+    std::filesystem::create_directories(directory.path);
+    o.qwen4.speculation_log =
+        o.speculative.adaptive_draft ? directory.path / "timing.jsonl" : std::filesystem::path{};
+    const auto decode_during_spill = [&](bool fail_copy) {
+        Engine engine(o);
+        (void)engine.generate(engine.prepare_tokens(std::vector<TokenId>(65, 501)),
+                              reuse_request());
+        auto long_request                        = reuse_request(200, false, false);
+        long_request.stop.include_model_defaults = false;
+        long_request.output.raw                  = true;
+        auto donor =
+            engine.submit(engine.prepare_tokens({441}), long_request, OutputDelivery::TerminalOnly);
+        check(wait_for_tier([&] { return engine.runtime_stats().decode_ready_requests == 1; }),
+              "no decode donor");
+        if (fail_copy)
+            inject_direct_copy_oom = true;
+        else
+            direct_gate.arm();
+        struct Release {
+            ~Release() { direct_gate.release(); }
+        } release;
+        auto pending = engine.submit(engine.prepare_tokens({442}), reuse_request());
+        if (!fail_copy) {
+            check(wait_for_tier([&] { return direct_gate.entered.load(); }),
+                  "direct spill never held the immutable source");
+            const auto before = engine.runtime_stats();
+            const bool moved  = wait_for_tier([&] {
+                return engine.runtime_stats().committed_decode_tokens >
+                       before.committed_decode_tokens + 2;
+            });
+            direct_gate.release();
+            check(moved, "direct spill stalled an unrelated decode lane");
+        }
+        check(pending.wait().generated_token_ids.size() == 1 &&
+                  donor.wait().generated_token_ids.size() == 200 && engine.available(),
+              "oversize copy affected a request lifetime");
+        const auto stats = engine.runtime_stats();
+        if (fail_copy) {
+            const auto reason = static_cast<std::size_t>(KvDiskDropReason::SpillFailed);
+            check(!inject_direct_copy_oom.exchange(false) && stats.kv_disk_drop_reasons[reason] > 0,
+                  "a drained direct spill OOM did not stay optional");
+        } else {
+            check(stats.kv_disk_captures == 1, "oversize ticket was not published exactly once");
+        }
+    };
+    decode_during_spill(false);
+    if (!o.qwen4.speculation_log.empty()) {
+        std::ifstream timing(o.qwen4.speculation_log);
+        bool clean = false, overlapped = false;
+        for (std::string line; std::getline(timing, line);) {
+            if (line.find("\"event\":\"timing\"") == std::string::npos) continue;
+            clean |= line.find("\"copy_overlap\":false") != std::string::npos;
+            overlapped |= line.find("\"copy_overlap\":true") != std::string::npos;
+        }
+        check(clean && overlapped, "adaptive timing did not distinguish clean and disk-DMA rounds");
+    }
     std::cout << "decode progressed while a direct spill D2H was held\n";
+
+    o.kv_disk_location = directory.path / "oom-cache";
+    o.qwen4.speculation_log.clear();
+    decode_during_spill(true);
 }
 
 void idle_tiers(EngineOptions o) {
@@ -2177,7 +2504,8 @@ struct RealProgram {
         : device(engine.device), model(artifact::Reader(engine.artifact_path), device, nullptr,
                                        opts.draft_tokens.has_value()),
           program(device, model.view(), q::ExpertRecordSource(model.expert_records()),
-                  model.ngram_constants(), engine.qwen4.ngram_table, opts) {}
+                  targets::qwen4_35b_a3b::kExpertRouteCounts, model.ngram_constants(),
+                  engine.qwen4.ngram_table, opts) {}
 };
 
 q::ProgramOptions program_options(const EngineOptions& o) {
@@ -2290,9 +2618,33 @@ void program_parity(const EngineOptions& o, bool tail) {
 }
 
 void automatic_pool(EngineOptions o) {
+    o.kv_capacity = KvCapacityPolicy::automatic();
+    // The small envelope probes the maximum first. Test both an immediate proposal-upload
+    // error and a completion error after a real selection upload. With K1, each of the
+    // four (B, width) profiles uploads context, proposal, unmasked QSA, masked QSA, and
+    // selection. Arm at the very last selection, immediately before capture-lane teardown.
+    for (const bool completion : {false, true}) {
+        auto probe                     = o;
+        probe.max_context              = 256;
+        probe.max_concurrency          = 2;
+        probe.speculative.draft_tokens = 1;
+        if (completion)
+            inject_completion_oom_after = 20;
+        else
+            inject_upload_oom_after = 2;
+        Engine recovered(probe);
+        const auto capacity              = recovered.memory_summary().kv_capacity;
+        auto opts                        = request(8);
+        opts.stop.include_model_defaults = false;
+        check(inject_upload_oom_after == 0 && inject_completion_oom_after == 0 &&
+                  (!completion || (upload_completion_oom && upload_completion_drained)) &&
+                  capacity == 2 * probe.max_context - kPagedKVPageSize &&
+                  recovered.generate(recovered.prepare_tokens({42}), opts)
+                          .generated_token_ids.size() == 8,
+              "automatic pool did not retry after a failed companion upload");
+    }
     o.max_context     = 262144;
     o.max_concurrency = 8;
-    o.kv_capacity     = KvCapacityPolicy::automatic();
     Engine engine(o);
     const auto m = engine.memory_summary();
     check(m.mapped_host_expert_bytes == 0 && m.resident_expert_bytes == q::kExpertBankBytes &&
@@ -2606,21 +2958,6 @@ void dflash_program(const EngineOptions& o) {
         reentry[row].anchor      = root_tokens[row];
         reentry[row].output_room = width;
     }
-    // Best-effort anchors are already settled: the injected EIO must hit the foreground
-    // demand gather after graph A, before graph B can write QSA or read a partial PLE panel.
-    q::ProgramParityAccess::settle_ple(p);
-    const std::array frontiers{p.position(0), p.position(1), p.position(2), p.position(3)};
-    inject_demand_read_failure = true;
-    bool demand_failed         = false;
-    try {
-        (void)p.speculate(reentry);
-    } catch (const std::runtime_error& e) {
-        demand_failed = std::string_view(e.what()).find("pread at ") != std::string_view::npos;
-    }
-    const bool injected = !inject_demand_read_failure.exchange(false);
-    check(injected && demand_failed, "speculation did not report the injected demand-read error");
-    for (int lane = 0; lane < 4; ++lane)
-        check(p.position(lane) == frontiers[lane], "failed gather advanced a lane");
     const auto resumed = p.speculate(reentry);
     check(resumed.width == width && resumed.append_width == 1 &&
               resumed.proposal_q.size() == 4 * q_stride &&
@@ -2695,7 +3032,7 @@ void dflash_program(const EngineOptions& o) {
     }
     p.resolve_speculation(discard);
     for (int lane = 0; lane < 4; ++lane) p.close(lane);
-    std::cout << "DFlash Program: permuted K7/K0/K7, masked K0 and exact demand-read retry\n";
+    std::cout << "DFlash Program: permuted K7/K0/K7, masked K0 and exact PLE bytes\n";
 }
 
 constexpr auto kRealModes = std::to_array<std::string_view>({
@@ -2706,6 +3043,9 @@ constexpr auto kRealModes = std::to_array<std::string_view>({
     "automatic-pool",
     "dflash-program",
     "dflash-engine",
+    "dflash-demand-io",
+    "score-demand-io",
+    "dflash-disk-overlap",
     "dflash-acceptance",
     "dflash-retained",
     "dflash-ram-tiers",
@@ -2737,7 +3077,9 @@ int run_real_mode(std::string_view mode, std::string_view codec) {
     check(std::filesystem::is_regular_file(weights) && std::filesystem::is_regular_file(table),
           "configured Qwen4 artifact or n-gram table is not a regular file");
     EngineOptions o;
-    o.artifact_path       = weights;
+    // Use a relative spelling even when configured with an absolute fixture path.
+    o.artifact_path =
+        std::filesystem::absolute(weights).lexically_relative(std::filesystem::current_path());
     o.qwen4.ngram_table   = table;
     o.kv_cache_format     = codec == "nvfp4" ? KvCacheFormat::Nvfp4 : KvCacheFormat::TqK4V3;
     o.max_context         = 256;
@@ -2759,18 +3101,37 @@ int run_real_mode(std::string_view mode, std::string_view codec) {
         o.max_concurrency = 4;
         dflash_program(o);
     } else if (mode == "dflash-engine") {
+        o.max_context     = 512; // leave room for the native tool template and scripted envelopes
         o.max_concurrency = 4;
         o.kv_capacity     = KvCapacityPolicy::explicit_capacity(o.max_context * o.max_concurrency);
         o.prefill_chunk   = 256;
         {
             Engine engine(o);
+            malformed_tool_publication(engine, o.artifact_path);
             dflash_transaction(engine);
             dflash_publication(engine);
             dflash_stop(engine);
+            fatal_spec_sampler_failure(engine);
         }
         fixed_dflash_options(o, true);
         Engine adaptive(o);
         dflash_publication(adaptive);
+    } else if (mode == "dflash-demand-io") {
+        Engine engine(o);
+        dflash_demand_io(engine);
+    } else if (mode == "score-demand-io") {
+        Engine engine(o);
+        score_demand_io(engine);
+    } else if (mode == "dflash-disk-overlap") {
+        const auto directory = TierDirectory::temporary();
+        fixed_dflash_options(o, true);
+        o.max_concurrency        = 2;
+        o.prefill_chunk          = 1;
+        o.kv_capacity            = KvCapacityPolicy::explicit_capacity(2 * o.max_context);
+        o.kv_ram_capacity_bytes  = 48ULL << 20;
+        o.kv_disk_capacity_bytes = 3ULL << 30;
+        o.kv_disk_location       = directory.path;
+        disk_overlap(o, directory);
     } else if (mode == "dflash-acceptance") {
         o.max_context = 1536;
         o.kv_capacity = KvCapacityPolicy::explicit_capacity(o.max_context);
@@ -2954,9 +3315,10 @@ int main(int argc, char** argv) {
             o.kv_disk_compress       = route == "zstd" ? KvDiskCompress::Zstd : KvDiskCompress::Off;
             if (ttft)
                 disk_ttft(o);
-            else if (overlap)
-                disk_overlap(o);
-            else if (mode == "--disk-identity") {
+            else if (overlap) {
+                const TierDirectory directory(o.kv_disk_location);
+                disk_overlap(o, directory);
+            } else if (mode == "--disk-identity") {
                 check(backend == "adaptive",
                       "identity qualification requires the active companion baseline");
                 disk_identity(o);

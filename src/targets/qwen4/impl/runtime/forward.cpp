@@ -185,8 +185,9 @@ void Forward::run_chunk(int lane, std::span<const std::int32_t> tokens, const Pr
         const auto ple_slot = feeder_.committed_conv_slot(lane);
         if (spec_) {
             const auto dst = spec_->in(offsetof(Speculation::Ingress, ple), {1});
-            HIP_CHECK(
-                hipMemcpyAsync(dst.data, &ple_slot, dst.bytes(), hipMemcpyHostToDevice, stream_));
+            check_hip(
+                hipMemcpyAsync(dst.data, &ple_slot, dst.bytes(), hipMemcpyHostToDevice, stream_),
+                "upload prefill PLE slot");
             c.ple_slots = dst;
         }
         const int max_visible = qsa_prefill_envelope(first + t, state_.context_, select_budget_);
@@ -208,7 +209,7 @@ void Forward::run_chunk(int lane, std::span<const std::int32_t> tokens, const Pr
                       "retain prefill tail");
         }
         if (tap_count) append_prefill_taps(first + t - tap_count, tap_count);
-        drain_or_abort(stream_);
+        check_hip(hipStreamSynchronize(stream_), "complete Qwen4 prefill chunk");
         append.finish(std::span{&count, 1});
         if (!member.qsa->healthy()) {
             const auto& result = work.host_results.front();
@@ -243,25 +244,35 @@ void Forward::enqueue_decode(int rows, QsaAppendBatch& append, const ops::QsaApp
 }
 
 void Forward::capture_decode_graphs() {
-    if (spec_) {
-        capture_spec_graphs();
-        return;
-    }
     if (!decode_graphs_.empty()) throw std::logic_error("Qwen4 decode graphs already prepared");
     // Capture needs bound rows for descriptor validation, not mapped pages or initialized state.
     // No dummy operation is replayed, and no capture member is retained by the executable.
     std::array<std::optional<QsaLane>, kMaxLanes> capture_lanes;
     std::array<QsaAppendRequest, kMaxLanes> requests{};
-    for (int b = 1; b <= state_.lanes_; ++b) {
-        capture_lanes[b - 1].emplace(*state_.qsa_, 1);
-        capture_lanes[b - 1]->bind_row(b - 1);
-        requests[b - 1] = {&*capture_lanes[b - 1], 0};
-        const auto work = append_workspace(1, b);
-        decode_graphs_.push_back(std::make_unique<QsaAppendGraph>(
-            *state_.qsa_, std::span(requests).first(b), work,
-            [&](QsaAppendBatch& append) { enqueue_decode(b, append, work.panel); }));
+    try {
+        for (int row = 0; row < state_.lanes_; ++row) {
+            auto& lane = capture_lanes[row].emplace(*state_.qsa_, 1);
+            lane.bind_row(row);
+            requests[row] = {&lane, 0};
+        }
+        const auto members = std::span(requests).first(state_.lanes_);
+        if (spec_) {
+            capture_spec_graphs(members);
+        } else {
+            for (int b = 1; b <= state_.lanes_; ++b) {
+                const auto work = append_workspace(1, b);
+                decode_graphs_.push_back(std::make_unique<QsaAppendGraph>(
+                    *state_.qsa_, members.first(b), work,
+                    [&](QsaAppendBatch& append) { enqueue_decode(b, append, work.panel); }));
+            }
+        }
+        // The last companion selection upload may report OOM only at completion. Let the
+        // capacity solver see that status before any bound lane enters its noexcept destructor.
+        check_hip(hipStreamSynchronize(stream_), "complete Qwen4 decode graph upload");
+    } catch (...) {
+        drain_or_abort(stream_);
+        throw;
     }
-    drain_or_abort(stream_);
 }
 
 void Forward::clear_decode_graphs() {
@@ -579,9 +590,10 @@ void Forward::score_chunk(const Tensor& residual, std::span<const std::int32_t> 
     const auto ids     = layout_.score_targets.bind(storage());
     const auto probs   = layout_.score_logprobs.bind(storage());
     const auto enabled = layout_.score_enabled.bind(storage());
-    HIP_CHECK(hipMemcpyAsync(ids.data, targets.data(), targets.size_bytes(), hipMemcpyHostToDevice,
-                             stream_));
-    HIP_CHECK(hipMemsetAsync(enabled.data, 1, enabled.bytes(), stream_)); // any nonzero enables
+    check_hip(hipMemcpyAsync(ids.data, targets.data(), targets.size_bytes(), hipMemcpyHostToDevice,
+                             stream_),
+              "upload Qwen4 score labels");
+    check_hip(hipMemsetAsync(enabled.data, 1, enabled.bytes(), stream_), "enable Qwen4 score rows");
     const int t = static_cast<int>(targets.size());
     for (int first = 0; first < t; first += kScoreLogitColumns) {
         const int width   = std::min(kScoreLogitColumns, t - first);
@@ -593,12 +605,14 @@ void Forward::score_chunk(const Tensor& residual, std::span<const std::int32_t> 
         ops::token_logprobs(logits, ids.slice(0, first, width), enabled, nullptr, nullptr,
                             kTokenDomain, output, top_id, top_prob, stream_);
         if (!argmax.empty()) {
-            HIP_CHECK(hipMemcpyAsync(argmax.data() + first, top_id.data, width * sizeof(TokenId),
-                                     hipMemcpyDeviceToHost, stream_));
+            check_hip(hipMemcpyAsync(argmax.data() + first, top_id.data, width * sizeof(TokenId),
+                                     hipMemcpyDeviceToHost, stream_),
+                      "read Qwen4 score argmax");
         }
     }
-    HIP_CHECK(hipMemcpyAsync(logprobs.data(), probs.data, logprobs.size_bytes(),
-                             hipMemcpyDeviceToHost, stream_));
+    check_hip(hipMemcpyAsync(logprobs.data(), probs.data, logprobs.size_bytes(),
+                             hipMemcpyDeviceToHost, stream_),
+              "read Qwen4 score logprobs");
 }
 
 } // namespace ninfer::targets::qwen4

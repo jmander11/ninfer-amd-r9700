@@ -27,7 +27,9 @@ int main() {
         throw std::runtime_error("registry did not dispatch the registered model/weight pairs");
     }
     const auto reject = [](auto fn, std::string_view diagnostic) {
-        try { fn(); } catch (const std::invalid_argument& e) {
+        try {
+            fn();
+        } catch (const std::invalid_argument& e) {
             if (std::string_view(e.what()).find(diagnostic) != std::string_view::npos) return;
             throw;
         }
@@ -35,36 +37,48 @@ int main() {
     };
     reject([] { (void)resolve_target({"qwen4-35b-a3b", "r9700-lq4"}); }, "identity");
     EngineOptions q;
-    const auto validate = [&] { qwen4_35b_a3b::Package::validate_options(q); };
-    q.speculative.backend = SpeculativeBackend::DFlash;
-    reject(validate, "speculative decoding");
-    q.speculative = {};
+    const auto validate   = [&] { qwen4_35b_a3b::Package::validate_options(q); };
+    q.speculative.backend = SpeculativeBackend::Mtp;
+    reject(validate, "full-head DFlash");
+    q.speculative     = {};
     q.kv_cache_format = KvCacheFormat::Fp8KInt4V;
     reject(validate, "--kv-cache");
     q.kv_cache_format = KvCacheFormat::Nvfp4;
 #if NINFER_R9700_KV_VALUE_GROUP == 16
     reject(validate, "--ngram-table");
     q.qwen4.ngram_table = __FILE__; // cheap existing file; binder validates real table contents
-    q.prefill_chunk = 16384;
-    q.kv_cache_format = KvCacheFormat::TqK4V3;
-    q.max_concurrency = 12;
+    q.prefill_chunk     = 16384;
+    q.kv_cache_format   = KvCacheFormat::TqK4V3;
+    q.max_concurrency   = 12;
     validate();
     q.max_concurrency = 13;
     reject(validate, "concurrency");
     q.max_concurrency = 12;
-    q.prefill_chunk = 16385;
+    q.prefill_chunk   = 16385;
     reject(validate, "--prefill-chunk");
-    q.prefill_chunk = 1;
+    q.prefill_chunk           = 1;
     q.qwen4.qsa_select_budget = 513;
     reject(validate, "--qsa-select-budget");
-    q.qwen4.qsa_select_budget = 2048;
+    q.qwen4.qsa_select_budget         = 2048;
     q.qwen4.expert_prefill_activation = ExpertPrefillActivation::A8;
-    q.qwen4.ngram_ram_capacity_mib = UINT64_MAX;
+    q.qwen4.ngram_ram_capacity_mib    = UINT64_MAX;
     reject(validate, "--ngram-ram-capacity");
     q.qwen4.ngram_ram_capacity_mib.reset();
-    q.kv_ram_capacity_bytes = 1;
-    reject(validate, "RAM/disk");
-    q.kv_ram_capacity_bytes = 0;
+    q.kv_ram_capacity_bytes      = 64ULL << 20;
+    q.speculative.backend        = SpeculativeBackend::DFlash;
+    q.speculative.draft_tokens   = 7;
+    q.speculative.adaptive_draft = true;
+    validate();
+    q.qwen4.speculation_log = q.qwen4.ngram_table;
+    reject(validate, "must not overwrite the n-gram table");
+    q.qwen4.speculation_log.clear();
+    q.speculative.draft_tokens = 8;
+    reject(validate, "full-head DFlash");
+    q.speculative.draft_tokens        = 7;
+    q.kv_ram_capacity_bytes           = 0;
+    q.qwen4.idle_lane_timeout_seconds = 30;
+    reject(validate, "--kv-idle-timeout requires --kv-ram-capacity");
+    q.qwen4.idle_lane_timeout_seconds.reset();
     q.mixed_forward = 256;
     reject(validate, "mixed forward");
 #else
