@@ -71,7 +71,7 @@ Measured 2026-11-16 on one R9700, using the same build for both caches. The prom
 | 131,072 | 1,960 / 1,931 |
 | 245,760 | 1,382 / 1,357 |
 
-**Answer generation.** Both tables use p-less sampling at the default temperature of 1.5 and 512 output tokens per request, including reasoning. Runs use a 65,536-token request limit, with RAM/SSD and Vision off. Rates exclude prompt processing. C>1 rates are totals across requests while all are generating; divide by C for the per-request rate. Each cell is the mean of three measured waves after a warmup; DFlash C1 uses twelve.
+**Answer generation.** Both tables use p-less sampling at an explicit benchmark temperature of 1.5 (the current default is 1.0) and 512 output tokens per request, including reasoning. Runs use a 65,536-token request limit, with RAM/SSD and Vision off. Rates exclude prompt processing. C>1 rates are totals across requests while all are generating; divide by C for the per-request rate. Each cell is the mean of three measured waves after a warmup; DFlash C1 uses twelve.
 
 TurboQuant is **0.1% slower** than NVFP4 on average, using the geometric mean over the 20 DFlash and 25 MTP cells. Individual cells differ by up to ±5% in either direction. This is sampling noise: each run accepts a different number of drafted tokens. Draft acceptance is the same for both caches.
 
@@ -160,7 +160,7 @@ CLI and server default to DFlash with the optimized draft head and adaptive draf
 
 For C13..16 use `--spec mtp --draft-tokens 3 --adaptive-draft --lm-head-draft`, or `--spec none`.
 
-P-less sampling uses temperature **1.5** by default; `--temperature` overrides it. It ignores top-p/top-k/min-p and penalties; `--no-p-less-sampling` enables those controls. Use `--greedy` for argmax. Vision and speculation settings are fixed at startup. Each executable's `--help` lists all options.
+P-less sampling uses temperature **1.0** by default; `--temperature` overrides it. It ignores top-p/top-k/min-p and penalties; `--no-p-less-sampling` enables those controls. Use `--greedy` for argmax. Vision and speculation settings are fixed at startup. Each executable's `--help` lists all options.
 
 To check the server from a second terminal:
 
@@ -201,7 +201,7 @@ mkdir -p .cache/ninfer
 docker compose -f compose.yaml -f compose.local.yaml up -d --wait
 ```
 
-This publishes `127.0.0.1:8080` and requires Compose ≥2.24.4. Defaults: C6, adaptive DFlash up to K7, temperature 1.5, 262,144-token context, 8 GiB RAM prefix cache and 25 GiB persistent disk cache. `docs/containers.md` covers prerequisites and the separate external-proxy deployment.
+This publishes `127.0.0.1:8080` and requires Compose ≥2.24.4. Defaults: C6, adaptive DFlash up to K7, temperature 1.0, 262,144-token context, 8 GiB RAM prefix cache and 25 GiB persistent disk cache. `docs/containers.md` covers prerequisites and the separate external-proxy deployment.
 
 ## Documentation
 

@@ -204,7 +204,7 @@ NVIDIA paths and options.
 | `--reasoning-effort low\|medium\|xhigh` | select an effort exposed by the loaded chat template | template default |
 | `--greedy` | exact argmax decoding | off |
 | `--no-p-less-sampling` | opt out of p-less and use top-p/top-k/min-p/penalties | p-less on |
-| `--temperature F` | sampling temperature override | `1.5` with p-less; model/mode preset otherwise |
+| `--temperature F` | sampling temperature override | `1.0` with p-less; model/mode preset otherwise |
 | `--top-p F` | nucleus-threshold override | registered model/mode default |
 | `--top-k N` | top-k-threshold override | registered model/mode default |
 | `--min-p F` | min-p-threshold override | registered model/mode default |
@@ -223,7 +223,7 @@ When a sampling flag is omitted, Engine selects the official general-task preset
 
 Frequency penalty is `0` in every registered preset. Qwen's separate precise-coding recommendation is task-specific and is therefore an explicit override rather than an inferred Engine default.
 
-P-less is the default process/request truncation mode, with temperature `1.5` when no override is supplied. It keeps temperature and seed, ignores top-p, top-k, min-p, and presence/frequency penalties, and writes a one-time warning on stderr. Ignored parameters must still satisfy their normal input ranges. `--no-p-less-sampling` opts into the registered production sampler. Combined with `--greedy`, p-less remains exact argmax.
+P-less is the default process/request truncation mode, with temperature `1.0` when no override is supplied. It keeps temperature and seed, ignores top-p, top-k, min-p, and presence/frequency penalties, and writes a one-time warning on stderr. Ignored parameters must still satisfy their normal input ranges. `--no-p-less-sampling` opts into the registered production sampler. Combined with `--greedy`, p-less remains exact argmax.
 
 During thinking, p-less also exits a generated token-id square: the least period p in [32, 2048] such that the last 2p generated ids match with Hamming distance at most 2p/512 (so p<256 is exact identity). The continuation is excluded from the already-computed typical set V (renormalized V without that atom, or the in-domain runner-up when V is that singleton). This is not a `suppressed_tokens` member and does not rebuild L. It does not detect duplicate tool calls across requests and does not alter tool-call content. There is no CLI flag.
 

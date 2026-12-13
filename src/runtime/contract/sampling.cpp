@@ -35,7 +35,7 @@ void validate(const ResolvedSamplingParameters& sampling) {
 ResolvedSamplingParameters resolve_sampling(const ModelSamplingDefaults& defaults,
                                             SamplingMode mode, const SamplingOverrides& overrides) {
     const SamplingPreset& preset    = defaults.for_mode(mode);
-    const float default_temperature = overrides.p_less ? 1.5F : preset.temperature;
+    const float default_temperature = overrides.p_less ? 1.0F : preset.temperature;
     ResolvedSamplingParameters resolved{
         .temperature       = overrides.temperature.value_or(default_temperature),
         .top_k             = overrides.top_k.value_or(preset.top_k),

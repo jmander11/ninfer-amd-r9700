@@ -734,7 +734,7 @@ def main() -> int:
         default=0.0,
         help="request temperature; above zero each run uses seed + run index so "
         "repeated runs are independent samples (the production p-less profile "
-        "is the server default at --temperature 1.5)",
+        "is the server default at --temperature 1.0)",
     )
     ap.add_argument("--runs", type=int, default=1, help="repeat each case N times")
     ap.add_argument("--timeout", type=float, default=600.0)

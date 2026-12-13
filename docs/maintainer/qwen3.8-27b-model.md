@@ -295,7 +295,7 @@ DFlash may consume features from a Vision-conditioned target prefill. Target ver
 
 Per p-less target temperature (eight tracked, least recently observed replaced), the Program keeps discounted sums (memory 256 rounds) of the prefix acceptance `S_j(T') = Π_{i≤j} α_i(T')` over rounds that drafted hop j, predicts a k-draft chain's committed length `1 + Σ_{j<k} mean S_j(T')`, and drafts the next round at the grid temperature with the greatest prediction for that round's k. Every candidate is scored on the same verified content, so the choice needs no exploration and carries no selection bias; the prediction scores token verification of the drafted prefix, which block verification never shortens.
 
-Until a temperature has eight discounted rounds the 27B prior `clamp(0.8·(T−1), 0.2, 1.25)` applies (0.4 at the production T=1.5).
+Until a temperature has eight discounted rounds the 27B prior `clamp(0.8·(T−1), 0.2, 1.25)` applies (0.2 at the production T=1.0, 0.4 at T=1.5).
 
 Captured DFlash graphs contain the scoring kernel as a startup property. Tied predictions choose the grid temperature nearest the prior in log temperature. The device egress starts poisoned with NaNs; an unwritten overlap fails calibration. `SpeculativeStats::p_less_draft_temperature` reports the last p-less chain round’s temperature (zero when none ran).
 

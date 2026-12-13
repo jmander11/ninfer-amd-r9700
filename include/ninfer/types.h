@@ -278,7 +278,7 @@ struct ModelSamplingDefaults {
 };
 
 // Public request-side overrides. Omitted fields use the registered model/mode preset, except
-// p-less temperature defaults to 1.5. Explicit zero remains an override (including exact argmax).
+// p-less temperature defaults to 1.0. Explicit zero remains an override (including exact argmax).
 struct SamplingOverrides {
     std::optional<float> temperature;
     std::optional<std::int32_t> top_k;
@@ -288,7 +288,7 @@ struct SamplingOverrides {
     std::optional<float> frequency_penalty;
     std::optional<std::uint64_t> seed;
     // Product-default process/request mode. False explicitly opts out. When true, Engine keeps
-    // temperature (default 1.5) and seed, ignoring top-k, top-p, min-p and presence/frequency
+    // temperature (default 1.0) and seed, ignoring top-k, top-p, min-p and presence/frequency
     // penalties.
     bool p_less = true;
 };

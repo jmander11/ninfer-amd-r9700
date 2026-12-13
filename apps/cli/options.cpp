@@ -170,7 +170,7 @@ std::string usage_text(const char* argv0) {
            "adaptive drafting up to 7 tokens; "
            "--spec none disables speculation, --no-lm-head-draft selects the full head, and "
            "--no-adaptive-draft fixes the draft length.\n"
-           "P-less sampling is enabled by default and uses temperature (default 1.5) and seed "
+           "P-less sampling is enabled by default and uses temperature (default 1.0) and seed "
            "only; top-p, top-k, min-p, and penalties are ignored.\n"
            "--no-p-less-sampling opts into the registered production sampler.\n";
 }

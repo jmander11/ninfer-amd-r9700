@@ -55,7 +55,7 @@ services:
       - --port
       - "8080"
       - --temperature
-      - "1.5"
+      - "1.0"
       - --max-context
       - "262144"
       - --max-concurrency

@@ -457,7 +457,7 @@ void smoke(Engine& engine, const std::filesystem::path& s8) {
     p_less.execution.sampling.p_less = true;
     auto typical = engine.submit(engine.prepare(chat("What is 2 + 3?", true)), p_less,
                                  OutputDelivery::TerminalOnly);
-    check(typical.resolved_sampling().temperature == 1.5F && typical.resolved_sampling().p_less &&
+    check(typical.resolved_sampling().temperature == 1.0F && typical.resolved_sampling().p_less &&
               !typical.wait().generated_token_ids.empty(),
           "p-less sampling failed");
 
