@@ -7,6 +7,7 @@
 
 #include "targets/qwen4/impl/config.h"
 
+#include "core/arena.h"
 #include "core/tensor.h"
 #include "ninfer/ops/hyper_connection.h"
 #include "ninfer/ops/moe_experts.h"
@@ -112,6 +113,21 @@ struct DflashWeights {
     Tensor successor_codebook;
 };
 
+// The checkpoint's one MTP draft layer: a QSA block with its own routed experts. Its stem reads
+// the trunk's four-stream residual (before the trunk's final read) and the next token's embedding;
+// its own final read replaces the trunk's before the shared head.
+struct MtpWeights {
+    Tensor hidden_norm;          // BF16 [kHyperConnection.flat()], zero-centered.
+    Tensor embedding_norm;       // BF16 [H], zero-centered.
+    Weight hidden_projection;    // FP8 row-scaled [H,H], applied to each stream.
+    Weight embedding_projection; // FP8 row-scaled [H,H], added to every stream.
+    LayerWeights layer;
+    QsaLayerWeights attention;
+    ops::HyperConnectionWeights final_connection;
+    // kMoeExperts consecutive moe-expert-tiles-v1 records resident on the device.
+    DeviceSpan expert_records;
+};
+
 struct ModelView {
     // BF16 token embedding in device-mapped host memory and the FP8 row-scaled vocabulary head,
     // each [kVocabRows,H].
@@ -125,6 +141,7 @@ struct ModelView {
     // norm.
     ops::HyperConnectionWeights final_connection;
     std::optional<DflashWeights> dflash;
+    std::optional<MtpWeights> mtp;
 };
 
 } // namespace ninfer::targets::qwen4

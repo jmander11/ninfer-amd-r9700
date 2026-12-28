@@ -21,7 +21,8 @@ inline constexpr std::string_view kWeightsId = "nvfp4-fp8";
 class LoadedModel {
 public:
     LoadedModel(const artifact::Reader& reader, DeviceContext& device,
-                artifact::LoadProgress* progress = nullptr, bool enable_dflash = true);
+                artifact::LoadProgress* progress = nullptr, bool enable_dflash = true,
+                bool enable_mtp = false);
 
     LoadedModel(const LoadedModel&)            = delete;
     LoadedModel& operator=(const LoadedModel&) = delete;

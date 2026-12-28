@@ -16,7 +16,7 @@ inline constexpr int kQsaBlockTokens        = 4;
 inline constexpr int kQsaPageBlocks         = kPagedKVPageSize / kQsaBlockTokens;
 inline constexpr int kQsaMaximumContext     = 1048576;
 inline constexpr int kQsaMaximumWidth       = 16384;
-inline constexpr int kQsaMaximumBatch       = 12;
+inline constexpr int kQsaMaximumBatch       = 16;
 inline constexpr int kQsaMaximumVerifyWidth = 8;
 
 [[nodiscard]] constexpr bool qsa_append_shape_supported(int width, int rows) noexcept {

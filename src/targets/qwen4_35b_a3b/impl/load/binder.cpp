@@ -28,10 +28,12 @@ using artifact::NumericFormat;
 using artifact::ObjectHandle;
 using namespace qwen4;
 
-constexpr std::string_view kRecords        = "text/routed_experts/records";
-constexpr std::string_view kMatrixScales   = "text/routed_experts/matrix_scales";
-constexpr std::int32_t kExpertMatrices     = 3; // gate, up, down
-constexpr std::int32_t kRoutedExpertsTotal = kLayers * kMoeExperts;
+constexpr std::string_view kRecords         = "text/routed_experts/records";
+constexpr std::string_view kMatrixScales    = "text/routed_experts/matrix_scales";
+constexpr std::string_view kMtpRecords      = "mtp/routed_experts/records";
+constexpr std::string_view kMtpMatrixScales = "mtp/routed_experts/matrix_scales";
+constexpr std::int32_t kExpertMatrices      = 3; // gate, up, down
+constexpr std::int32_t kRoutedExpertsTotal  = kLayers * kMoeExperts;
 
 constexpr NumericFormat kFp8 = NumericFormat::F8E4M3_ROW_F32S;
 
@@ -58,9 +60,12 @@ struct MatrixPlan {
 };
 
 // An FP8 row-scaled projection resident on the device.
+using Placement = artifact::TensorPlacement;
+
 MatrixPlan bind_fp8(artifact::Binder& binder, const std::string& name, std::int32_t rows,
-                    std::int32_t columns) {
-    const auto handle = artifact::bind_device_tensor(binder, name, kFp8, {u64(rows), u64(columns)});
+                    std::int32_t columns, Placement placement = Placement::Device) {
+    const auto handle =
+        artifact::bind_tensor(binder, name, kFp8, {u64(rows), u64(columns)}, placement);
     const auto geometry = artifact::row_scaled_geometry(kFp8, std::array{u64(rows), u64(columns)});
     const auto payload  = binder.payload(handle).data;
     const auto codes    = payload.first(geometry.code_plane_bytes);
@@ -97,16 +102,18 @@ struct BlobPlan {
 // A contiguous BF16/FP32 tensor bound to the device. `shape` lists the artifact's rows-first
 // dimensions (at most two); the internal Tensor reverses them.
 BlobPlan bind_blob(artifact::Binder& binder, const std::string& name, NumericFormat format,
-                   std::initializer_list<std::int32_t> shape) {
+                   std::initializer_list<std::int32_t> shape,
+                   Placement placement = Placement::Device) {
     BlobPlan plan{.format = format};
     if (shape.size() == 1) {
-        plan.object = artifact::bind_device_tensor(binder, name, format, {u64(*shape.begin())});
+        plan.object = artifact::bind_tensor(binder, name, format, {u64(*shape.begin())}, placement);
         plan.shape  = {*shape.begin(), 0};
     } else if (shape.size() == 2) {
         const std::int32_t rows    = *shape.begin();
         const std::int32_t columns = *(shape.begin() + 1);
-        plan.object = artifact::bind_device_tensor(binder, name, format, {u64(rows), u64(columns)});
-        plan.shape  = {columns, rows};
+        plan.object =
+            artifact::bind_tensor(binder, name, format, {u64(rows), u64(columns)}, placement);
+        plan.shape = {columns, rows};
     } else {
         throw std::logic_error("bind_blob: rank must be one or two");
     }
@@ -138,18 +145,22 @@ enum class HyperConnectionKind : std::uint8_t {
 };
 
 HyperConnectionPlan bind_hyper_connection(artifact::Binder& binder, const std::string& prefix,
-                                          HyperConnectionKind kind) {
+                                          HyperConnectionKind kind,
+                                          Placement placement = Placement::Device) {
     const bool has_write = kind == HyperConnectionKind::BlockRead;
     HyperConnectionPlan plan{
-        .norm = bind_blob(binder, prefix + "/norm", NumericFormat::BF16, {kHyperConnection.flat()}),
-        .down = bind_fp8(binder, prefix + "/down", kHyperConnection.rank, kHyperConnection.flat()),
-        .up   = bind_fp8(binder, prefix + "/up", kHyperConnection.flat(), kHyperConnection.rank),
-        .write     = {},
+        .norm  = bind_blob(binder, prefix + "/norm", NumericFormat::BF16, {kHyperConnection.flat()},
+                           placement),
+        .down  = bind_fp8(binder, prefix + "/down", kHyperConnection.rank, kHyperConnection.flat(),
+                          placement),
+        .up    = bind_fp8(binder, prefix + "/up", kHyperConnection.flat(), kHyperConnection.rank,
+                          placement),
+        .write = {},
         .has_write = has_write,
     };
     if (has_write) {
         plan.write = bind_blob(binder, prefix + "/write", NumericFormat::BF16,
-                               {ops::kHyperConnectionStreams, kHyperConnection.flat()});
+                               {ops::kHyperConnectionStreams, kHyperConnection.flat()}, placement);
     }
     return plan;
 }
@@ -166,6 +177,10 @@ materialize_hyper_connection(const artifact::MaterializedArtifact& materialized,
     if (plan.has_write) { out.write = materialize_blob(materialized, plan.write); }
     return out;
 }
+
+struct GdnPlan;
+struct QsaPlan;
+struct LayerPlan;
 
 struct GdnPlan {
     MatrixPlan query_key_value_z;
@@ -206,6 +221,18 @@ struct PlePlan {
     BlobPlan convolution;
 };
 
+struct MtpPlan {
+    BlobPlan hidden_norm;
+    BlobPlan embedding_norm;
+    MatrixPlan hidden_projection;
+    MatrixPlan embedding_projection;
+    LayerPlan layer;
+    QsaPlan attention;
+    HyperConnectionPlan final_connection;
+    BlobPlan matrix_scales;
+    ObjectHandle records;
+};
+
 struct ModelPlan {
     MatrixPlan embedding;
     MatrixPlan head;
@@ -220,7 +247,38 @@ struct ModelPlan {
     NgramHashConstants ngram;
     ObjectHandle records;
     std::optional<DflashCompanionPlan> dflash;
+    std::optional<MtpPlan> mtp;
 };
+
+QsaLayerWeights materialize_qsa(const artifact::MaterializedArtifact& d, const QsaPlan& q) {
+    return QsaLayerWeights{
+        .query_key_gate_value = materialize_matrix(d, q.query_key_gate_value),
+        .query_norm           = materialize_blob(d, q.query_norm),
+        .key_norm             = materialize_blob(d, q.key_norm),
+        .index_query          = materialize_blob(d, q.index_query),
+        .index_key            = materialize_blob(d, q.index_key),
+        .index_query_norm     = materialize_blob(d, q.index_query_norm),
+        .index_key_norm       = materialize_blob(d, q.index_key_norm),
+        .output               = materialize_matrix(d, q.output),
+    };
+}
+
+LayerWeights materialize_layer(const artifact::MaterializedArtifact& d, const LayerPlan& l,
+                               const Tensor& matrix_scales) {
+    return LayerWeights{
+        .mixer_connection = materialize_hyper_connection(d, l.mixer_connection),
+        .moe_connection   = materialize_hyper_connection(d, l.moe_connection),
+        .moe_control      = materialize_blob(d, l.moe_control),
+        .experts =
+            ops::MoeExpertBank{
+                .expert_table  = {},
+                .matrix_scales = matrix_scales,
+                .shared_gate   = materialize_matrix(d, l.shared_gate),
+                .shared_up     = materialize_matrix(d, l.shared_up),
+                .shared_down   = materialize_matrix(d, l.shared_down),
+            },
+    };
+}
 
 // I32 [n,2] (low word, high word) little-endian words of a host-read int64 [n] tensor.
 template <std::size_t N>
@@ -261,26 +319,28 @@ NgramHashConstants bind_ngram_constants(artifact::Binder& binder, const std::str
     return constants;
 }
 
+// Gate and up share one multiplier word. Unlike group scales these must be strictly positive.
+void check_matrix_scales(std::span<const std::byte> words, std::int32_t experts,
+                         std::string_view name) {
+    for (std::int32_t expert = 0; expert < experts; ++expert) {
+        const auto base      = static_cast<std::size_t>(expert) * kExpertMatrices * sizeof(float);
+        const auto gate_word = read_u32_le(words, base, name);
+        const auto up_word   = read_u32_le(words, base + sizeof(float), name);
+        const float gate     = std::bit_cast<float>(gate_word);
+        const float down = std::bit_cast<float>(read_u32_le(words, base + 2 * sizeof(float), name));
+        if (gate_word != up_word || !std::isfinite(gate) || gate <= 0 || !std::isfinite(down) ||
+            down <= 0) {
+            throw artifact::ArtifactError(std::string(name) + ": invalid multipliers for expert " +
+                                          std::to_string(expert));
+        }
+    }
+}
+
 void bind_routed_experts(artifact::Binder& binder, ModelPlan& plan) {
     const ObjectHandle scales = binder.require_tensor(
         kMatrixScales, NumericFormat::FP32, artifact::StorageLayout::ContiguousLeV1,
         std::array<std::uint64_t, 3>{u64(kLayers), u64(kMoeExperts), u64(kExpertMatrices)});
-    // Gate and up share one multiplier word. Unlike group scales these must be strictly positive.
-    const std::span<const std::byte> words = binder.payload(scales).data;
-    for (std::int32_t expert = 0; expert < kRoutedExpertsTotal; ++expert) {
-        const auto base      = static_cast<std::size_t>(expert) * kExpertMatrices * sizeof(float);
-        const auto gate_word = read_u32_le(words, base, kMatrixScales);
-        const auto up_word   = read_u32_le(words, base + sizeof(float), kMatrixScales);
-        const float gate     = std::bit_cast<float>(gate_word);
-        const float down =
-            std::bit_cast<float>(read_u32_le(words, base + 2 * sizeof(float), kMatrixScales));
-        if (gate_word != up_word || !std::isfinite(gate) || gate <= 0 || !std::isfinite(down) ||
-            down <= 0) {
-            throw artifact::ArtifactError(std::string(kMatrixScales) +
-                                          ": invalid multipliers for expert " +
-                                          std::to_string(expert));
-        }
-    }
+    check_matrix_scales(binder.payload(scales).data, kRoutedExpertsTotal, kMatrixScales);
     binder.materialize_on_device(scales);
     plan.matrix_scales = BlobPlan{.object = scales,
                                   .shape  = {kExpertMatrices * kMoeExperts, kLayers},
@@ -319,22 +379,22 @@ PlePlan bind_ple(artifact::Binder& binder, const std::string& ple) {
     };
 }
 
-QsaPlan bind_qsa(artifact::Binder& binder, const std::string& a) {
+QsaPlan bind_qsa(artifact::Binder& binder, const std::string& a,
+                 Placement placement = Placement::Device) {
+    const auto bf16 = [&](const char* name, std::initializer_list<std::int32_t> shape) {
+        return bind_blob(binder, a + name, NumericFormat::BF16, shape, placement);
+    };
     return QsaPlan{
         // FP8 parent [query, key, gate, value], A16 only like every FP8 row-scaled weight.
         .query_key_gate_value =
-            bind_fp8(binder, a + "/query_key_gate_value", kQsaProjectionRows, kHidden),
-        .query_norm  = bind_blob(binder, a + "/query_norm", NumericFormat::BF16, {kQsaHeadDim}),
-        .key_norm    = bind_blob(binder, a + "/key_norm", NumericFormat::BF16, {kQsaHeadDim}),
-        .index_query = bind_blob(binder, a + "/index_query", NumericFormat::BF16,
-                                 {kQsaIndexQueryDim, kHidden}),
-        .index_key =
-            bind_blob(binder, a + "/index_key", NumericFormat::BF16, {kQsaIndexHeadDim, kHidden}),
-        .index_query_norm =
-            bind_blob(binder, a + "/index_query_norm", NumericFormat::BF16, {kQsaIndexHeadDim}),
-        .index_key_norm =
-            bind_blob(binder, a + "/index_key_norm", NumericFormat::BF16, {kQsaIndexHeadDim}),
-        .output = bind_fp8(binder, a + "/output", kHidden, kMixerOutputColumns),
+            bind_fp8(binder, a + "/query_key_gate_value", kQsaProjectionRows, kHidden, placement),
+        .query_norm       = bf16("/query_norm", {kQsaHeadDim}),
+        .key_norm         = bf16("/key_norm", {kQsaHeadDim}),
+        .index_query      = bf16("/index_query", {kQsaIndexQueryDim, kHidden}),
+        .index_key        = bf16("/index_key", {kQsaIndexHeadDim, kHidden}),
+        .index_query_norm = bf16("/index_query_norm", {kQsaIndexHeadDim}),
+        .index_key_norm   = bf16("/index_key_norm", {kQsaIndexHeadDim}),
+        .output = bind_fp8(binder, a + "/output", kHidden, kMixerOutputColumns, placement),
     };
 }
 
@@ -387,7 +447,54 @@ void validate_frontend(const artifact::Binder& binder, const qwen3::FrontendReso
     }
 }
 
-ModelPlan bind_model(artifact::Binder& binder, bool enable_dflash) {
+// The MoE hyper-connection, control projection and shared expert of one block.
+void bind_moe(artifact::Binder& binder, const std::string& prefix, LayerPlan& layer_plan,
+              Placement placement = Placement::Device) {
+    layer_plan.moe_connection = bind_hyper_connection(binder, prefix + "/moe_hyper_connection",
+                                                      HyperConnectionKind::BlockRead, placement);
+    const std::string moe     = prefix + "/moe";
+    layer_plan.moe_control    = bind_blob(binder, moe + "/control", NumericFormat::BF16,
+                                          {kMoeControlRows, kHidden}, placement);
+    // The shared expert: three FP8 row-scaled matrices, gate and up [I,H], down [H,I].
+    layer_plan.shared_gate =
+        bind_fp8(binder, moe + "/shared_gate", kMoe.intermediate, kHidden, placement);
+    layer_plan.shared_up =
+        bind_fp8(binder, moe + "/shared_up", kMoe.intermediate, kHidden, placement);
+    layer_plan.shared_down =
+        bind_fp8(binder, moe + "/shared_down", kHidden, kMoe.intermediate, placement);
+}
+
+// The optional `mtp/` companion: all or nothing, keyed by its first object.
+std::optional<MtpPlan> bind_mtp(artifact::Binder& binder, Placement placement) {
+    if (!binder.contains("mtp/hidden_norm")) { return std::nullopt; }
+    MtpPlan plan;
+    plan.hidden_norm = bind_blob(binder, "mtp/hidden_norm", NumericFormat::BF16,
+                                 {kHyperConnection.flat()}, placement);
+    plan.embedding_norm =
+        bind_blob(binder, "mtp/embedding_norm", NumericFormat::BF16, {kHidden}, placement);
+    plan.hidden_projection = bind_fp8(binder, "mtp/hidden_projection", kHidden, kHidden, placement);
+    plan.embedding_projection =
+        bind_fp8(binder, "mtp/embedding_projection", kHidden, kHidden, placement);
+    const std::string layer     = "mtp/layer";
+    plan.layer.mixer_connection = bind_hyper_connection(binder, layer + "/mixer_hyper_connection",
+                                                        HyperConnectionKind::BlockRead, placement);
+    plan.attention              = bind_qsa(binder, layer + "/attention", placement);
+    bind_moe(binder, layer, plan.layer, placement);
+    plan.final_connection = bind_hyper_connection(binder, "mtp/final_hyper_connection",
+                                                  HyperConnectionKind::FinalRead, placement);
+    const ObjectHandle scales =
+        artifact::bind_tensor(binder, kMtpMatrixScales, NumericFormat::FP32,
+                              {1, u64(kMoeExperts), u64(kExpertMatrices)}, placement);
+    check_matrix_scales(binder.payload(scales).data, kMoeExperts, kMtpMatrixScales);
+    plan.records =
+        artifact::bind_tensor(binder, kMtpRecords, NumericFormat::E2M1G16_E4M3FN,
+                              {u64(kMoeExperts), u64(kHidden), u64(kMoe.intermediate)}, placement);
+    plan.matrix_scales = BlobPlan{
+        .object = scales, .shape = {kExpertMatrices, kMoeExperts}, .format = NumericFormat::FP32};
+    return plan;
+}
+
+ModelPlan bind_model(artifact::Binder& binder, bool enable_dflash, bool enable_mtp) {
     ModelPlan plan;
     plan.frontend = qwen3::bind_frontend_resources(binder);
     validate_frontend(binder, plan.frontend);
@@ -408,15 +515,7 @@ ModelPlan bind_model(artifact::Binder& binder, bool enable_dflash) {
             plan.gdn.at(static_cast<std::size_t>(gdn_index(layer))) =
                 bind_gdn(binder, prefix + "/gdn");
         }
-        layer_plan.moe_connection = bind_hyper_connection(binder, prefix + "/moe_hyper_connection",
-                                                          HyperConnectionKind::BlockRead);
-        const std::string moe     = prefix + "/moe";
-        layer_plan.moe_control =
-            bind_blob(binder, moe + "/control", NumericFormat::BF16, {kMoeControlRows, kHidden});
-        // The shared expert: three FP8 row-scaled matrices, gate and up [I,H], down [H,I].
-        layer_plan.shared_gate = bind_fp8(binder, moe + "/shared_gate", kMoe.intermediate, kHidden);
-        layer_plan.shared_up   = bind_fp8(binder, moe + "/shared_up", kMoe.intermediate, kHidden);
-        layer_plan.shared_down = bind_fp8(binder, moe + "/shared_down", kHidden, kMoe.intermediate);
+        bind_moe(binder, prefix, layer_plan);
     }
     plan.final_connection = bind_hyper_connection(binder, "text/final_hyper_connection",
                                                   HyperConnectionKind::FinalRead);
@@ -425,13 +524,14 @@ ModelPlan bind_model(artifact::Binder& binder, bool enable_dflash) {
     plan.dflash =
         bind_dflash_companion(binder, enable_dflash ? artifact::TensorPlacement::Device
                                                     : artifact::TensorPlacement::ValidateOnly);
+    plan.mtp = bind_mtp(binder, enable_mtp ? Placement::Device : Placement::ValidateOnly);
     return plan;
 }
 
 } // namespace
 
 LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
-                         artifact::LoadProgress* progress, bool enable_dflash)
+                         artifact::LoadProgress* progress, bool enable_dflash, bool enable_mtp)
     : experts_{.file = reader.retain_direct_file()} {
     const artifact::ArtifactIdentity& identity = reader.identity();
     if (identity.model_id != kModelId || identity.weights_id != kWeightsId) {
@@ -440,19 +540,29 @@ LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
                                       std::string(kWeightsId));
     }
     artifact::Binder binder(reader);
-    const ModelPlan plan = bind_model(binder, enable_dflash);
+    const ModelPlan plan = bind_model(binder, enable_dflash, enable_mtp);
     ngram_               = plan.ngram;
     const auto& records  = std::get<artifact::TensorDescriptor>(binder.descriptor(plan.records));
     const auto geometry  = artifact::expert_tiles_geometry(records.shape);
     if (geometry.record_bytes != u64(kMoe.record_bytes())) {
         throw artifact::ArtifactError("routed-expert layout disagrees with the MoE record stride");
     }
-    experts_.absolute_offset = reader.payload_offset() + records.offset;
-    experts_.bytes           = records.bytes;
-    experts_.record_count    = records.shape[0];
-    experts_.record_bytes    = geometry.record_bytes;
-    dense_                   = artifact::materialize(reader, binder.finish(), device, progress);
-    frontend_                = qwen3::take_frontend_resources(dense_, plan.frontend);
+    experts_.absolute_offset     = reader.payload_offset() + records.offset;
+    experts_.bytes               = records.bytes;
+    experts_.record_count        = records.shape[0];
+    experts_.record_bytes        = geometry.record_bytes;
+    std::size_t mtp_record_bytes = 0;
+    if (enable_mtp && plan.mtp) {
+        const auto& mtp_records =
+            std::get<artifact::TensorDescriptor>(binder.descriptor(plan.mtp->records));
+        if (artifact::expert_tiles_geometry(mtp_records.shape).record_bytes !=
+            geometry.record_bytes) {
+            throw artifact::ArtifactError("MTP routed-expert layout disagrees with the trunk's");
+        }
+        mtp_record_bytes = mtp_records.bytes;
+    }
+    dense_    = artifact::materialize(reader, binder.finish(), device, progress);
+    frontend_ = qwen3::take_frontend_resources(dense_, plan.frontend);
 
     const auto& d   = dense_;
     view_.embedding = materialize_matrix(d, plan.embedding);
@@ -486,36 +596,30 @@ LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
         };
     }
     for (std::size_t i = 0; i < view_.qsa.size(); ++i) {
-        const QsaPlan& q = plan.qsa.at(i);
-        view_.qsa.at(i)  = QsaLayerWeights{
-            .query_key_gate_value = materialize_matrix(d, q.query_key_gate_value),
-            .query_norm           = materialize_blob(d, q.query_norm),
-            .key_norm             = materialize_blob(d, q.key_norm),
-            .index_query          = materialize_blob(d, q.index_query),
-            .index_key            = materialize_blob(d, q.index_key),
-            .index_query_norm     = materialize_blob(d, q.index_query_norm),
-            .index_key_norm       = materialize_blob(d, q.index_key_norm),
-            .output               = materialize_matrix(d, q.output),
-        };
+        view_.qsa.at(i) = materialize_qsa(d, plan.qsa.at(i));
     }
     // A layer's [256,3] multipliers start 3,072 bytes after the previous layer's.
     constexpr std::size_t kScaleLayerBytes = sizeof(float) * kExpertMatrices * kMoeExperts;
     for (std::size_t layer = 0; layer < view_.layers.size(); ++layer) {
-        const LayerPlan& l     = plan.layers.at(layer);
-        view_.layers.at(layer) = LayerWeights{
-            .mixer_connection = materialize_hyper_connection(d, l.mixer_connection),
-            .moe_connection   = materialize_hyper_connection(d, l.moe_connection),
-            .moe_control      = materialize_blob(d, l.moe_control),
-            .experts =
-                ops::MoeExpertBank{
-                    .expert_table  = {},
-                    .matrix_scales = Tensor(static_cast<std::byte*>(matrix_scales.data) +
-                                                layer * kScaleLayerBytes,
-                                            DType::FP32, {kExpertMatrices, kMoeExperts}),
-                    .shared_gate   = materialize_matrix(d, l.shared_gate),
-                    .shared_up     = materialize_matrix(d, l.shared_up),
-                    .shared_down   = materialize_matrix(d, l.shared_down),
-                },
+        view_.layers.at(layer) = materialize_layer(
+            d, plan.layers.at(layer),
+            Tensor(static_cast<std::byte*>(matrix_scales.data) + layer * kScaleLayerBytes,
+                   DType::FP32, {kExpertMatrices, kMoeExperts}));
+    }
+    if (enable_mtp) {
+        if (!plan.mtp) {
+            throw artifact::ArtifactError("the artifact has no mtp/ companion (--spec mtp)");
+        }
+        const MtpPlan& m = *plan.mtp;
+        view_.mtp        = MtpWeights{
+            .hidden_norm          = materialize_blob(d, m.hidden_norm),
+            .embedding_norm       = materialize_blob(d, m.embedding_norm),
+            .hidden_projection    = materialize_matrix(d, m.hidden_projection),
+            .embedding_projection = materialize_matrix(d, m.embedding_projection),
+            .layer            = materialize_layer(d, m.layer, materialize_blob(d, m.matrix_scales)),
+            .attention        = materialize_qsa(d, m.attention),
+            .final_connection = materialize_hyper_connection(d, m.final_connection),
+            .expert_records   = DeviceSpan{d.device_data(m.records), mtp_record_bytes},
         };
     }
 }
