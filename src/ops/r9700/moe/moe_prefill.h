@@ -157,9 +157,8 @@ __device__ __forceinline__ float e4m3_scale(unsigned code) {
     return __builtin_amdgcn_cvt_f32_fp8(code, 0);
 }
 
-template <bool A8, bool GateUp, bool Fp32, int Panels>
-__global__ __launch_bounds__(kWaves* kWave) void prefill_gemm(Compact p, Group g,
-                                                              EncodedRows encoded) {
+template <bool A8, bool GateUp, bool Fp32, int Panels, int W = kWaves>
+__global__ __launch_bounds__(W* kWave) void prefill_gemm(Compact p, Group g, EncodedRows encoded) {
     using Fragment        = std::conditional_t<A8, U32x2, Bf16Fragment>;
     constexpr int Tile    = Panels * kTileTokens;
     constexpr int Columns = kColumns<GateUp>;
@@ -173,7 +172,7 @@ __global__ __launch_bounds__(kWaves* kWave) void prefill_gemm(Compact p, Group g
     const auto& r  = p.routed;
     const int tid  = static_cast<int>(threadIdx.x);
     const int lane = tid % kWave, n = lane % 16, half = lane / 16;
-    const int tile    = static_cast<int>(blockIdx.x) * kWaves + tid / kWave;
+    const int tile    = static_cast<int>(blockIdx.x) * W + tid / kWave;
     const int row0    = tile * (GateUp ? 16 : 32) + n;
     const int row1    = GateUp ? row0 : row0 + 16;
     const auto m0     = GateUp ? p.gate : p.down;
@@ -185,7 +184,7 @@ __global__ __launch_bounds__(kWaves* kWave) void prefill_gemm(Compact p, Group g
     __shared__ Fragment x_tile[kMoeChunkK / 8][Tile];
     __shared__ int x_offsets[Tile];
     if constexpr (!A8) {
-        if (!shared) lut[tid] = kScaledLevels.value[tid];
+        if (!shared && tid < 128) lut[tid] = kScaledLevels.value[tid];
     }
     if (tid < Tile) {
         // Fill the remainder with the first valid row, avoiding masked LDS
@@ -199,7 +198,7 @@ __global__ __launch_bounds__(kWaves* kWave) void prefill_gemm(Compact p, Group g
     F32Fragment v1[Panels]{};
     for (int k = 0; k < Columns; k += kMoeChunkK) {
 #pragma unroll
-        for (int i = tid; i < Tile * (kMoeChunkK / 8); i += kWaves * kWave) {
+        for (int i = tid; i < Tile * (kMoeChunkK / 8); i += W * kWave) {
             const int t = i / (kMoeChunkK / 8);
             const int c = i % (kMoeChunkK / 8);
             const int x = x_offsets[t] * Columns + k + 8 * c;
@@ -337,8 +336,11 @@ void launch_prefill(Compact p, std::byte* scratch, const PrefillLayout& l, bool 
     const auto run = [&]<bool A8, bool Fp32, int Panels>() {
         const auto pass = [&]<bool GateUp>(EncodedRows input) {
             const int jobs = l.max_jobs + div_up(p.tokens, l.tile_tokens);
-            hipLaunchKernelGGL((prefill_gemm < A8, GateUp, Fp32 && !GateUp, Panels >),
-                               dim3(kTiles<GateUp> / kWaves, jobs), dim3(kWaves * kWave), 0, stream,
+            // Eight waves share a 64-token input tile; four are better for the narrower ones, and
+            // sixteen are slower than either.
+            constexpr int waves = Panels == 4 ? 2 * kWaves : kWaves;
+            hipLaunchKernelGGL((prefill_gemm < A8, GateUp, Fp32 && !GateUp, Panels, waves >),
+                               dim3(kTiles<GateUp> / waves, jobs), dim3(waves * kWave), 0, stream,
                                p, g, input);
             HIP_CHECK(hipGetLastError());
         };

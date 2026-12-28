@@ -18,6 +18,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ninfer::test {
@@ -419,6 +420,80 @@ void qwen4_dense_projection_panel(const DeviceContext& device, bool timing) {
         for (const auto width : kFp32Edge.widths) {
             if (width == 0) break;
             run_shape(device, kFp32Edge, width, Panel::Fp32Edge);
+        }
+    }
+}
+
+// Times a round's access pattern: every call reads another weight, and the ring exceeds the 64 MiB
+// Infinity Cache, unlike the warm fixed-address panel.
+void qwen4_dense_projection_cold(const DeviceContext& device) {
+    struct Row {
+        const Shape* shape;
+        int copies;
+    };
+
+    const auto find = [](std::string_view role) {
+        return &*std::ranges::find_if(kShapes, [&](const Shape& s) { return role == s.role; });
+    };
+    for (const auto& [shape, copies] :
+         {Row{find("gdn-qkv-z"), 8}, Row{find("mixer-out"), 24}, Row{find("head"), 1},
+          Row{find("router"), 100}, Row{find("gdn-ab"), 100}}) {
+        const auto code_bytes =
+            static_cast<std::size_t>(shape->n) * shape->k * (shape->fp8 ? 1U : 2U);
+        const auto bytes  = code_bytes + (shape->fp8 ? shape->n * sizeof(float) : 0U);
+        const auto stride = (bytes + 255U) / 256U * 256U;
+        DeviceBuffer ring(stride * copies);
+        ring.fill_async(0x35, device.stream);
+        for (const int tokens : {3, 6, 8, 16, 32, 40, 64, 80, 512, 2048, 8192}) {
+            if (tokens > 96 && shape->n == kHead.n) continue;
+            DeviceBuffer x_buf(static_cast<std::size_t>(tokens) * shape->k * 2U);
+            x_buf.fill_async(0x35, device.stream);
+            const Tensor x(x_buf.data(), DType::BF16, {shape->k, tokens});
+            std::vector<DeviceBuffer> buffers;
+            std::vector<Tensor> out;
+            for (const auto rows : shape->planes) {
+                if (rows == 0) break;
+                auto& buf = buffers.emplace_back(static_cast<std::size_t>(rows) * tokens * 4U);
+                out.emplace_back(buf.data(), shape->fp32 ? DType::FP32 : DType::BF16,
+                                 std::initializer_list<int>{rows, tokens});
+            }
+            const auto body = [&] {
+                for (int c = 0; c < copies; ++c) {
+                    auto* base = static_cast<std::byte*>(ring.data()) + stride * c;
+                    if (!shape->fp8) {
+                        const Tensor w(base, DType::BF16, {shape->k, shape->n});
+                        ops::bf16_projection(x, w, out.front(), device.stream);
+                        continue;
+                    }
+                    Weight w{};
+                    w.payload = w.qdata = base;
+                    w.scales            = base + code_bytes;
+                    w.payload_bytes     = bytes;
+                    w.qdata_bytes       = code_bytes;
+                    w.scale_bytes       = bytes - code_bytes;
+                    w.qtype             = QType::F8E4M3_ROW_F32S;
+                    w.layout            = QuantLayout::RowScaled;
+                    w.n = w.shape[0] = w.padded_shape[0] = w.scale_ne[0] = shape->n;
+                    w.k = w.shape[1] = w.padded_shape[1] = shape->k;
+                    w.scale_nb[0]                        = sizeof(float);
+                    w.ndim                               = 2;
+                    if (out.size() == 1U)
+                        ops::linear(x, w, out.front(), device.stream);
+                    else
+                        ops::linear(x, w, std::span<const Tensor>{out}, device.stream);
+                }
+            };
+            body();
+            DeviceEventTimer timer{device};
+            std::array<float, 5> us{};
+            for (auto& sample : us) {
+                timer.start();
+                body();
+                sample = timer.stop_ms() * 1000.0F / static_cast<float>(copies);
+            }
+            std::sort(us.begin(), us.end());
+            std::cout << "cold " << shape->role << " T=" << tokens << " us=" << us[2]
+                      << " GB/s=" << static_cast<double>(code_bytes) / 1000.0 / us[2] << '\n';
         }
     }
 }

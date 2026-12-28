@@ -60,7 +60,7 @@ __device__ __forceinline__ unsigned long long fp8_pair_to_f32(unsigned code) {
     if constexpr (Upper) {
         asm("v_cvt_pk_f32_fp8_e64 %0, %1 op_sel:[1,0]" : "=v"(fp32) : "v"(code));
     } else {
-        asm("v_cvt_pk_f32_fp8_e32 %0, %1" : "=v"(fp32) : "v"(code));
+        asm("v_cvt_pk_f32_fp8_e64 %0, %1" : "=v"(fp32) : "v"(code));
     }
     return fp32;
 }
@@ -84,16 +84,26 @@ __device__ __forceinline__ F32Fragment load_fp8_f32(const std::uint8_t* ptr) {
     return {a[0], a[1], b[0], b[1], c[0], c[1], d[0], d[1]};
 }
 
+__device__ __forceinline__ Bf16Fragment widen_weight(Bf16Fragment stored) { return stored; }
+
+__device__ __forceinline__ Bf16Fragment widen_weight(PackedFp8 code) {
+    const PackedBf16 w{fp8_pair_to_bf16<false>(code[0]), fp8_pair_to_bf16<true>(code[0]),
+                       fp8_pair_to_bf16<false>(code[1]), fp8_pair_to_bf16<true>(code[1])};
+    return __builtin_bit_cast(Bf16Fragment, w);
+}
+
+// Eight weights as stored.
+template <bool Fp8>
+__device__ __forceinline__ auto load_stored(const Projection& p, std::size_t offset) {
+    if constexpr (Fp8)
+        return *reinterpret_cast<const PackedFp8*>(p.fp8.codes + offset);
+    else
+        return load_bf16(p.bf16 + offset);
+}
+
 template <bool Fp8>
 __device__ __forceinline__ Bf16Fragment load_weight(const Projection& p, std::size_t offset) {
-    if constexpr (!Fp8) {
-        return load_bf16(p.bf16 + offset);
-    } else {
-        const auto code = *reinterpret_cast<const PackedFp8*>(p.fp8.codes + offset);
-        const PackedBf16 w{fp8_pair_to_bf16<false>(code[0]), fp8_pair_to_bf16<true>(code[0]),
-                           fp8_pair_to_bf16<false>(code[1]), fp8_pair_to_bf16<true>(code[1])};
-        return __builtin_bit_cast(Bf16Fragment, w);
-    }
+    return widen_weight(load_stored<Fp8>(p, offset));
 }
 
 struct Destination {
@@ -262,6 +272,131 @@ __global__ __launch_bounds__(kSplitK* kWave) void small_tile(Projection p) {
     }
 }
 
+// Compact verify widths. A workgroup owns 16 weight rows and up to four 16-token tiles; each wave
+// streams one K share. A lane reads 32 consecutive K of its row and tokens per 64-K step, so a
+// step is a few wide loads instead of eight narrow ones, and the next group of steps is in flight
+// while the current one multiplies. Decoded weights serve all token tiles from registers. The
+// fragment order only permutes the terms of the FP32 K sum.
+template <bool Fp8, unsigned Tiles>
+struct StreamStep {
+    PackedBf16 w[Fp8 ? 2 : 4];
+    PackedBf16 x[Tiles][4];
+
+    __device__ __forceinline__ Bf16Fragment weight(unsigned i) const {
+        if constexpr (Fp8) {
+            const unsigned lo = w[i / 2U][i % 2U * 2U], hi = w[i / 2U][i % 2U * 2U + 1U];
+            const PackedBf16 v{fp8_pair_to_bf16<false>(lo), fp8_pair_to_bf16<true>(lo),
+                               fp8_pair_to_bf16<false>(hi), fp8_pair_to_bf16<true>(hi)};
+            return __builtin_bit_cast(Bf16Fragment, v);
+        } else {
+            return __builtin_bit_cast(Bf16Fragment, w[i]);
+        }
+    }
+};
+
+template <bool Fp8, bool Fp32, bool Split, unsigned Tiles, unsigned Shares>
+__global__ __launch_bounds__(Shares* kWave) void streamed(Projection p) {
+    constexpr unsigned Ahead = Tiles == 1U ? 2U : 1U;
+    __shared__ F32Fragment partial[Shares - 1U][Tiles][kWave];
+    const unsigned lane       = threadIdx.x % kWave;
+    const unsigned wave       = threadIdx.x / kWave;
+    const unsigned axis       = lane % 16U;
+    const unsigned half       = lane / 16U;
+    const unsigned row_base   = blockIdx.y * 16U;
+    const unsigned row        = row_base + axis;
+    const unsigned token_base = blockIdx.x * (Tiles * 16U);
+    const unsigned steps      = p.columns / Shares / 64U;
+    const unsigned k0         = wave * steps * 64U + half * 32U;
+    const std::size_t w_first = static_cast<std::size_t>(row) * p.columns + k0;
+    const auto load           = [&](unsigned step) {
+        StreamStep<Fp8, Tiles> s;
+        const std::size_t at = w_first + step * 64U;
+        const auto* w        = Fp8 ? reinterpret_cast<const PackedBf16*>(p.fp8.codes + at)
+                                   : reinterpret_cast<const PackedBf16*>(p.bf16 + at);
+#pragma unroll
+        for (unsigned i = 0; i < (Fp8 ? 2U : 4U); ++i) s.w[i] = w[i];
+#pragma unroll
+        for (unsigned tile = 0; tile < Tiles; ++tile) {
+            const unsigned t = token_base + tile * 16U + axis;
+            const auto* x    = reinterpret_cast<const PackedBf16*>(
+                p.x + static_cast<std::size_t>(t) * p.columns + k0 + step * 64U);
+#pragma unroll
+            for (unsigned i = 0; i < 4U; ++i) s.x[tile][i] = t < p.tokens ? x[i] : PackedBf16{};
+        }
+        return s;
+    };
+    F32Fragment accum[Tiles]{};
+    StreamStep<Fp8, Tiles> now[Ahead];
+#pragma unroll
+    for (unsigned a = 0; a < Ahead; ++a) now[a] = load(a);
+    const auto consume = [&] {
+#pragma unroll
+        for (unsigned a = 0; a < Ahead; ++a) {
+#pragma unroll
+            for (unsigned i = 0; i < 4U; ++i) {
+                const auto w = now[a].weight(i);
+#pragma unroll
+                for (unsigned tile = 0; tile < Tiles; ++tile)
+                    accum[tile] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(
+                        __builtin_bit_cast(Bf16Fragment, now[a].x[tile][i]), w, accum[tile]);
+            }
+        }
+    };
+    for (unsigned step = Ahead; step < steps; step += Ahead) {
+        StreamStep<Fp8, Tiles> next[Ahead];
+#pragma unroll
+        for (unsigned a = 0; a < Ahead; ++a) next[a] = load(step + a);
+        consume();
+#pragma unroll
+        for (unsigned a = 0; a < Ahead; ++a) now[a] = next[a];
+    }
+    consume();
+#pragma unroll
+    for (unsigned tile = 0; tile < Tiles; ++tile)
+        if (wave > 0U) partial[wave - 1U][tile][lane] = accum[tile];
+    __syncthreads();
+    if (wave != 0U) return;
+    const auto out    = destination<Split>(p, row_base);
+    const float scale = row_scale<Fp8>(p, row);
+#pragma unroll
+    for (unsigned tile = 0; tile < Tiles; ++tile) {
+#pragma unroll
+        for (unsigned j = 0; j < 8U; ++j) {
+            const unsigned token = token_base + tile * 16U + half * 8U + j;
+            if (token < p.tokens) {
+                float sum = accum[tile][j];
+#pragma unroll
+                for (unsigned q = 0; q < Shares - 1U; ++q) sum += partial[q][tile][lane][j];
+                store<Fp32>(out, row, token, sum * scale);
+            }
+        }
+    }
+}
+
+template <bool Fp8, bool Fp32, bool Split>
+void launch_streamed(const Projection& p, hipStream_t stream) {
+    const auto with = [&]<unsigned Tiles, unsigned Shares>() {
+        hipLaunchKernelGGL((streamed<Fp8, Fp32, Split, Tiles, Shares>),
+                           dim3((p.tokens + Tiles * 16U - 1U) / (Tiles * 16U), p.rows / 16U),
+                           dim3(Shares * kWave), 0, stream, p);
+    };
+    const auto tiles = [&]<unsigned Shares>() {
+        if (p.tokens <= 16U)
+            with.template operator()<1U, Shares>();
+        else if (p.tokens <= 32U)
+            with.template operator()<2U, Shares>();
+        else if (p.tokens <= 48U || p.tokens > 64U)
+            with.template operator()<3U, Shares>();
+        else
+            with.template operator()<4U, Shares>();
+    };
+    // Few row blocks or a long K need more shares to occupy the card.
+    if (p.columns == 4096U || p.rows <= 512U)
+        tiles.template operator()<8U>();
+    else
+        tiles.template operator()<4U>();
+}
+
 // Same wave32 BF16 fragment map and padded K64 LDS layout as the Vision BF16 tile.
 // Stage each input/weight once per tile; share decoded weights across token waves.
 template <bool Fp8, bool Fp32, bool Split, unsigned TileT>
@@ -318,6 +453,90 @@ __global__ __launch_bounds__(TileT / 16U * 4U * kWave) void tiled(Projection p) 
     }
 }
 
+// tiled for wide panels: the same products in the same order, so the same bits. A wave holds four
+// result tiles, which uses each staged fragment twice, and the next slice is read from memory
+// while this one multiplies.
+constexpr unsigned kPanelMinTokens = 256;
+
+template <bool Fp8, bool Fp32, bool Split>
+__global__ __launch_bounds__(256) void paneled(Projection p) {
+    constexpr unsigned TileT = 128, TileN = 64, TileK = 64, Chunks = TileK / 8U, Threads = 256;
+    constexpr unsigned Weights = TileN * Chunks / Threads, Inputs = TileT * Chunks / Threads;
+    __shared__ Bf16Fragment input_tile[TileT][Chunks + 1U];
+    __shared__ Bf16Fragment weight_tile[TileN][Chunks + 1U];
+    const unsigned thread     = threadIdx.x;
+    const unsigned wave       = thread / kWave;
+    const unsigned axis       = thread % 16U;
+    const unsigned half       = thread % kWave / 16U;
+    const unsigned row_base   = blockIdx.x * TileN;
+    const unsigned token_base = blockIdx.y * TileT;
+    const unsigned first_row  = wave % 2U * 32U + axis;
+    const unsigned first_in   = wave / 2U * 32U;
+    decltype(load_stored<Fp8>(p, 0)) stored[Weights];
+    Bf16Fragment input[Inputs];
+    const auto fetch = [&](unsigned base) {
+#pragma unroll
+        for (unsigned q = 0; q < Weights; ++q) {
+            const unsigned i = thread + q * Threads, r = min(row_base + i / Chunks, p.rows - 1U);
+            stored[q] = load_stored<Fp8>(p, static_cast<std::size_t>(r) * p.columns + base +
+                                                i % Chunks * 8U);
+        }
+#pragma unroll
+        for (unsigned q = 0; q < Inputs; ++q) {
+            const unsigned i = thread + q * Threads,
+                           t = min(token_base + i / Chunks, p.tokens - 1U);
+            input[q] =
+                load_bf16(p.x + static_cast<std::size_t>(t) * p.columns + base + i % Chunks * 8U);
+        }
+    };
+    F32Fragment accum[2][2]{};
+    fetch(0);
+    for (unsigned base = 0; base < p.columns; base += TileK) {
+#pragma unroll
+        for (unsigned q = 0; q < Weights; ++q) {
+            const unsigned i                    = thread + q * Threads;
+            weight_tile[i / Chunks][i % Chunks] = widen_weight(stored[q]);
+        }
+#pragma unroll
+        for (unsigned q = 0; q < Inputs; ++q) {
+            const unsigned i                   = thread + q * Threads;
+            input_tile[i / Chunks][i % Chunks] = input[q];
+        }
+        __syncthreads();
+        // The last slice reads itself again, which keeps the loop free of a branch.
+        fetch(base + TileK < p.columns ? base + TileK : base);
+#pragma unroll
+        for (unsigned step = 0; step < TileK / 16U; ++step) {
+            const unsigned k = step * 2U + half;
+            const Bf16Fragment x[2]{input_tile[first_in + axis][k],
+                                    input_tile[first_in + 16U + axis][k]};
+            const Bf16Fragment w[2]{weight_tile[first_row][k], weight_tile[first_row + 16U][k]};
+#pragma unroll
+            for (int t = 0; t < 2; ++t)
+#pragma unroll
+                for (int r = 0; r < 2; ++r)
+                    accum[t][r] =
+                        __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(x[t], w[r], accum[t][r]);
+        }
+        __syncthreads();
+    }
+    const auto out = destination<Split>(p, row_base);
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const unsigned n = row_base + first_row + r * 16U;
+        if (n >= p.rows) continue;
+        const float scale = row_scale<Fp8>(p, n);
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+#pragma unroll
+            for (unsigned j = 0; j < 8U; ++j) {
+                const unsigned token = token_base + first_in + t * 16U + half * 8U + j;
+                if (token < p.tokens) store<Fp32>(out, n, token, accum[t][r][j] * scale);
+            }
+        }
+    }
+}
+
 template <bool Fp8, bool Fp32, bool Split, unsigned TileT>
 void launch_tiled(const Projection& p, hipStream_t stream) {
     hipLaunchKernelGGL((tiled<Fp8, Fp32, Split, TileT>),
@@ -337,13 +556,19 @@ void launch(const Projection& p, hipStream_t stream) {
     } else if (p.tokens == 2U) {
         hipLaunchKernelGGL((gemv<Fp8, Fp32, Split, 2>), dim3(p.rows / 4U), dim3(4U * kWave), 0,
                            stream, p);
+    } else if (p.tokens <= 96U && (p.columns == 2048U || p.columns == 4096U)) {
+        launch_streamed<Fp8, Fp32, Split>(p, stream);
     } else if (p.tokens <= 16U) {
         hipLaunchKernelGGL((small_tile<Fp8, Fp32, Split>), dim3(p.rows / 16U),
                            dim3(kSplitK * kWave), 0, stream, p);
     } else if (p.tokens <= 96U) {
         launch_tiled<Fp8, Fp32, Split, 32>(p, stream);
-    } else {
+    } else if (p.tokens < kPanelMinTokens) {
         launch_tiled<Fp8, Fp32, Split, 64>(p, stream);
+    } else {
+        hipLaunchKernelGGL((paneled<Fp8, Fp32, Split>),
+                           dim3((p.rows + 63U) / 64U, (p.tokens + 127U) / 128U), dim3(256), 0,
+                           stream, p);
     }
     HIP_CHECK(hipGetLastError());
 }

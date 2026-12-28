@@ -358,8 +358,8 @@ SpecResult Program::speculate(std::span<const SpecRow> rows, DraftCandidates* tr
 }
 
 void Program::resolve_speculation(std::span<const std::uint32_t> counts,
-                                  runtime::AdaptiveTimingSample timing_sample) {
-    forward_.resolve_speculation(counts);
+                                  runtime::AdaptiveTimingSample timing_sample, bool settle) {
+    forward_.resolve_speculation(counts, settle);
     if (!pending_draft_) return;
     const auto& [packet, states, context] = *pending_draft_;
     std::array<runtime::AdaptiveDraftObservation, kMaxLanes> observations{};

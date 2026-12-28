@@ -587,7 +587,7 @@ SpecResult Forward::speculate(std::span<const SpecRow> rows, int w,
             append_width};
 }
 
-void Forward::resolve_speculation(std::span<const std::uint32_t> counts) {
+void Forward::resolve_speculation(std::span<const std::uint32_t> counts, bool settle) {
     if (!spec_ || !spec_->pending_rows ||
         counts.size() != static_cast<std::size_t>(spec_->pending_rows))
         throw std::logic_error("Qwen4: no matching speculative round");
@@ -622,7 +622,8 @@ void Forward::resolve_speculation(std::span<const std::uint32_t> counts) {
             }
         }
     }
-    check_hip(hipStreamSynchronize(stream_), "commit Qwen4 speculative prefix");
+    // Everything below is host bookkeeping, and the QSA results have their own fence.
+    if (settle) check_hip(hipStreamSynchronize(stream_), "commit Qwen4 speculative prefix");
     s.append->finish(counts);
     feeder_.resolve_proposals(*s.ple, std::span(ple).first(b));
     std::array<int, kMaxLanes> next_lanes{}, next_tokens{};

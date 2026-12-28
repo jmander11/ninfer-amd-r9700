@@ -195,6 +195,107 @@ __global__ __launch_bounds__(32 * Rows) void dflash_gate_up_kernel(
     }
 }
 
+// Compact proposal widths. Sixteen weight rows per workgroup, one K share per wave. A lane reads
+// 32 consecutive K of its row (16 code bytes) and of its tokens per 64-K step, with the next group
+// of steps in flight while the current one multiplies; the fragment order only permutes the terms
+// of the FP32 K sum.
+template <bool KvOnly, int Tiles, int Shares>
+__global__ __launch_bounds__(32 * Shares) void dflash_streamed_kernel(
+    const short* __restrict__ x, const std::uint8_t* __restrict__ codes,
+    const std::uint8_t* __restrict__ scales, hip_bfloat16* __restrict__ out,
+    hip_bfloat16* __restrict__ value, int n, int k, int columns, float divisor) {
+    constexpr int Ahead = Tiles == 1 ? 4 : Tiles == 2 ? 2 : 1;
+    __shared__ uint4 lut[128];
+    __shared__ F32x8 partial[Shares - 1][Tiles][32];
+    const int tid = static_cast<int>(threadIdx.x), wave = tid / 32, lane = tid % 32;
+    const int axis = lane % 16, half = lane / 16;
+    const int row         = static_cast<int>(blockIdx.y) * 16 + axis;
+    const int weight_row  = row + (KvOnly ? 2048 : 0);
+    const int column_base = static_cast<int>(blockIdx.x) * (Tiles * 16);
+    const int steps = k / 64 / Shares, first = wave * steps;
+    const auto* row_codes = reinterpret_cast<const uint4*>(codes + weight_row * (k / 2)) + half;
+    const auto* row_scales =
+        reinterpret_cast<const unsigned*>(scales + (weight_row / 128) * (k / 64) * 512 +
+                                          (weight_row % 32) * 16 + ((weight_row % 128) / 32) * 4);
+
+    struct Step {
+        uint4 code;
+        unsigned scale;
+        uint4 input[Tiles][4];
+    };
+
+    const auto load = [&](int step) {
+        Step v;
+        const int block = first + step;
+        v.code          = row_codes[block * 2];
+        v.scale         = row_scales[block * 128] >> (16 * half);
+#pragma unroll
+        for (int t = 0; t < Tiles; ++t) {
+            const int column = column_base + t * 16 + axis;
+            const auto* a = reinterpret_cast<const uint4*>(x + column * k + block * 64 + half * 32);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) v.input[t][i] = column < columns ? a[i] : uint4{};
+        }
+        return v;
+    };
+    Step now[Ahead];
+#pragma unroll
+    for (int a = 0; a < Ahead; ++a) now[a] = load(a);
+    for (int i = tid; i < 128; i += 32 * Shares) lut[i] = kDecodeTable.levels[i];
+    __syncthreads();
+    F32x8 acc[Tiles]{};
+    const auto consume = [&] {
+#pragma unroll
+        for (int a = 0; a < Ahead; ++a) {
+            const unsigned packed[4]{now[a].code.x, now[a].code.y, now[a].code.z, now[a].code.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const auto w = decode_e2m1<false>(packed[i], now[a].scale >> (8 * (i / 2)), lut);
+#pragma unroll
+                for (int t = 0; t < Tiles; ++t)
+                    acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(
+                        __builtin_bit_cast(Bf16x8, now[a].input[t][i]), w, acc[t]);
+            }
+        }
+    };
+    for (int step = Ahead; step < steps; step += Ahead) {
+        Step next[Ahead];
+#pragma unroll
+        for (int a = 0; a < Ahead; ++a) next[a] = load(step + a);
+        consume();
+#pragma unroll
+        for (int a = 0; a < Ahead; ++a) now[a] = next[a];
+    }
+    consume();
+    if (wave > 0) {
+#pragma unroll
+        for (int t = 0; t < Tiles; ++t) partial[wave - 1][t][lane] = acc[t];
+    }
+    __syncthreads();
+    if (wave != 0) return;
+    auto* destination = out;
+    int stride        = n;
+    int output_row    = row;
+    if constexpr (KvOnly) {
+        stride = 256;
+        if (row >= 256) destination = value;
+        output_row = row % 256;
+    }
+#pragma unroll
+    for (int t = 0; t < Tiles; ++t) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int column = column_base + t * 16 + half * 8 + i;
+            if (column < columns) {
+                float sum = acc[t][i];
+#pragma unroll
+                for (int q = 0; q < Shares - 1; ++q) sum += partial[q][t][lane][i];
+                destination[column * stride + output_row] = hip_bfloat16(sum / divisor);
+            }
+        }
+    }
+}
+
 bool registered(int n, int k) {
     return (n == 2048 && (k == 10240 || k == 6144 || k == 2048)) ||
            (k == 2048 && (n == 2560 || n == 12288 || n == 512 || n == 256));
@@ -297,6 +398,36 @@ void project(const Tensor& x, const Weight& w, Tensor& out, Tensor* v, Workspace
         }
     }
     const int n = KvOnly ? 512 : w.n;
+    if (columns <= 96) {
+        const auto launch = [&]<int Tiles, int Shares>() {
+            dflash_streamed_kernel<KvOnly, Tiles, Shares>
+                <<<dim3((columns + Tiles * 16 - 1) / (Tiles * 16), n / 16), 32 * Shares, 0,
+                   stream>>>(static_cast<const short*>(x.data),
+                             static_cast<const std::uint8_t*>(w.qdata),
+                             static_cast<const std::uint8_t*>(w.scales),
+                             static_cast<hip_bfloat16*>(out.data),
+                             KvOnly ? static_cast<hip_bfloat16*>(v->data) : nullptr, n, w.k,
+                             columns, w.weight_scale_divisor);
+        };
+        const auto tiles = [&]<int Shares>() {
+            if (columns <= 16)
+                launch.template operator()<1, Shares>();
+            else if (columns <= 32)
+                launch.template operator()<2, Shares>();
+            else if (columns <= 48 || columns > 64)
+                launch.template operator()<3, Shares>();
+            else
+                launch.template operator()<4, Shares>();
+        };
+        // K must split into whole groups of steps: 2048 -> 4 x 8 or 8 x 4, 6144 -> 8 x 12,
+        // 10240 -> 8 x 20.
+        if (n == 12288)
+            tiles.template operator()<4>();
+        else
+            tiles.template operator()<8>();
+        HIP_CHECK(hipGetLastError());
+        return;
+    }
     const dim3 grid(n / kTileN, (columns + kTileT - 1) / kTileT);
     dflash_linear_kernel<KvOnly><<<grid, 32 * kWaves, 0, stream>>>(
         static_cast<const short*>(x.data), static_cast<const std::uint8_t*>(w.qdata),

@@ -101,7 +101,9 @@ public:
     [[nodiscard]] SpecResult speculate(std::span<const SpecRow> rows, int width,
                                        std::span<const std::uint32_t> draft_caps,
                                        DeviceEventTimer* timer);
-    void resolve_speculation(std::span<const std::uint32_t> counts);
+    // settle=false leaves the commit queued on the compute stream: the next round, and every
+    // consumer that uses or is ordered after that stream, follows it.
+    void resolve_speculation(std::span<const std::uint32_t> counts, bool settle = true);
     // Fatal shutdown/abort only: detach the owning transaction before any lane is closed.
     void abandon_speculation();
     [[nodiscard]] std::size_t dflash_state_bytes() const;

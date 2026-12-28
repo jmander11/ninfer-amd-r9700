@@ -1027,7 +1027,11 @@ void EngineProgram::Impl::resolve_speculation(std::span<const std::uint32_t> mem
             (*log_rows)[row].prior = program.draft_evidence(members[row]);
         }
     }
-    program.resolve_speculation(accepted, spec_timing.timing_sample);
+    // A row that leaves the batch may have its state captured or its lane reused: settle first.
+    bool settle = false;
+    for (std::size_t row = 0; row < members.size(); ++row)
+        settle |= terminal[row] || accepted[row] == 0;
+    program.resolve_speculation(accepted, spec_timing.timing_sample, settle);
     for (std::size_t row = 0; row < members.size(); ++row) {
         const auto lane  = members[row];
         auto& entry      = lanes[lane];

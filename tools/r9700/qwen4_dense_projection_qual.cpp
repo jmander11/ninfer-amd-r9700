@@ -13,19 +13,22 @@
 
 int main(int argc, char** argv) {
     try {
-        constexpr auto usage =
-            "usage: ninfer_r9700_qwen4_dense_projection_qual [--timing | --wide-head | --help]";
+        constexpr auto usage = "usage: ninfer_r9700_qwen4_dense_projection_qual [--timing | --cold "
+                               "| --wide-head | --help]";
         if (argc > 2) throw std::invalid_argument(usage);
         const std::string_view mode = argc == 2 ? argv[1] : "";
         if (mode == "--help") {
             std::cout << usage << '\n'
                       << "  --timing     Run the standard oracle, then time the projection panel.\n"
+                      << "  --cold       Time compact widths over a ring of weights larger than "
+                         "the caches.\n"
                       << "  --wide-head  Run only the T=8650 BF16 head oracle (>4 GiB logits).\n";
             return 0;
         }
         const bool timing    = mode == "--timing";
         const bool wide_head = mode == "--wide-head";
-        if (argc == 2 && !timing && !wide_head) throw std::invalid_argument(usage);
+        const bool cold      = mode == "--cold";
+        if (argc == 2 && !timing && !cold && !wide_head) throw std::invalid_argument(usage);
 
         // DeviceGuard selects by PCI identity via HIP before DeviceContext is constructed.
         // Apply the same driver-backed memory policy before that first HIP call.
@@ -36,6 +39,11 @@ int main(int argc, char** argv) {
         }
         auto& guard = ninfer::r9700_qualification::device_guard();
         const ninfer::DeviceContext device{guard.select()};
+        if (cold) {
+            ninfer::test::qwen4_dense_projection_cold(device);
+            guard.check("after-dense-projection-cold");
+            return 0;
+        }
         if (wide_head) {
             ninfer::test::qwen4_dense_projection_wide_head(device);
             guard.check("after-dense-projection-wide-head");

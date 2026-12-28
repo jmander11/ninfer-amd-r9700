@@ -143,7 +143,8 @@ public:
                                        DraftCandidates* trace = nullptr);
     void resolve_speculation(
         std::span<const std::uint32_t> counts,
-        runtime::AdaptiveTimingSample timing_sample = runtime::AdaptiveTimingSample::Clean);
+        runtime::AdaptiveTimingSample timing_sample = runtime::AdaptiveTimingSample::Clean,
+        bool settle                                 = true);
 
 private:
     friend class ProgramParityAccess;
