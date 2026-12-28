@@ -27,12 +27,21 @@ public:
     LoadedModel& operator=(const LoadedModel&) = delete;
 
     [[nodiscard]] const qwen4::ModelView& view() const noexcept { return view_; }
-    [[nodiscard]] const qwen4::NgramHashConstants& ngram_constants() const noexcept { return ngram_; }
-    [[nodiscard]] const qwen4::ExpertRecordRange& expert_records() const & noexcept { return experts_; }
-    const qwen4::ExpertRecordRange& expert_records() const && = delete;
+
+    [[nodiscard]] const qwen4::NgramHashConstants& ngram_constants() const noexcept {
+        return ngram_;
+    }
+
+    [[nodiscard]] const qwen4::ExpertRecordRange& expert_records() const& noexcept {
+        return experts_;
+    }
+
+    const qwen4::ExpertRecordRange& expert_records() const&& = delete;
+
     [[nodiscard]] const qwen3::FrontendResources& frontend_resources() const noexcept {
         return frontend_;
     }
+
     [[nodiscard]] const artifact::MaterializationStats& materialization_stats() const noexcept {
         return dense_.stats();
     }

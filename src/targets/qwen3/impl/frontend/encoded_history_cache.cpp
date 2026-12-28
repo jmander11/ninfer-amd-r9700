@@ -106,11 +106,9 @@ bool host_encode_verify_enabled() noexcept {
 #endif
 }
 
-std::optional<CopiedCommitted>
-EncodedHistoryCache::copy_longest_prefix(std::string_view full, const Tokenizer& tokenizer,
-                                         std::optional<std::size_t> checkpoint_offset,
-                                         ChatTemplateSemantics template_identity,
-                                         std::span<const ByteSpan> full_literal_spans) {
+std::optional<CopiedCommitted> EncodedHistoryCache::copy_longest_prefix(
+    std::string_view full, const Tokenizer& tokenizer, std::optional<std::size_t> checkpoint_offset,
+    ChatTemplateSemantics template_identity, std::span<const ByteSpan> full_literal_spans) {
     std::lock_guard<std::mutex> lock(mutex_);
     std::size_t best_index = entries_.size();
     std::size_t best_n     = 0;
@@ -118,7 +116,9 @@ EncodedHistoryCache::copy_longest_prefix(std::string_view full, const Tokenizer&
         const Entry& entry  = entries_[i];
         const std::size_t n = entry.bytes.size();
         if (entry.template_identity != template_identity || n == 0 || n > full.size() ||
-            n <= best_n) { continue; }
+            n <= best_n) {
+            continue;
+        }
         if (std::memcmp(entry.bytes.data(), full.data(), n) != 0) { continue; }
         if (!tokenizer.is_encode_loop_pos(full, n, {}, full_literal_spans)) { continue; }
         if (checkpoint_offset && *checkpoint_offset < n) { continue; }
@@ -153,13 +153,17 @@ void EncodedHistoryCache::insert_committed(std::string bytes, std::vector<int> i
             if (entries_[i].stamp < entries_[lru].stamp) { lru = i; }
         }
         entries_[lru] = Entry{.template_identity = template_identity,
-                              .bytes = std::move(bytes), .literal_spans = std::move(literal_spans),
-                              .ids = std::move(ids), .stamp = ++clock_};
+                              .bytes             = std::move(bytes),
+                              .literal_spans     = std::move(literal_spans),
+                              .ids               = std::move(ids),
+                              .stamp             = ++clock_};
         return;
     }
     entries_.push_back(Entry{.template_identity = template_identity,
-                             .bytes = std::move(bytes), .literal_spans = std::move(literal_spans),
-                             .ids = std::move(ids), .stamp = ++clock_});
+                             .bytes             = std::move(bytes),
+                             .literal_spans     = std::move(literal_spans),
+                             .ids               = std::move(ids),
+                             .stamp             = ++clock_});
 }
 
 void EncodedHistoryCache::drop_committed(std::string_view bytes,
@@ -263,7 +267,7 @@ EncodedChat encode_chat_with_cache(const Tokenizer& tokenizer,
     std::optional<std::size_t> checkpoint_offset;
     if (full.rewrite_checkpoint) { checkpoint_offset = full.rewrite_checkpoint->offset; }
 
-    const auto template_identity = chat_template.semantics();
+    const auto template_identity       = chat_template.semantics();
     std::optional<CopiedCommitted> hit = cache.copy_longest_prefix(
         full.text, tokenizer, checkpoint_offset, template_identity, full.literal_spans);
     EncodedChat encoded;

@@ -271,7 +271,7 @@ def test_receipt_collision_leaves_base_and_destination_untouched(small_append, o
     else:
         receipt.symlink_to(base if occupied == "symlink" else output.parent / "missing")
     before = receipt.lstat()
-    with pytest.raises(FileExistsError, match="conversion.json"):
+    with pytest.raises(FileExistsError, match=r"conversion\.json"):
         dflash.append(base, checkpoint, output)
     assert not output.exists()
     assert base.read_bytes() == original
@@ -308,7 +308,7 @@ def test_receipt_only_recovers_after_bundle_publication(small_append, monkeypatc
 
     with monkeypatch.context() as patch:
         patch.setattr(dflash.dflash2, "append", collide_after_publish)
-        with pytest.raises(RuntimeError, match="bundle published .*--receipt-only"):
+        with pytest.raises(RuntimeError, match=r"bundle published .*--receipt-only"):
             dflash.append(base, checkpoint, output)
     assert receipt.is_symlink() and base.read_bytes() == original
     receipt.unlink()
@@ -322,7 +322,7 @@ def test_receipt_only_recovers_after_bundle_publication(small_append, monkeypatc
     assert report["base"] == str(base)
     assert report["source_tensors"] == 9
     assert report["total_objects"] == 8
-    with pytest.raises(FileExistsError, match="conversion.json"):
+    with pytest.raises(FileExistsError, match=r"conversion\.json"):
         dflash.validate(base, checkpoint, output, receipt_only=True)
 
 

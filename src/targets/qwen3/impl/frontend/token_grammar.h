@@ -31,7 +31,7 @@ struct TokenGrammarData {
     // A max_tokens/max_chars rule (user EBNF only) can rewrite parser state that Rollback does
     // not restore; such grammars keep forked previews and draft-mask nodes.
     bool budget_rules = false;
-    bool qwen4 = false;
+    bool qwen4        = false;
     [[nodiscard]] std::optional<ToolCall> decode_call(std::string_view text) const;
 };
 

@@ -7,16 +7,16 @@
 
 namespace ninfer::ops {
 
-inline constexpr int kQsaHeadDim = 256;
-inline constexpr int kQsaKvHeads = 2;
-inline constexpr int kQsaQueryHeads = 16;
-inline constexpr int kQsaIndexHeadDim = 128;
-inline constexpr int kQsaIndexQueryHeads = 4;
-inline constexpr int kQsaBlockTokens = 4;
-inline constexpr int kQsaPageBlocks = kPagedKVPageSize / kQsaBlockTokens;
-inline constexpr int kQsaMaximumContext = 1048576;
-inline constexpr int kQsaMaximumWidth = 16384;
-inline constexpr int kQsaMaximumBatch = 12;
+inline constexpr int kQsaHeadDim            = 256;
+inline constexpr int kQsaKvHeads            = 2;
+inline constexpr int kQsaQueryHeads         = 16;
+inline constexpr int kQsaIndexHeadDim       = 128;
+inline constexpr int kQsaIndexQueryHeads    = 4;
+inline constexpr int kQsaBlockTokens        = 4;
+inline constexpr int kQsaPageBlocks         = kPagedKVPageSize / kQsaBlockTokens;
+inline constexpr int kQsaMaximumContext     = 1048576;
+inline constexpr int kQsaMaximumWidth       = 16384;
+inline constexpr int kQsaMaximumBatch       = 12;
 inline constexpr int kQsaMaximumVerifyWidth = 8;
 
 [[nodiscard]] constexpr bool qsa_append_shape_supported(int width, int rows) noexcept {
@@ -40,15 +40,19 @@ enum class QsaSelectBudget : int { Blocks512 = 512, Blocks1024 = 1024, Blocks204
 class QsaPagedLayer {
 public:
     [[nodiscard]] const Fp8KInt4VPagedKVLayerView& core() const noexcept { return core_; }
+
     [[nodiscard]] const Tensor& index_keys() const noexcept { return index_keys_; }
+
     [[nodiscard]] const Tensor& positions() const noexcept { return positions_; }
+
     [[nodiscard]] const Tensor& block_keys() const noexcept { return block_keys_; }
+
     [[nodiscard]] const Tensor& block_tables() const noexcept { return pool_->block_tables(); }
 
 private:
     friend QsaPagedLayer bind_qsa_paged_layer(const PagedKVPool&, const Fp8KInt4VPagedKVSpec&, int);
-    friend void qsa_validate_append_layer(const Tensor&, const Tensor&, const Tensor&, const Tensor&,
-                                          const Tensor&, const QsaAppendPanel&,
+    friend void qsa_validate_append_layer(const Tensor&, const Tensor&, const Tensor&,
+                                          const Tensor&, const Tensor&, const QsaAppendPanel&,
                                           const QsaPagedLayer&, const Tensor&, hipStream_t);
     friend void qsa_index_select(const Tensor&, const Tensor&, const QsaAppendPanel&,
                                  const QsaPagedLayer&, QsaSelectBudget, int, const Tensor&,
@@ -56,15 +60,17 @@ private:
     friend void qsa_selected_attention(const Tensor&, const Tensor&, const QsaAppendPanel&,
                                        const QsaPagedLayer&, QsaSelectBudget, int, const Tensor&,
                                        const Tensor&, const Tensor&, DeviceSpan, hipStream_t);
+
     QsaPagedLayer(const PagedKVPool& pool, Fp8KInt4VPagedKVLayerView core, Tensor index_keys,
                   Tensor positions, Tensor block_keys)
-        : pool_(&pool), core_(core), index_keys_(index_keys), positions_(positions), block_keys_(block_keys) {}
+        : pool_(&pool), core_(core), index_keys_(index_keys), positions_(positions),
+          block_keys_(block_keys) {}
 
     const PagedKVPool* pool_;
     Fp8KInt4VPagedKVLayerView core_;
-    Tensor index_keys_;   // BF16 [128,64,physical_pages], raw projection outputs
-    Tensor positions_;    // I32  [64,3,physical_pages], axis-major inside a page
-    Tensor block_keys_;   // FP32 [128,16,physical_pages], one key per four slots
+    Tensor index_keys_; // BF16 [128,64,physical_pages], raw projection outputs
+    Tensor positions_;  // I32  [64,3,physical_pages], axis-major inside a page
+    Tensor block_keys_; // FP32 [128,16,physical_pages], one key per four slots
 };
 
 [[nodiscard]] std::vector<PagedKVPlaneSpec> qsa_paged_plane_specs(const Fp8KInt4VPagedKVSpec& core);
@@ -84,7 +90,7 @@ struct QsaAppendLane {
 
 struct QsaAppendResult {
     std::int32_t count;
-    std::uint32_t status; // Fp8Int4KvAppendStatus bits, accumulated across all layers
+    std::uint32_t status;          // Fp8Int4KvAppendStatus bits, accumulated across all layers
     std::uint64_t completed_round; // zero until all layers have executed
 };
 
@@ -96,8 +102,8 @@ struct QsaAppendResult {
 struct QsaAppendPanel {
     Tensor slots;
     Tensor positions;
-    QsaAppendLane* lanes;      // device [B], read-only for kernels
-    QsaAppendResult* results;   // device [B]
+    QsaAppendLane* lanes;     // device [B], read-only for kernels
+    QsaAppendResult* results; // device [B]
 };
 
 // On the append stream, validate the shared columns once before the first layer. Initializes
@@ -150,8 +156,8 @@ void qsa_validate_append_layer(const Tensor& k, const Tensor& v, const Tensor& i
                                const QsaAppendPanel& panel, const QsaPagedLayer& layer,
                                const Tensor& represented_k, hipStream_t stream);
 
-void qsa_state_append(const Tensor& k, const Tensor& v, const Tensor& index_k,
-                      const Tensor& k_norm, const Tensor& index_k_norm, const QsaAppendPanel& panel,
+void qsa_state_append(const Tensor& k, const Tensor& v, const Tensor& index_k, const Tensor& k_norm,
+                      const Tensor& index_k_norm, const QsaAppendPanel& panel,
                       const QsaPagedLayer& layer, const Tensor& represented_k, hipStream_t stream);
 
 /**
@@ -190,8 +196,8 @@ void qsa_state_append(const Tensor& k, const Tensor& v, const Tensor& index_k,
 // the maximum over the envelopes actually dispatched, not just the longest context,
 // and size the I32 outputs separately.
 [[nodiscard]] std::size_t qsa_index_select_workspace_bytes(int width, int rows,
-                                                            int max_visible_tokens,
-                                                            QsaSelectBudget budget);
+                                                           int max_visible_tokens,
+                                                           QsaSelectBudget budget);
 void qsa_index_select(const Tensor& index_q, const Tensor& q_norm, const QsaAppendPanel& panel,
                       const QsaPagedLayer& layer, QsaSelectBudget budget, int max_visible_tokens,
                       const Tensor& selected_ids, const Tensor& selected_count, DeviceSpan scratch,
@@ -224,8 +230,9 @@ void qsa_index_select(const Tensor& index_q, const Tensor& q_norm, const QsaAppe
                                                                  int max_visible_tokens,
                                                                  QsaSelectBudget budget);
 void qsa_selected_attention(const Tensor& q, const Tensor& q_norm, const QsaAppendPanel& panel,
-                            const QsaPagedLayer& layer, QsaSelectBudget budget, int max_visible_tokens,
-                            const Tensor& selected_ids, const Tensor& selected_count,
-                            const Tensor& output, DeviceSpan scratch, hipStream_t stream);
+                            const QsaPagedLayer& layer, QsaSelectBudget budget,
+                            int max_visible_tokens, const Tensor& selected_ids,
+                            const Tensor& selected_count, const Tensor& output, DeviceSpan scratch,
+                            hipStream_t stream);
 
 } // namespace ninfer::ops

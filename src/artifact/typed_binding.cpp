@@ -299,9 +299,9 @@ float nvfp4_weight_divisor(const Binder& binder, ObjectHandle handle) {
         throw ArtifactError("expected a block-scaled NVFP4 tensor");
     }
     const auto geometry = block_scale_geometry(tensor->shape);
-    const auto data = binder.payload(handle).data;
-    const auto padding = data.subspan(geometry.code_plane_bytes,
-                                      geometry.scale_plane_offset - geometry.code_plane_bytes);
+    const auto data     = binder.payload(handle).data;
+    const auto padding  = data.subspan(geometry.code_plane_bytes,
+                                       geometry.scale_plane_offset - geometry.code_plane_bytes);
     if (std::ranges::any_of(padding, [](std::byte word) { return word != std::byte{0}; })) {
         throw ArtifactError(tensor->name + ": NVFP4 padding must be zero");
     }
@@ -328,7 +328,7 @@ Weight materialized_nvfp4_weight(const MaterializedArtifact& materialized, Objec
     const std::array<std::uint64_t, 2> shape{static_cast<std::uint64_t>(rows),
                                              static_cast<std::uint64_t>(columns)};
     const auto geometry = block_scale_geometry(shape);
-    const auto* bytes = static_cast<const std::byte*>(materialized.device_data(handle));
+    const auto* bytes   = static_cast<const std::byte*>(materialized.device_data(handle));
     Weight out{};
     out.payload              = bytes;
     out.payload_bytes        = geometry.encoded_bytes;

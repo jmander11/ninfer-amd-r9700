@@ -18,11 +18,11 @@ State::~State() noexcept { drain_or_abort(stream_); }
 void State::attach_pool(KvCacheFormat codec, std::uint32_t pages) {
     if (qsa_) throw std::logic_error("Qwen4 QSA pool already attached");
     LayoutBuilder layout;
-    const auto qsa = plan_qsa_cache(layout, codec, context_, pages, lanes_);
+    const auto qsa   = plan_qsa_cache(layout, codec, context_, pages, lanes_);
     const auto bytes = layout.finish(256);
-    void* storage = nullptr;
+    void* storage    = nullptr;
     check_hip(hipMalloc(&storage, bytes), "allocate Qwen4 QSA sizing pool");
-    qsa_backing_.p = storage;
+    qsa_backing_.p     = storage;
     qsa_backing_.bytes = bytes;
     qsa_.emplace(DeviceSpan{qsa_backing_.data(), qsa_backing_.size()}, qsa, stream_);
 }
@@ -58,9 +58,9 @@ void State::open(int lane, int reserve_tokens, bool reset_state, std::uint32_t m
         throw;
     }
     member.reserve_tokens = reserve_tokens;
-    member.draft_pending = 0;
-    member.tail_ready = false;
-    member.healthy = true;
+    member.draft_pending  = 0;
+    member.tail_ready     = false;
+    member.healthy        = true;
 }
 
 void State::close(int lane) {
@@ -99,7 +99,7 @@ void State::check_append(int lane, int count) const {
 }
 
 void State::materialize_append(int lane, int count) {
-    auto& qsa = active(lane);
+    auto& qsa        = active(lane);
     const auto pages = pages_for_tokens(qsa.frontier() + count);
     if (pages > qsa.page_ids().size()) qsa.materialize_pages(pages);
 }

@@ -43,7 +43,8 @@ class EncodedHistoryCache {
 public:
     [[nodiscard]] std::optional<CopiedCommitted>
     copy_longest_prefix(std::string_view full, const Tokenizer& tokenizer,
-                        std::optional<std::size_t> checkpoint_offset, ChatTemplateSemantics template_identity,
+                        std::optional<std::size_t> checkpoint_offset,
+                        ChatTemplateSemantics template_identity,
                         std::span<const ByteSpan> full_literal_spans = {});
 
     // One identity per registered template digest; bytes and literal spans distinguish

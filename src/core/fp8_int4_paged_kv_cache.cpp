@@ -155,7 +155,7 @@ std::vector<PagedKVPlaneSpec> fp8_k_int4_v_paged_kv_plane_specs(const Fp8KInt4VP
 }
 
 Fp8KInt4VPagedKVPoolLayout plan_fp8_k_int4_v_paged_kv_pool(LayoutBuilder& builder,
-                                                         const Fp8KInt4VPagedKVSpec& spec) {
+                                                           const Fp8KInt4VPagedKVSpec& spec) {
     Fp8KInt4VPagedKVPoolLayout result;
     result.spec = spec;
     result.storage =
@@ -169,13 +169,14 @@ Fp8KInt4VPagedKVPoolLayout plan_fp8_k_int4_v_paged_kv_pool(LayoutBuilder& builde
 namespace {
 
 Fp8KInt4VPagedKVLayerView bind_layer(const PagedKVPool& pool, const Fp8KInt4VPagedKVSpec& spec,
-                                    std::size_t first_core_plane, std::int32_t layer_index,
-                                    std::int32_t table_row, bool exact_plane_count) {
+                                     std::size_t first_core_plane, std::int32_t layer_index,
+                                     std::int32_t table_row, bool exact_plane_count) {
     validate_spec(spec);
     if (layer_index < 0 || layer_index >= spec.layer_count) {
         throw std::out_of_range("FP8-K/INT4-V layer index is out of range");
     }
-    const auto core_planes = static_cast<std::size_t>(spec.layer_count) * kv_planes_per_layer(spec.format);
+    const auto core_planes =
+        static_cast<std::size_t>(spec.layer_count) * kv_planes_per_layer(spec.format);
     if (pool.page_group_count() != spec.page_group_count ||
         pool.logical_page_capacity() != spec.logical_page_capacity ||
         pool.table_row_count() != spec.table_rows ||
@@ -213,15 +214,17 @@ Fp8KInt4VPagedKVLayerView bind_layer(const PagedKVPool& pool, const Fp8KInt4VPag
 } // namespace
 
 Fp8KInt4VPagedKVLayerView fp8_k_int4_v_paged_kv_layer_view(const PagedKVPool& pool,
-                                                         const Fp8KInt4VPagedKVSpec& spec,
-                                                         std::int32_t layer_index,
-                                                         std::int32_t table_row) {
+                                                           const Fp8KInt4VPagedKVSpec& spec,
+                                                           std::int32_t layer_index,
+                                                           std::int32_t table_row) {
     return bind_layer(pool, spec, 0, layer_index, table_row, true);
 }
 
-Fp8KInt4VPagedKVLayerView fp8_k_int4_v_paged_kv_layer_subrange(
-    const PagedKVPool& pool, const Fp8KInt4VPagedKVSpec& spec, std::size_t first_core_plane,
-    std::int32_t layer_index, std::int32_t table_row) {
+Fp8KInt4VPagedKVLayerView fp8_k_int4_v_paged_kv_layer_subrange(const PagedKVPool& pool,
+                                                               const Fp8KInt4VPagedKVSpec& spec,
+                                                               std::size_t first_core_plane,
+                                                               std::int32_t layer_index,
+                                                               std::int32_t table_row) {
     return bind_layer(pool, spec, first_core_plane, layer_index, table_row, false);
 }
 

@@ -628,7 +628,9 @@ def expert_tiles_geometry(
 def block_scale_geometry(shape: Sequence[int]) -> BlockScaleGeometry:
     n, k = _shape(shape, rank=2)
     if n % 128 or k % 64:
-        raise ValueError("blockscale-k16-m128x4-v1 requires N divisible by 128 and K divisible by 64")
+        raise ValueError(
+            "blockscale-k16-m128x4-v1 requires N divisible by 128 and K divisible by 64"
+        )
     code_plane_bytes = n * k // 2
     scale_plane_offset = align_up(code_plane_bytes, PLANE_ALIGNMENT)
     scale_plane_bytes = n * k // NVFP4.group_size
@@ -1605,7 +1607,6 @@ def decode_expert_tiles_record(
 
 __all__ = [
     "BLOCKSCALE_K16_M128X4_V1",
-    "BlockScaleGeometry",
     "CONTIGUOUS_LE_V1",
     "K_ALIGNMENT",
     "LAYOUTS",
@@ -1616,6 +1617,7 @@ __all__ = [
     "R9700_W8G32_N16_K16_V1",
     "ROW_SCALED_K128_V1",
     "ROW_SPLIT_K128_V1",
+    "BlockScaleGeometry",
     "CodebookGeometry",
     "ExpertMatrixWords",
     "ExpertRecordWords",
@@ -1626,10 +1628,10 @@ __all__ = [
     "RowSplitGeometry",
     "align_up",
     "assemble_row_planes",
+    "block_scale_geometry",
     "decode_direct",
     "decode_expert_tiles_record",
     "decode_fp8_row_scaled_words",
-    "block_scale_geometry",
     "decode_lq4",
     "decode_nvfp4_words",
     "decode_q4_n16k16_codes",

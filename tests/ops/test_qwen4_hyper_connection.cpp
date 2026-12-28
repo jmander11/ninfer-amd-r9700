@@ -22,15 +22,13 @@ namespace ninfer::test {
 namespace {
 
 using namespace ops;
-constexpr int H = 2048;
+constexpr int H       = 2048;
 constexpr int Streams = 4;
-constexpr int F = H * Streams;
-constexpr int Rank = 256;
-using Word = std::uint16_t;
+constexpr int F       = H * Streams;
+constexpr int Rank    = 256;
+using Word            = std::uint16_t;
 
-float widen(Word word) {
-    return std::bit_cast<float>(static_cast<std::uint32_t>(word) << 16U);
-}
+float widen(Word word) { return std::bit_cast<float>(static_cast<std::uint32_t>(word) << 16U); }
 
 Word bf16(float value) {
     const auto bits = std::bit_cast<std::uint32_t>(value);
@@ -41,17 +39,19 @@ double e4m3fn(std::uint8_t bits) {
     const int exponent = (bits >> 3U) & 15;
     const int fraction = bits & 7;
     if (exponent == 15 && fraction == 7) throw std::logic_error("nonfinite FP8 fixture");
-    const double magnitude = exponent == 0 ? std::ldexp(fraction, -9)
-                                           : std::ldexp(8 + fraction, exponent - 10);
+    const double magnitude =
+        exponent == 0 ? std::ldexp(fraction, -9) : std::ldexp(8 + fraction, exponent - 10);
     return (bits & 128U) != 0 ? -magnitude : magnitude;
 }
 
 struct Rng {
     std::uint64_t state;
+
     std::uint32_t next() {
         state = state * 6364136223846793005ULL + 1442695040888963407ULL;
         return static_cast<std::uint32_t>(state >> 32U);
     }
+
     float centered() { return static_cast<float>(static_cast<int>(next() % 4097U) - 2048) / 2048; }
 };
 
@@ -64,16 +64,16 @@ struct Matrix {
     Matrix(int n, int k)
         : device(std::size_t(n) * (k + sizeof(float))), decoded(std::size_t(n) * k) {
         weight.payload = weight.qdata = device.data();
-        weight.payload_bytes = device.size();
-        weight.qdata_bytes = decoded.size();
-        weight.scales = static_cast<const std::byte*>(device.data()) + decoded.size();
+        weight.payload_bytes          = device.size();
+        weight.qdata_bytes            = decoded.size();
+        weight.scales      = static_cast<const std::byte*>(device.data()) + decoded.size();
         weight.scale_bytes = n * sizeof(float);
-        weight.qtype = QType::F8E4M3_ROW_F32S;
-        weight.layout = QuantLayout::RowScaled;
-        weight.ndim = 2;
+        weight.qtype       = QType::F8E4M3_ROW_F32S;
+        weight.layout      = QuantLayout::RowScaled;
+        weight.ndim        = 2;
         weight.n = weight.shape[0] = weight.padded_shape[0] = weight.scale_ne[0] = n;
         weight.k = weight.shape[1] = weight.padded_shape[1] = k;
-        weight.scale_nb[0] = sizeof(float);
+        weight.scale_nb[0]                                  = sizeof(float);
     }
 
     void set(const std::vector<std::uint8_t>& codes, const std::vector<float>& scales) {
@@ -89,18 +89,22 @@ struct Matrix {
         std::vector<float> scales(n);
         for (int row = 0; row < n; ++row) {
             const auto scale = widen(bf16(base_scale * (1.0F + 0.75F * rng.centered())));
-            scales[row] = scale;
+            scales[row]      = scale;
             for (int col = 0; col < k; ++col) {
-                const auto idx = std::size_t(row) * k + col;
+                const auto idx       = std::size_t(row) * k + col;
                 const unsigned value = rng.next() % 254U;
-                const auto code = static_cast<std::uint8_t>(value + (value >= 127U ? 1U : 0U));
-                codes[idx] = code;
+                const auto code      = static_cast<std::uint8_t>(value + (value >= 127U ? 1U : 0U));
+                codes[idx]           = code;
             }
         }
         set(codes, scales);
     }
 
-    struct Entry { int row, col; std::uint8_t code; };
+    struct Entry {
+        int row, col;
+        std::uint8_t code;
+    };
+
     void sparse(std::initializer_list<Entry> entries,
                 std::initializer_list<std::pair<int, float>> row_scales = {}) {
         std::vector<std::uint8_t> codes(decoded.size());
@@ -160,7 +164,8 @@ ReadReference read_reference(const Fixture& f, const Word* residual, bool has_wr
         const double rms = std::sqrt(sum_square / H + 1e-6);
         for (int d = 0; d < H; ++d) {
             const auto i = s * H + d;
-            normalized[i] = (static_cast<double>(widen(residual[i])) / rms) * (1.0 + widen(f.norm[i]));
+            normalized[i] =
+                (static_cast<double>(widen(residual[i])) / rms) * (1.0 + widen(f.norm[i]));
         }
     }
     std::array<double, Rank> latent{};
@@ -168,7 +173,7 @@ ReadReference read_reference(const Fixture& f, const Word* residual, bool has_wr
         double dot = 0.0;
         for (int i = 0; i < F; ++i) dot += f.down.decoded[r * F + i] * normalized[i];
         const double v = dot * f.down.row_scale[r] / Streams;
-        latent[r] = v * sigmoid(v);
+        latent[r]      = v * sigmoid(v);
     }
     for (int i = 0; i < F; ++i) {
         double dot = 0.0;
@@ -191,17 +196,19 @@ ReadReference read_reference(const Fixture& f, const Word* residual, bool has_wr
 struct Criterion {
     double bound;
     double error_sq = 0.0;
-    double ref_sq = 0.0;
+    double ref_sq   = 0.0;
 
-    void add(double got, double ref, double fp32_slack, bool stored_bf16, const std::string& label) {
+    void add(double got, double ref, double fp32_slack, bool stored_bf16,
+             const std::string& label) {
         if (std::isnan(ref) ? std::isnan(got) : std::isinf(ref) && ref == got) return;
         double ulp = 0.0;
         if (stored_bf16 && std::isfinite(ref))
-            ulp = std::ldexp(1.0, std::max(ref == 0.0 ? -126 : std::ilogb(std::abs(ref)), -126) - 7);
+            ulp =
+                std::ldexp(1.0, std::max(ref == 0.0 ? -126 : std::ilogb(std::abs(ref)), -126) - 7);
         const double error = std::abs(got - ref);
         if (!std::isfinite(got) || !std::isfinite(ref) || error > fp32_slack + 0.5 * ulp) {
-            throw std::runtime_error(label + ": got " + std::to_string(got) +
-                                     " vs reference " + std::to_string(ref));
+            throw std::runtime_error(label + ": got " + std::to_string(got) + " vs reference " +
+                                     std::to_string(ref));
         }
         error_sq += error * error;
         ref_sq += ref * ref;
@@ -218,7 +225,8 @@ std::vector<int> check_tokens(int tokens) {
     if (tokens <= 96) {
         for (int t = 0; t < tokens; ++t) indices.push_back(t);
     } else {
-        for (int t : {0, 1, 15, 16, 95, 255, 256, 257, 1023, 1024, tokens / 2, tokens - 2, tokens - 1})
+        for (int t :
+             {0, 1, 15, 16, 95, 255, 256, 257, 1023, 1024, tokens / 2, tokens - 2, tokens - 1})
             if (t < tokens) indices.push_back(t);
         std::sort(indices.begin(), indices.end());
         indices.erase(std::unique(indices.begin(), indices.end()), indices.end());
@@ -240,8 +248,10 @@ template <class T>
 void check_published(std::span<const T> values, std::size_t token_offset, int width,
                      const std::string& label) {
     const auto bad = std::find_if(values.begin(), values.end(), [](T value) {
-        if constexpr (std::is_same_v<T, Word>) return (value & 0x7f80U) == 0x7f80U;
-        else return !std::isfinite(value);
+        if constexpr (std::is_same_v<T, Word>)
+            return (value & 0x7f80U) == 0x7f80U;
+        else
+            return !std::isfinite(value);
     });
     if (bad != values.end())
         throw std::runtime_error(label + ": nonfinite/unpublished output at token " +
@@ -266,11 +276,12 @@ float time_ms(const DeviceContext& device, const Body& body) {
 void run_case(const DeviceContext& device, const Fixture& f, int tokens,
               void (*check_before_timing)()) {
     const std::string label = "HC T=" + std::to_string(tokens);
-    const bool in_place = tokens != 1;
-    const bool graph_case = tokens == 1 || tokens == 2 || tokens == 4 || tokens == 96 || tokens == 1027;
+    const bool in_place     = tokens != 1;
+    const bool graph_case =
+        tokens == 1 || tokens == 2 || tokens == 4 || tokens == 96 || tokens == 1027;
     const bool check_sentinel = tokens == 2 || tokens == 5;
-    const auto cells = std::size_t(tokens) * H;
-    const auto scale_bytes = std::size_t(tokens) * Streams * sizeof(float);
+    const auto cells          = std::size_t(tokens) * H;
+    const auto scale_bytes    = std::size_t(tokens) * Streams * sizeof(float);
     DeviceBuffer block_dev(cells * sizeof(Word)), x_dev(cells * sizeof(Word)),
         final_dev(cells * sizeof(Word)), residual_dev(cells * Streams * sizeof(Word)),
         other_dev(cells * Streams * sizeof(Word)), scale_dev(scale_bytes),
@@ -285,17 +296,19 @@ void run_case(const DeviceContext& device, const Fixture& f, int tokens,
     Tensor scale(scale_dev.data(), DType::FP32, {Streams, tokens});
     Tensor no_write_scale{};
     Tensor unused_scale(unused_dev.data(), DType::FP32, {Streams, tokens});
-    auto final_weights = f.weights;
+    auto final_weights  = f.weights;
     final_weights.write = {};
-    const auto bytes = hyper_connection_read_workspace_bytes(kQwen4HyperConnection, tokens);
+    const auto bytes    = hyper_connection_read_workspace_bytes(kQwen4HyperConnection, tokens);
     constexpr std::size_t guard_bytes = 256;
-    constexpr int canary = 0x5d;
+    constexpr int canary              = 0x5d;
     DeviceBuffer guarded_scratch(bytes + 2 * guard_bytes);
     auto* scratch = static_cast<std::byte*>(guarded_scratch.data()) + guard_bytes;
     WorkspaceArena workspace(DeviceSpan{scratch, bytes});
     const auto stream = device.stream;
     const auto read = [&] { hyper_connection_read(state, f.weights, x, scale, workspace, stream); };
-    const auto inject_out_of_place = [&] { hyper_connection_inject(state, y, scale, other, stream); };
+    const auto inject_out_of_place = [&] {
+        hyper_connection_inject(state, y, scale, other, stream);
+    };
     const auto last = [&](const Tensor& input, Tensor& write_scale) {
         hyper_connection_read(input, final_weights, final, write_scale, workspace, stream);
     };
@@ -338,8 +351,9 @@ void run_case(const DeviceContext& device, const Fixture& f, int tokens,
         }
         for (int t = 0; t < tokens; ++t) {
             for (int s = 0; s < Streams; ++s) {
-                const float amplitude = t % 3 == 0 && s == 0 ? 0.0F :
-                                        t % 3 == 0 && s == 2 ? 0.0002F : (0.25F + s * 0.5F);
+                const float amplitude = t % 3 == 0 && s == 0   ? 0.0F
+                                        : t % 3 == 0 && s == 2 ? 0.0002F
+                                                               : (0.25F + s * 0.5F);
                 for (int d = 0; d < H; ++d)
                     residual[std::size_t(t) * F + s * H + d] = bf16(amplitude * rng.centered());
             }
@@ -354,37 +368,42 @@ void run_case(const DeviceContext& device, const Fixture& f, int tokens,
         final_dev.fill_async(0xff, stream);
         scale_dev.fill_async(0xff, stream);
         other_dev.fill_async(0xff, stream);
-        const bool sentinel_run = check_sentinel && replay != 0;
+        const bool sentinel_run          = check_sentinel && replay != 0;
         constexpr std::uint32_t sentinel = 0xa5a5a5a5U;
         if (sentinel_run) unused_dev.fill_async(sentinel & 0xffU, stream);
-        if (graph_case && replay != 0) graph.launch(stream);
-        else body(sentinel_run ? unused_scale : no_write_scale);
+        if (graph_case && replay != 0)
+            graph.launch(stream);
+        else
+            body(sentinel_run ? unused_scale : no_write_scale);
         device.synchronize();
         for (const auto offset : {std::size_t{0}, guard_bytes + bytes}) {
             std::array<std::uint8_t, guard_bytes> guard{};
             download(guarded_scratch, std::span<std::uint8_t>(guard), offset);
-            if (!std::all_of(guard.begin(), guard.end(), [](auto value) { return value == canary; }))
+            if (!std::all_of(guard.begin(), guard.end(),
+                             [](auto value) { return value == canary; }))
                 throw std::runtime_error(label + ": write outside queried workspace");
         }
         if (sentinel_run) {
             std::vector<std::uint32_t> untouched(std::size_t(tokens) * Streams);
             download(unused_dev, std::span<std::uint32_t>(untouched));
-            if (!std::all_of(untouched.begin(), untouched.end(), [](auto word) { return word == sentinel; }))
-                throw std::runtime_error(label + ": final read touched the unused write-scale tensor");
+            if (!std::all_of(untouched.begin(), untouched.end(),
+                             [](auto word) { return word == sentinel; }))
+                throw std::runtime_error(label +
+                                         ": final read touched the unused write-scale tensor");
         }
 
         // Publication is checked at every token, independently of FP64 sampling.
-        constexpr int panel = 128;
+        constexpr int panel    = 128;
         const int panel_tokens = std::min(tokens, panel);
         std::vector<Word> mix_words(panel_tokens * H), inject_words(panel_tokens * F),
             alias_words(in_place ? panel_tokens * F : 0);
         std::vector<float> gains(panel_tokens * Streams);
         for (int begin = 0; begin < tokens; begin += panel) {
             const auto first = static_cast<std::size_t>(begin);
-            const int count = std::min(panel, tokens - begin);
-            auto mixed = std::span<Word>(mix_words).first(count * H);
-            auto injected = std::span<Word>(inject_words).first(count * F);
-            auto gain = std::span<float>(gains).first(count * Streams);
+            const int count  = std::min(panel, tokens - begin);
+            auto mixed       = std::span<Word>(mix_words).first(count * H);
+            auto injected    = std::span<Word>(inject_words).first(count * F);
+            auto gain        = std::span<float>(gains).first(count * Streams);
             download(x_dev, mixed, first * H);
             check_published<Word>(mixed, first, H, label + " read");
             download(scale_dev, gain, first * Streams);
@@ -396,18 +415,20 @@ void run_case(const DeviceContext& device, const Fixture& f, int tokens,
                 download(residual_dev, aliased, first * F);
                 const auto diff = std::mismatch(aliased.begin(), aliased.end(), injected.begin());
                 if (diff.first != aliased.end())
-                    throw std::runtime_error(label + ": inject alias mismatch at token " +
-                                             std::to_string(first + (diff.first - aliased.begin()) / F));
+                    throw std::runtime_error(
+                        label + ": inject alias mismatch at token " +
+                        std::to_string(first + (diff.first - aliased.begin()) / F));
             }
             download(final_dev, mixed, first * H);
             check_published<Word>(mixed, first, H, label + " final read");
         }
 
-        Criterion read_check{0.0025}, write_check{1.0e-5}, inject_check{0.0025}, final_check{0.0025};
+        Criterion read_check{0.0025}, write_check{1.0e-5}, inject_check{0.0025},
+            final_check{0.0025};
         for (int t : selected) {
-            const auto token = std::size_t(t);
+            const auto token    = std::size_t(t);
             const auto* initial = residual.data() + token * F;
-            const auto ref = read_reference(f, initial, true);
+            const auto ref      = read_reference(f, initial, true);
             std::array<Word, H> mix{}, final_mix{};
             std::array<Word, F> after{};
             std::array<float, Streams> gain{};
@@ -418,9 +439,9 @@ void run_case(const DeviceContext& device, const Fixture& f, int tokens,
             for (int s = 0; s < Streams; ++s) {
                 write_check.add(gain[s], ref.gain[s], 1.0e-5, false, label + " write_scale");
                 for (int d = 0; d < H; ++d) {
-                    const int i = s * H + d;
+                    const int i        = s * H + d;
                     const float effect = widen(block[token * H + d]);
-                    const float old = widen(initial[i]);
+                    const float old    = widen(initial[i]);
                     // Isolate inject's public FP32 FMA + BF16 store from the read's roundoff;
                     // also check the composed transition against the independent FP64 gain.
                     if (after[i] != bf16(std::fma(gain[s], effect, old)))
@@ -438,7 +459,8 @@ void run_case(const DeviceContext& device, const Fixture& f, int tokens,
             const auto last_ref = read_reference(f, after.data(), false);
             for (int d = 0; d < H; ++d) {
                 read_check.add(widen(mix[d]), ref.mixed[d], 2.0e-5, true, label + " read");
-                final_check.add(widen(final_mix[d]), last_ref.mixed[d], 2.0e-5, true, label + " final read");
+                final_check.add(widen(final_mix[d]), last_ref.mixed[d], 2.0e-5, true,
+                                label + " final read");
             }
         }
         read_check.finish(label + " read");
@@ -450,13 +472,14 @@ void run_case(const DeviceContext& device, const Fixture& f, int tokens,
     if (check_before_timing) {
         check_before_timing();
         upload(residual_dev, residual);
-        const float read_ms = time_ms(device, read);
+        const float read_ms   = time_ms(device, read);
         const float inject_ms = time_ms(device, inject_out_of_place);
-        const float final_ms = time_ms(device, [&] { last(other, no_write_scale); });
-        const auto inject_bytes = residual_dev.size() + block_dev.size() + scale_dev.size() + other_dev.size();
+        const float final_ms  = time_ms(device, [&] { last(other, no_write_scale); });
+        const auto inject_bytes =
+            residual_dev.size() + block_dev.size() + scale_dev.size() + other_dev.size();
         std::cout << label << " warm read+write_scale_ms=" << read_ms
-                  << " inject_out_of_place_ms=" << inject_ms
-                  << " inject_effective_GBps=" << static_cast<double>(inject_bytes) / (1.0e6 * inject_ms)
+                  << " inject_out_of_place_ms=" << inject_ms << " inject_effective_GBps="
+                  << static_cast<double>(inject_bytes) / (1.0e6 * inject_ms)
                   << " final_read_ms=" << final_ms << " workspace_bytes=" << bytes;
         if (tokens <= 2) {
             // Chain reads in the captured graph to amortize hipGraphLaunch overhead without
@@ -477,8 +500,9 @@ void run_case(const DeviceContext& device, const Fixture& f, int tokens,
     }
 }
 
-void check_sparse_read(const DeviceContext& device, const Fixture& f, const std::vector<Word>& token,
-                       const std::string& label, double read_slack = 2.0e-5) {
+void check_sparse_read(const DeviceContext& device, const Fixture& f,
+                       const std::vector<Word>& token, const std::string& label,
+                       double read_slack = 2.0e-5) {
     const auto ref = read_reference(f, token.data(), true);
     for (const int tokens : {1, 2, 3, 17, 97}) {
         std::vector<Word> residual(std::size_t(tokens) * F), mix(std::size_t(tokens) * H);
@@ -494,7 +518,8 @@ void check_sparse_read(const DeviceContext& device, const Fixture& f, const std:
         const Tensor state(state_dev.data(), DType::BF16, {H, Streams, tokens});
         Tensor x(mix_dev.data(), DType::BF16, {H, tokens});
         Tensor scale(gain_dev.data(), DType::FP32, {Streams, tokens});
-        WorkspaceArena scratch(hyper_connection_read_workspace_bytes(kQwen4HyperConnection, tokens));
+        WorkspaceArena scratch(
+            hyper_connection_read_workspace_bytes(kQwen4HyperConnection, tokens));
         hyper_connection_read(state, f.weights, x, scale, scratch, device.stream);
         device.synchronize();
         download(mix_dev, std::span<Word>(mix));
@@ -511,7 +536,8 @@ void check_sparse_read(const DeviceContext& device, const Fixture& f, const std:
         for (int s = 0; s < Streams; ++s) {
             const auto probe = context + " gain stream=" + std::to_string(s);
             for (int t = 0; t < tokens; ++t)
-                write_check.add(gain[std::size_t(t) * Streams + s], ref.gain[s], 1.0e-5, false, probe);
+                write_check.add(gain[std::size_t(t) * Streams + s], ref.gain[s], 1.0e-5, false,
+                                probe);
         }
         read_check.finish(context + " read");
         write_check.finish(context + " gain");
@@ -519,9 +545,9 @@ void check_sparse_read(const DeviceContext& device, const Fixture& f, const std:
 }
 
 void check_sparse_cases(const DeviceContext& device) {
-    constexpr auto one = std::uint8_t{0x38};
+    constexpr auto one       = std::uint8_t{0x38};
     constexpr auto minus_one = std::uint8_t{0xb8};
-    constexpr float inf = std::numeric_limits<float>::infinity();
+    constexpr float inf      = std::numeric_limits<float>::infinity();
     Fixture f(false);
     std::vector<Word> state(F, bf16(0.0F));
     const auto first_stream = [&](float value) { std::fill_n(state.begin(), H, bf16(value)); };
@@ -539,8 +565,8 @@ void check_sparse_cases(const DeviceContext& device) {
     // across different K splits. The cancelling write remains unsaturated at 1.
     first_stream(0x1p58F);
     f.norm[0] = f.norm[1040] = bf16(0x1p47F);
-    f.write[0] = bf16(512.0F);
-    f.write[1040] = bf16(-512.0F);
+    f.write[0]               = bf16(512.0F);
+    f.write[1040]            = bf16(-512.0F);
     f.write[F] = f.write[F + 1040] = bf16(512.0F);
     f.down.sparse({{0, 0, 0x78}, {0, 1040, 0xf8}}); // +256, -256
     f.upload_controls();
@@ -551,7 +577,7 @@ void check_sparse_cases(const DeviceContext& device) {
     first_stream(129.0F / 64);
     f.norm.fill(0);
     f.write.fill(0);
-    f.norm[0] = bf16(0x1.fcp126F);
+    f.norm[0]  = bf16(0x1.fcp126F);
     f.write[0] = bf16(0x1p-126F);
     f.down.sparse({{0, 0, one}}, {{0, 0x1p-126F}});
     f.up.sparse({{0, 0, one}, {1, 0, one}}, {{0, 4.0F}, {1, 4.0F}});
@@ -565,10 +591,14 @@ void check_sparse_cases(const DeviceContext& device) {
     f.norm.fill(0);
     f.write.fill(0);
     f.down.sparse({{0, 0, one}, {1, 0, one}, {2, 0, one}, {3, 0, one}, {4, 0, one}},
-                  {{0, 4.0F * 131000.0F}, {1, 4.0F * 65500.0F}, {2, 4.0F * 65540.0F},
-                   {3, 0x1.ff8p-9F}, {4, 0x1.002p-8F}});
-    f.up.sparse({{1, 1, minus_one}, {1, 2, one}, {2, 3, one}, {3, 4, one}, {4, 5, one}, {5, 0, one}},
-                {{1, 1.0F / 32}, {2, 0x1p11F}, {3, 0x1p11F}, {4, 0x1p126F}, {5, 0x1p-17F}});
+                  {{0, 4.0F * 131000.0F},
+                   {1, 4.0F * 65500.0F},
+                   {2, 4.0F * 65540.0F},
+                   {3, 0x1.ff8p-9F},
+                   {4, 0x1.002p-8F}});
+    f.up.sparse(
+        {{1, 1, minus_one}, {1, 2, one}, {2, 3, one}, {3, 4, one}, {4, 5, one}, {5, 0, one}},
+        {{1, 1.0F / 32}, {2, 0x1p11F}, {3, 0x1p11F}, {4, 0x1p126F}, {5, 0x1p-17F}});
     f.upload_controls();
     check_sparse_read(device, f, state, "FP16 split and range-safe up scale");
 
@@ -576,8 +606,15 @@ void check_sparse_cases(const DeviceContext& device) {
     // FP8 coefficient still participates (0 * Inf is NaN), and a finite dot
     // against an infinite row scale must saturate rather than become NaN.
     f.down.sparse({{0, 0, one}}, {{0, inf}});
-    f.up.sparse({{0, 0, one}, {H, 0, one}, {2 * H, 0, one}, {3 * H, 0, one}, {1, 0, minus_one},
-                 {H + 1, 0, one}, {2 * H + 1, 0, one}, {3 * H + 1, 0, one}}, {{0, inf}});
+    f.up.sparse({{0, 0, one},
+                 {H, 0, one},
+                 {2 * H, 0, one},
+                 {3 * H, 0, one},
+                 {1, 0, minus_one},
+                 {H + 1, 0, one},
+                 {2 * H + 1, 0, one},
+                 {3 * H + 1, 0, one}},
+                {{0, inf}});
     check_sparse_read(device, f, state, "positive infinite latent");
     first_stream(-1.0F);
     check_sparse_read(device, f, state, "negative infinite SiLU input");
@@ -586,7 +623,7 @@ void check_sparse_cases(const DeviceContext& device) {
     f.down.sparse({{0, 0, one}});
     f.up.sparse({{0, 0, one}, {1, 0, minus_one}}, {{0, inf}, {1, inf}, {2, inf}});
     check_sparse_read(device, f, state, "nonfinite up row multiplier");
-    f.norm[0] = bf16(inf);
+    f.norm[0]  = bf16(inf);
     f.write[0] = bf16(1.0F);
     f.upload_controls();
     check_sparse_read(device, f, state, "infinite BF16 down operand");
@@ -600,7 +637,7 @@ void check_sparse_cases(const DeviceContext& device) {
 } // namespace
 
 void qwen4_hyper_connection_panel(const DeviceContext& device, bool full_chunk,
-                                 void (*check_before_timing)()) {
+                                  void (*check_before_timing)()) {
     check_sparse_cases(device);
     const Fixture fixture;
     for (int tokens : {1, 2, 3, 4, 5, 8, 12, 16, 17, 24, 48, 96, 97, 257, 1000, 1025, 1027, 4096})

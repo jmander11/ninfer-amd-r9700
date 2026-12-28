@@ -53,15 +53,15 @@ __global__ __launch_bounds__(Causal ? 256 : kBlock, 2) void swa_direct_kernel(
     const hip_bfloat16* __restrict__ context_k, const hip_bfloat16* __restrict__ context_v,
     hip_bfloat16* __restrict__ output, int tokens, int padded_capacity, int window,
     int lane_capacity, int minimum_context, int maximum_context, float scale) {
-    const int kv_head = static_cast<int>(blockIdx.x);
-    const int token   = static_cast<int>(blockIdx.y);
-    const int batch   = static_cast<int>(blockIdx.z);
-    const int wave    = static_cast<int>(threadIdx.x) / kWave;
-    const int lane    = static_cast<int>(threadIdx.x) & (kWave - 1);
-    constexpr int kGroup = Causal ? 8 : 4;
-    constexpr int kQHeads = Causal ? 16 : 32;
+    const int kv_head      = static_cast<int>(blockIdx.x);
+    const int token        = static_cast<int>(blockIdx.y);
+    const int batch        = static_cast<int>(blockIdx.z);
+    const int wave         = static_cast<int>(threadIdx.x) / kWave;
+    const int lane         = static_cast<int>(threadIdx.x) & (kWave - 1);
+    constexpr int kGroup   = Causal ? 8 : 4;
+    constexpr int kQHeads  = Causal ? 16 : 32;
     constexpr int kKvHeads = Causal ? 2 : 8;
-    const int q_head  = kv_head * kGroup + wave;
+    const int q_head       = kv_head * kGroup + wave;
     const std::int64_t q_base =
         static_cast<std::int64_t>(kHeadDim) * (q_head + kQHeads * (token + tokens * batch));
 
@@ -160,8 +160,8 @@ __global__ __launch_bounds__(kSwaWmmaThreads) void swa_partial_kernel(
     SwaPartial<Causal>* __restrict__ partial_acc, float* __restrict__ partial_m,
     float* __restrict__ partial_l, int tokens, int padded_capacity, int window, int lane_capacity,
     int minimum_context, int maximum_context, int splits, float scale) {
-    constexpr int kGroup = Causal ? 8 : 4;
-    constexpr int kQHeads = Causal ? 16 : 32;
+    constexpr int kGroup   = Causal ? 8 : 4;
+    constexpr int kQHeads  = Causal ? 16 : 32;
     constexpr int kKvHeads = Causal ? 2 : 8;
     __shared__ std::uint16_t staged_values[kHeadDim * kSwaValuePitch];
     const int kv_head = static_cast<int>(blockIdx.x);
@@ -272,7 +272,7 @@ __global__ __launch_bounds__(kSwaWmmaThreads) void swa_partial_kernel(
                 __builtin_amdgcn_exp2f(__builtin_fmaf(scores[item], scale_log2, -origin));
             const std::uint16_t bits = swa_bf16_bits(probability);
             probabilities[item]      = static_cast<short>(bits);
-            const float rounded = __uint_as_float(static_cast<std::uint32_t>(bits) << 16);
+            const float rounded      = __uint_as_float(static_cast<std::uint32_t>(bits) << 16);
             if constexpr (Causal) {
                 correction[item] = static_cast<short>(swa_bf16_bits(probability - rounded));
                 denominator += probability;
@@ -341,11 +341,13 @@ __global__ __launch_bounds__(kSwaWmmaThreads) void swa_partial_kernel(
         const int out_head = kv_head * kGroup + out_row % kGroup;
 #pragma unroll
         for (int tile = 0; tile < kHeadDim / 16; ++tile)
-            partial_acc[partial_index<kQHeads>(tile * 16 + axis, out_head, out_token, split, batch, tokens,
-                                      splits)] = static_cast<SwaPartial<Causal>>(numerator[tile][item]);
+            partial_acc[partial_index<kQHeads>(tile * 16 + axis, out_head, out_token, split, batch,
+                                               tokens, splits)] =
+                static_cast<SwaPartial<Causal>>(numerator[tile][item]);
     }
     if (half == 0 && row_exists) {
-        const std::int64_t stats = statistic_index<kQHeads>(q_head, token, split, batch, tokens, splits);
+        const std::int64_t stats =
+            statistic_index<kQHeads>(q_head, token, split, batch, tokens, splits);
         // The reduce kernel merges natural-exponent maxima.
         partial_m[stats] = reference == -INFINITY ? -INFINITY : reference / 1.4426950408889634F;
         partial_l[stats] = row_active ? row_denominator : 0.0F;
@@ -371,31 +373,31 @@ __global__ __launch_bounds__(kHeadDim, 2) void swa_reduce_kernel(
     float maximum = -INFINITY;
     for (int split = 0; split < splits; ++split) {
         maximum =
-            fmaxf(maximum, partial_m[statistic_index<kQHeads>(q_head, token, split, batch, tokens, splits)]);
+            fmaxf(maximum,
+                  partial_m[statistic_index<kQHeads>(q_head, token, split, batch, tokens, splits)]);
     }
     float denominator = 0.0F;
     float numerator   = 0.0F;
     for (int split = 0; split < splits; ++split) {
-        const std::int64_t stats = statistic_index<kQHeads>(q_head, token, split, batch, tokens, splits);
-        const float local_m      = partial_m[stats];
-        const float factor       = isinf(local_m) ? 0.0F : expf(local_m - maximum);
+        const std::int64_t stats =
+            statistic_index<kQHeads>(q_head, token, split, batch, tokens, splits);
+        const float local_m = partial_m[stats];
+        const float factor  = isinf(local_m) ? 0.0F : expf(local_m - maximum);
         denominator += factor * partial_l[stats];
-        numerator +=
-            factor *
-            static_cast<float>(
-                partial_acc[partial_index<kQHeads>(d, q_head, token, split, batch, tokens, splits)]);
+        numerator += factor * static_cast<float>(partial_acc[partial_index<kQHeads>(
+                                  d, q_head, token, split, batch, tokens, splits)]);
     }
     output[output_index] = hip_bfloat16(denominator > 0.0F ? numerator / denominator : 0.0F);
 }
 
 template <bool Causal>
-void launch(const Tensor& q, const Tensor& query_k, const Tensor& query_v,
-                const Tensor& positions, const Tensor& valid_columns, const Tensor& lanes,
-                float scale, const CyclicKVCacheLayerView& context,
-                SwaContextExecutionEnvelope envelope, SwaLaunchPlan plan, const Tensor& partial_acc,
-                const Tensor& partial_m, const Tensor& partial_l, Tensor& out, hipStream_t stream) {
+void launch(const Tensor& q, const Tensor& query_k, const Tensor& query_v, const Tensor& positions,
+            const Tensor& valid_columns, const Tensor& lanes, float scale,
+            const CyclicKVCacheLayerView& context, SwaContextExecutionEnvelope envelope,
+            SwaLaunchPlan plan, const Tensor& partial_acc, const Tensor& partial_m,
+            const Tensor& partial_l, Tensor& out, hipStream_t stream) {
     constexpr int kKvHeads = Causal ? 2 : 8;
-    constexpr int kQHeads = Causal ? 16 : 32;
+    constexpr int kQHeads  = Causal ? 16 : 32;
     const dim3 grid(kKvHeads, static_cast<unsigned int>(q.ne[2]),
                     static_cast<unsigned int>(q.ne[3]));
     if (plan.direct) {

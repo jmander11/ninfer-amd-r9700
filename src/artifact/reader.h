@@ -190,7 +190,9 @@ public:
 
     private:
         friend class Reader;
+
         explicit DirectFile(int fd) noexcept : fd_(fd) {}
+
         int fd_;
     };
 

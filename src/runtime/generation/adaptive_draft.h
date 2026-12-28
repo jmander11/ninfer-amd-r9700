@@ -51,24 +51,24 @@ struct AdaptiveDraftObservation {
 
 namespace adaptive_detail {
 
-inline constexpr std::size_t kWidths = kAdaptiveMaxDraftTokens + 1;
-inline constexpr std::size_t kLaws = 3;
-inline constexpr float kLocalDiscount = 1.0F - 2.0F / 33.0F;
-inline constexpr float kPooledHazardPrior = 0.35F;
-inline constexpr float kPooledHazardTrials = 16.0F;
-inline constexpr float kBlockRatioPrior = 64.0F; // expected failures
-inline constexpr float kCellPriorTrials = 256.0F;
-inline constexpr float kCellDiscount = 1.0F - 1.0F / 8192.0F;
-inline constexpr float kPooledDiscount = 1.0F - 1.0F / 1024.0F;
-inline constexpr float kHazardInherit = 0.5F;
-inline constexpr float kMaxHopRate = 0.995F;
-inline constexpr std::uint32_t kExploreEvery = 32;
-inline constexpr float kExploreBand = 0.75F;
+inline constexpr std::size_t kWidths                    = kAdaptiveMaxDraftTokens + 1;
+inline constexpr std::size_t kLaws                      = 3;
+inline constexpr float kLocalDiscount                   = 1.0F - 2.0F / 33.0F;
+inline constexpr float kPooledHazardPrior               = 0.35F;
+inline constexpr float kPooledHazardTrials              = 16.0F;
+inline constexpr float kBlockRatioPrior                 = 64.0F; // expected failures
+inline constexpr float kCellPriorTrials                 = 256.0F;
+inline constexpr float kCellDiscount                    = 1.0F - 1.0F / 8192.0F;
+inline constexpr float kPooledDiscount                  = 1.0F - 1.0F / 1024.0F;
+inline constexpr float kHazardInherit                   = 0.5F;
+inline constexpr float kMaxHopRate                      = 0.995F;
+inline constexpr std::uint32_t kExploreEvery            = 32;
+inline constexpr float kExploreBand                     = 0.75F;
 inline constexpr std::uint32_t kDominatedExploreDivisor = 8;
 
 struct HopCell {
     float failures = 0.0F;
-    float trials = 0.0F;
+    float trials   = 0.0F;
 };
 
 using HopCells = std::array<HopCell, kAdaptiveMaxDraftTokens>;
@@ -81,21 +81,21 @@ struct LawHazards {
 // Round-time evidence, per compact batch size and arm. Weighted centered sums
 // use doubles so squared context lengths retain precision.
 struct TimeCell {
-    double weight = 0.0;
-    double mean_length = 0.0;
+    double weight       = 0.0;
+    double mean_length  = 0.0;
     double mean_seconds = 0.0;
-    double sxx = 0.0;
-    double sxy = 0.0;
+    double sxx          = 0.0;
+    double sxy          = 0.0;
 };
 
-using TimeTable = std::array<TimeCell, kWidths>;
-inline constexpr double kTimeDiscount = 1.0 - 1.0 / 512.0;
-inline constexpr double kTimeFreshWeight = 0.25;
-inline constexpr double kTimeMeasuredWeight = 1.5;
+using TimeTable                              = std::array<TimeCell, kWidths>;
+inline constexpr double kTimeDiscount        = 1.0 - 1.0 / 512.0;
+inline constexpr double kTimeFreshWeight     = 0.25;
+inline constexpr double kTimeMeasuredWeight  = 1.5;
 inline constexpr double kTimeModelPriorError = 0.10;
 inline constexpr double kTimeModelErrorDecay = 0.9;
-inline constexpr double kTimeOptimismSigmas = 2.0;
-inline constexpr double kTimeOptimismFloor = 0.5;
+inline constexpr double kTimeOptimismSigmas  = 2.0;
+inline constexpr double kTimeOptimismFloor   = 0.5;
 
 } // namespace adaptive_detail
 
@@ -112,11 +112,11 @@ struct AdaptiveHopRates {
 struct AdaptiveRoundTimeModel {
     std::array<adaptive_detail::TimeTable, kMaximumConcurrency> by_batch{};
     // One relative-error pseudo-sample, not a device timing prior.
-    double residual_sq_sum = adaptive_detail::kTimeModelPriorError *
-                             adaptive_detail::kTimeModelPriorError;
-    double residual_weight = 1.0;
+    double residual_sq_sum =
+        adaptive_detail::kTimeModelPriorError * adaptive_detail::kTimeModelPriorError;
+    double residual_weight     = 1.0;
     double drafter_seconds_sum = 0.0;
-    double drafter_weight = 0.0;
+    double drafter_weight      = 0.0;
 };
 
 enum class AdaptiveTimingSample : std::uint8_t { Clean, KvCopyOverlap };
@@ -124,7 +124,7 @@ enum class AdaptiveTimeSource : std::uint8_t { Unknown, Modelled, Provisional, M
 
 struct AdaptiveTimeEstimate {
     // Both durations are finite and positive for any non-Unknown estimate.
-    double seconds = 0.0;
+    double seconds            = 0.0;
     double optimistic_seconds = 0.0; // denominator for the rate picker, not probe thinning
     AdaptiveTimeSource source = AdaptiveTimeSource::Unknown;
 };
@@ -161,8 +161,8 @@ namespace adaptive_detail {
 }
 
 [[nodiscard]] inline float hop_ratio(const HopCell& cell, float pooled, float block) {
-    const float hazard = (cell.failures + kCellPriorTrials * (block * pooled)) /
-                         (cell.trials + kCellPriorTrials);
+    const float hazard =
+        (cell.failures + kCellPriorTrials * (block * pooled)) / (cell.trials + kCellPriorTrials);
     return std::min(hazard, 1.0F) / pooled;
 }
 
@@ -246,12 +246,12 @@ struct TimeLine {
 // Fit at the requested context through the fresh drafting cells, unweighted: the width fit's
 // misfit dominates sampling error. Exclude the arm when judging a slow provisional sample.
 [[nodiscard]] inline std::optional<TimeLine> own_line(const TimeTable& table, double length,
-                                                     std::uint32_t exclude = 0) {
-    double sum_v = 0.0;
-    double sum_t = 0.0;
-    double sum_vv = 0.0;
-    double sum_vt = 0.0;
-    double cells = 0.0;
+                                                      std::uint32_t exclude = 0) {
+    double sum_v       = 0.0;
+    double sum_t       = 0.0;
+    double sum_vv      = 0.0;
+    double sum_vt      = 0.0;
+    double cells       = 0.0;
     const double slope = context_slope(table);
     for (std::uint32_t arm = 1; arm <= kAdaptiveMaxDraftTokens; ++arm) {
         const auto& cell = table[arm];
@@ -270,11 +270,10 @@ struct TimeLine {
 }
 
 [[nodiscard]] inline double modelled_seconds(const AdaptiveRoundTimeModel& model,
-                                             std::uint32_t rows, std::uint32_t arm,
-                                             double length) {
+                                             std::uint32_t rows, std::uint32_t arm, double length) {
     const auto& own = model.by_batch[rows - 1];
-    const double v = verify_tokens(arm);
-    double t = 0.0;
+    const double v  = verify_tokens(arm);
+    double t        = 0.0;
     if (const auto line = own_line(own, length)) {
         t = line->at(v);
     } else {
@@ -327,15 +326,15 @@ struct TimeLine {
     assert(arm <= kAdaptiveMaxDraftTokens);
     const auto extent = std::min(arm, cap);
     if (extent == 0) { return 1.0F; }
-    const auto& law = rates.by_law[static_cast<std::size_t>(state.law)];
+    const auto& law   = rates.by_law[static_cast<std::size_t>(state.law)];
     const float block = block_ratio(law, arm);
-    float e = 1.0F;
-    float survival = 1.0F;
+    float e           = 1.0F;
+    float survival    = 1.0F;
     float prior = 1.0F; // one expected failure at the pooled hazard, with inherited adjustment
     for (std::uint32_t hop = 0; hop < extent; ++hop) {
         const float pooled = pooled_hazard(law, hop);
-        const float theta = (state.hazard_failures[hop] + prior) /
-                            (state.hazard_exposure[hop] + 1.0F / pooled);
+        const float theta =
+            (state.hazard_failures[hop] + prior) / (state.hazard_exposure[hop] + 1.0F / pooled);
         const float ratio = hop_ratio(law.by_width[arm][hop], pooled, block);
         survival *= std::clamp(1.0F - theta * ratio, 0.0F, kMaxHopRate);
         e += survival;
@@ -348,8 +347,7 @@ struct TimeLine {
 // completed K0 (or root-only row) ages local evidence without adding a trial. Local exposure
 // is independent of settlement order: every row uses the same pre-update H/P. The global
 // pool still discounts per eligible row, so later observations carry more weight.
-inline void adaptive_observe_draft_round(AdaptiveHopRates& rates,
-                                         const AdaptiveDraftChoice& choice,
+inline void adaptive_observe_draft_round(AdaptiveHopRates& rates, const AdaptiveDraftChoice& choice,
                                          std::span<const AdaptiveDraftObservation> rows) {
     using namespace adaptive_detail;
     assert(choice.arm <= kAdaptiveMaxDraftTokens);
@@ -366,14 +364,13 @@ inline void adaptive_observe_draft_round(AdaptiveHopRates& rates,
 }
 
 [[nodiscard]] inline AdaptiveTimeEstimate adaptive_round_time(const AdaptiveRoundTimeModel& model,
-                                                             std::uint32_t rows,
-                                                             std::uint32_t arm,
-                                                             std::uint32_t length_tokens) {
+                                                              std::uint32_t rows, std::uint32_t arm,
+                                                              std::uint32_t length_tokens) {
     using namespace adaptive_detail;
     if (!valid_time_dimensions(rows, arm)) { return {}; }
     const double length = static_cast<double>(length_tokens);
-    const auto& table = model.by_batch[rows - 1];
-    const auto& cell = table[arm];
+    const auto& table   = model.by_batch[rows - 1];
+    const auto& cell    = table[arm];
     if (cell.weight >= kTimeFreshWeight) {
         const double seconds = seconds_at(cell, context_slope(table), length);
         if (!finite_positive(seconds)) { return {}; }
@@ -391,8 +388,8 @@ inline void adaptive_observe_draft_round(AdaptiveHopRates& rates,
     }
     const double t = modelled_seconds(model, rows, arm, length);
     if (!finite_positive(t)) { return {}; }
-    const double sigma = std::sqrt(model.residual_sq_sum / model.residual_weight);
-    const double optimism = std::max(1.0 - kTimeOptimismSigmas * sigma, kTimeOptimismFloor);
+    const double sigma      = std::sqrt(model.residual_sq_sum / model.residual_weight);
+    const double optimism   = std::max(1.0 - kTimeOptimismSigmas * sigma, kTimeOptimismFloor);
     const double optimistic = t * optimism;
     if (!finite_positive(optimistic)) { return {}; }
     return {t, optimistic, AdaptiveTimeSource::Modelled};
@@ -409,7 +406,7 @@ inline void adaptive_observe_round_time(AdaptiveRoundTimeModel& model, std::uint
         !finite_positive(seconds)) {
         return;
     }
-    const auto before = adaptive_round_time(model, rows, arm, length_tokens);
+    const auto before     = adaptive_round_time(model, rows, arm, length_tokens);
     const double measured = static_cast<double>(seconds);
     if (before.source == AdaptiveTimeSource::Modelled) {
         const double residual = measured / before.seconds - 1.0;
@@ -417,12 +414,12 @@ inline void adaptive_observe_round_time(AdaptiveRoundTimeModel& model, std::uint
         model.residual_weight = kTimeModelErrorDecay * model.residual_weight + 1.0;
     }
     const double length = static_cast<double>(length_tokens);
-    auto& table = model.by_batch[rows - 1];
+    auto& table         = model.by_batch[rows - 1];
     if (arm == 0) {
         if (const auto line = own_line(table, length)) {
             model.drafter_seconds_sum = kTimeModelErrorDecay * model.drafter_seconds_sum +
                                         line->at(verify_tokens(0)) - measured;
-            model.drafter_weight = kTimeModelErrorDecay * model.drafter_weight + 1.0;
+            model.drafter_weight      = kTimeModelErrorDecay * model.drafter_weight + 1.0;
         }
     }
     for (auto& cell : table) {
@@ -436,12 +433,12 @@ inline void adaptive_observe_round_time(AdaptiveRoundTimeModel& model, std::uint
     } else if (cell.weight < kTimeMeasuredWeight) {
         // One sample's worth of evidence: keep the faster sample after context adjustment.
         if (measured < seconds_at(cell, context_slope(table), length)) {
-            cell.mean_length = length;
+            cell.mean_length  = length;
             cell.mean_seconds = measured;
         }
         cell.weight = 2.0;
-        cell.sxx = 0.0;
-        cell.sxy = 0.0;
+        cell.sxx    = 0.0;
+        cell.sxy    = 0.0;
     } else {
         // Exponentially weighted Welford update on the discounted weight.
         cell.weight += 1.0;
@@ -467,16 +464,18 @@ adaptive_pick_draft(AdaptiveHopRates& rates, const AdaptiveRoundTimeModel& time,
     assert(!rows.empty() && rows.size() <= kMaximumConcurrency);
     std::uint32_t cap = 0;
     for (const auto& row : rows) { cap = std::max(cap, row.cap); }
-    const auto end = std::upper_bound(arms.begin(), arms.end(), cap);
-    arms = arms.first(static_cast<std::size_t>(end - arms.begin()));
+    const auto end   = std::upper_bound(arms.begin(), arms.end(), cap);
+    arms             = arms.first(static_cast<std::size_t>(end - arms.begin()));
     const auto count = static_cast<std::uint32_t>(rows.size());
     assert(trace.empty() || trace.size() > arms.back());
     std::array<AdaptiveTimeEstimate, kWidths> times{};
     std::array<double, kWidths> yields{};
     for (const auto arm : arms) {
-        if (arm >= kWidths) break; // The release compiler cannot infer this bound from the sorted span.
+        if (arm >= kWidths)
+            break; // The release compiler cannot infer this bound from the sorted span.
         times[arm] = adaptive_round_time(time, count, arm, length_tokens);
-        for (const auto& row : rows) yields[arm] += adaptive_expected_tokens(rates, *row.state, arm, row.cap);
+        for (const auto& row : rows)
+            yields[arm] += adaptive_expected_tokens(rates, *row.state, arm, row.cap);
         if (!trace.empty()) trace[arm] = {yields[arm], times[arm]};
     }
 
@@ -500,7 +499,7 @@ adaptive_pick_draft(AdaptiveHopRates& rates, const AdaptiveRoundTimeModel& time,
                 return tokens / times[arm].seconds;
             };
             const double drawn_rate = neutral_rate(drawn);
-            double best_rate = drawn_rate;
+            double best_rate        = drawn_rate;
             for (const auto arm : arms) {
                 if (arm != drawn && times[arm].source != AdaptiveTimeSource::Unknown) {
                     best_rate = std::max(best_rate, neutral_rate(arm));
@@ -528,11 +527,11 @@ adaptive_pick_draft(AdaptiveHopRates& rates, const AdaptiveRoundTimeModel& time,
         if (unknown(arm)) { return selected(arm); }
     }
     std::uint32_t best = 0;
-    double best_rate = -1.0;
+    double best_rate   = -1.0;
     for (const auto arm : arms) {
         const double rate = yields[arm] / times[arm].optimistic_seconds;
         if (rate > best_rate) { // sorted order keeps the smaller width on a tie
-            best = arm;
+            best      = arm;
             best_rate = rate;
         }
     }

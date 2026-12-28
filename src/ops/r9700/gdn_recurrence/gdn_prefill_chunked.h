@@ -27,7 +27,8 @@ inline constexpr std::int32_t kChunkedMaximumWidth = 0x7fffffff / (48 * 128);
 // Per chunk and value head: 20 FP16 16x16 tiles and four FP32 per-token scalars.
 inline constexpr std::size_t kPreparedRecordBytes = 20 * 16 * 16 * 2 + 4 * 64 * 4;
 
-[[nodiscard]] constexpr std::size_t prefill_workspace_bytes(std::int32_t width, std::int32_t value_heads) noexcept {
+[[nodiscard]] constexpr std::size_t prefill_workspace_bytes(std::int32_t width,
+                                                            std::int32_t value_heads) noexcept {
     if (width < kPreparedMinimumWidth) return 0;
     const auto chunks = static_cast<std::size_t>((width + 63) / 64);
     return chunks * 16 * (64 * 128 * sizeof(_Float16) + 64 * sizeof(float)) +

@@ -11,13 +11,14 @@ namespace ninfer::targets::qwen4 {
 // (weights, companion, n-gram table and resolved execution/layout options). This is
 // deliberately not a durable fingerprint; a disk reader needs a content fingerprint.
 struct alignas(8) ContinuationHeader {
-    static constexpr std::uint32_t kVersion = 1;
+    static constexpr std::uint32_t kVersion    = 1;
     static constexpr std::size_t kStorageBytes = 256;
-    std::uint64_t binding = 0;
-    std::uint32_t version = kVersion;
-    std::uint32_t frontier = 0;
-    std::uint32_t draft_pending = 0;
+    std::uint64_t binding                      = 0;
+    std::uint32_t version                      = kVersion;
+    std::uint32_t frontier                     = 0;
+    std::uint32_t draft_pending                = 0;
 };
+
 static_assert(sizeof(ContinuationHeader) <= ContinuationHeader::kStorageBytes);
 
 [[nodiscard]] std::uint64_t next_continuation_binding() noexcept;

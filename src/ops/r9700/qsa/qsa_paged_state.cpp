@@ -25,8 +25,10 @@ void check_core_spec(const Fp8KInt4VPagedKVSpec& core) {
         core.table_rows > kQsaMaximumBatch || core.logical_page_capacity == 0 ||
         core.logical_page_capacity > kQsaMaximumContext / kPagedKVPageSize ||
         core.page_group_count < core.logical_page_capacity ||
-        core.page_group_count > static_cast<unsigned>(core.table_rows) * core.logical_page_capacity) {
-        throw std::invalid_argument("QSA requires the two-head NVFP4 or TQ-K4-V3 G16 cache profile");
+        core.page_group_count >
+            static_cast<unsigned>(core.table_rows) * core.logical_page_capacity) {
+        throw std::invalid_argument(
+            "QSA requires the two-head NVFP4 or TQ-K4-V3 G16 cache profile");
     }
 }
 
@@ -47,7 +49,8 @@ Tensor check_sidecar(const PagedKVPool& pool, std::size_t plane, const PagedKVPl
 std::vector<PagedKVPlaneSpec> qsa_paged_plane_specs(const Fp8KInt4VPagedKVSpec& core) {
     check_core_spec(core);
     auto planes = fp8_k_int4_v_paged_kv_plane_specs(core);
-    planes.reserve(planes.size() + static_cast<std::size_t>(core.layer_count) * kIndexPlanes.size());
+    planes.reserve(planes.size() +
+                   static_cast<std::size_t>(core.layer_count) * kIndexPlanes.size());
     for (int layer = 0; layer < core.layer_count; ++layer) {
         planes.insert(planes.end(), kIndexPlanes.begin(), kIndexPlanes.end());
     }
@@ -55,23 +58,25 @@ std::vector<PagedKVPlaneSpec> qsa_paged_plane_specs(const Fp8KInt4VPagedKVSpec& 
 }
 
 QsaPagedLayer bind_qsa_paged_layer(const PagedKVPool& pool, const Fp8KInt4VPagedKVSpec& core,
-                                  int layer) {
+                                   int layer) {
     check_core_spec(core);
-    const auto layers = static_cast<std::size_t>(core.layer_count);
+    const auto layers     = static_cast<std::size_t>(core.layer_count);
     const auto core_count = layers * kv_planes_per_layer(core.format);
     if (pool.plane_count() != core_count + layers * kIndexPlanes.size() ||
         !pool.block_tables().is_contiguous() || pool.block_tables().ne[2] != 1 ||
         pool.block_tables().ne[3] != 1) {
         throw std::invalid_argument("QSA pool does not match its plane or block-table inventory");
     }
-    auto typed = fp8_k_int4_v_paged_kv_layer_subrange(pool, core, 0, layer, 0);
+    auto typed        = fp8_k_int4_v_paged_kv_layer_subrange(pool, core, 0, layer, 0);
     typed.block_table = {}; // a checked view of the pool, not any specific allocation
-    const auto base = core_count + static_cast<std::size_t>(layer) * kIndexPlanes.size();
-    const int pages = static_cast<int>(pool.page_group_count());
+    const auto base   = core_count + static_cast<std::size_t>(layer) * kIndexPlanes.size();
+    const int pages   = static_cast<int>(pool.page_group_count());
     return {pool, typed,
-            check_sidecar(pool, base, kIndexPlanes[0]).view({kQsaIndexHeadDim, kPagedKVPageSize, pages}),
+            check_sidecar(pool, base, kIndexPlanes[0])
+                .view({kQsaIndexHeadDim, kPagedKVPageSize, pages}),
             check_sidecar(pool, base + 1, kIndexPlanes[1]).view({kPagedKVPageSize, 3, pages}),
-            check_sidecar(pool, base + 2, kIndexPlanes[2]).view({kQsaIndexHeadDim, kQsaPageBlocks, pages})};
+            check_sidecar(pool, base + 2, kIndexPlanes[2])
+                .view({kQsaIndexHeadDim, kQsaPageBlocks, pages})};
 }
 
 } // namespace ninfer::ops

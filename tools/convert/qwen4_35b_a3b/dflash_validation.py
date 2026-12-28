@@ -194,7 +194,9 @@ def validate_payloads(
             part = reader.get(name)
             found_shape = tuple(part.shape)
             if found_shape != shape or part.dtype != torch.bfloat16:
-                raise ValidationError(f"{name}: expected BF16 {shape}, got {part.dtype} {found_shape}")
+                raise ValidationError(
+                    f"{name}: expected BF16 {shape}, got {part.dtype} {found_shape}"
+                )
             if not torch.isfinite(part).all():
                 raise ValidationError(f"{name}: nonfinite checkpoint values")
             parts.append(part)

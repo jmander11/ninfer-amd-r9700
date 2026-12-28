@@ -563,7 +563,8 @@ void append_turn_closure_frontiers(EncodedChat& encoded, const Tokenizer& tokeni
             while (bytes < offset && token < encoded.input_ids.size()) {
                 bytes += tokenizer.decode_token_bytes(encoded.input_ids[token++]).size();
             }
-            if (bytes != offset || token == 0 || encoded.input_ids[token - 1] != kQwen4ThinkOpenId) {
+            if (bytes != offset || token == 0 ||
+                encoded.input_ids[token - 1] != kQwen4ThinkOpenId) {
                 throw std::logic_error("Qwen4 turn closure does not follow <think>");
             }
             if (token > std::numeric_limits<std::uint32_t>::max()) {

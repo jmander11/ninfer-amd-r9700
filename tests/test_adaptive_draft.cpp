@@ -19,7 +19,7 @@ using rt::AdaptiveTimingSample;
 using rt::AdaptiveWalk;
 
 constexpr std::uint32_t kLength = 512;
-int failures = 0;
+int failures                    = 0;
 
 void expect(bool condition, std::string_view message) {
     if (condition) { return; }
@@ -83,13 +83,13 @@ void test_cold_bootstrap_then_rate_argmax() {
            "two bracket samples model the other widths including K0");
     // Independent closed form with no acceptance evidence: sum_{j=0}^K 0.65^j.
     std::uint32_t best = 0;
-    double best_rate = 0.0;
+    double best_rate   = 0.0;
     for (const auto arm : arms) {
-        const double rate = (1.0 - std::pow(0.65, static_cast<double>(arm) + 1.0)) /
-                            (0.35 * seconds[arm]);
+        const double rate =
+            (1.0 - std::pow(0.65, static_cast<double>(arm) + 1.0)) / (0.35 * seconds[arm]);
         if (rate > best_rate) {
             best_rate = rate;
-            best = arm;
+            best      = arm;
         }
     }
     for (int i = 0; i < 64; ++i) {
@@ -99,7 +99,7 @@ void test_cold_bootstrap_then_rate_argmax() {
     }
     // No incumbent penalty: a 0.3 ms shift flips this near tie once the timing tracks it.
     // Use another batch size for a distinct set of measured widths.
-    rt::AdaptiveDraftRow pair[] = {{&request, 3}, {&request, 3}};
+    rt::AdaptiveDraftRow pair[]             = {{&request, 3}, {&request, 3}};
     constexpr std::uint32_t near_tie_arms[] = {0, 2, 3};
     plant_time(time, 0, 0.009F, 2);
     plant_time(time, 2, 0.009F, 2);
@@ -283,7 +283,7 @@ void test_local_hazard_prediction() {
     observe(pool, request, 5, 2, 2, AdaptiveRoundRole::PoolProbe);
     const double theta0 = 1.0 / (1.0 + 1.0 / 0.35);
     const double theta1 = (1.0 + 0.5 * (theta0 / 0.35 - 1.0)) / (1.0 + 1.0 / 0.35);
-    const double local = 1.0 + (1.0 - theta0) + (1.0 - theta0) * (1.0 - theta1);
+    const double local  = 1.0 + (1.0 - theta0) + (1.0 - theta0) * (1.0 - theta1);
     expect_near(rt::adaptive_expected_tokens(pool, request, 5, 2), local, 1e-6,
                 "a completed short proposal still trains the request with inherited priors");
     expect(request.hazard_exposure[2] == 0.0F, "all accepted is not a rejection after the extent");
@@ -345,16 +345,16 @@ void test_settlement_order_affects_only_the_pool() {
     observe(success_first, seed, 1, 1, 0, AdaptiveRoundRole::PoolProbe);
     auto failure_first = success_first;
     const rt::AdaptiveDraftState neutral{.law = AdaptiveDraftLaw::PLess};
-    auto success = neutral;
-    auto failure = neutral;
+    auto success          = neutral;
+    auto failure          = neutral;
     auto reversed_success = neutral;
     auto reversed_failure = neutral;
     // A neutral prediction is 1 + (1 - H), before any rows settle. The one seed failure gives P.
     const double hazard = 2.0 - rt::adaptive_expected_tokens(success_first, neutral, 1, 1);
     const double pooled = (1.0 + 16.0 * 0.35) / 17.0;
     const rt::AdaptiveDraftChoice probe{.arm = 1, .role = AdaptiveRoundRole::PoolProbe};
-    const rt::AdaptiveDraftObservation forward[] = {
-        {&success, 1, 1, AdaptiveWalk::Complete}, {&failure, 1, 0, AdaptiveWalk::Complete}};
+    const rt::AdaptiveDraftObservation forward[] = {{&success, 1, 1, AdaptiveWalk::Complete},
+                                                    {&failure, 1, 0, AdaptiveWalk::Complete}};
     const rt::AdaptiveDraftObservation reverse[] = {
         {&reversed_failure, 1, 0, AdaptiveWalk::Complete},
         {&reversed_success, 1, 1, AdaptiveWalk::Complete}};
@@ -385,20 +385,20 @@ void test_probe_draw_is_content_neutral() {
     for (int i = 0; i < 200; ++i) { observe(pool, poor, 1, 1, 0, AdaptiveRoundRole::Selected); }
     const rt::AdaptiveDraftState fresh{.law = AdaptiveDraftLaw::PLess};
     const rt::AdaptiveDraftRow fresh_rows[] = {{&fresh, 1}};
-    const rt::AdaptiveDraftRow poor_rows[] = {{&poor, 1}};
-    const double cutoff = 0.75 / rt::adaptive_round_time(time, 1, 0, kLength).seconds;
+    const rt::AdaptiveDraftRow poor_rows[]  = {{&poor, 1}};
+    const double cutoff  = 0.75 / rt::adaptive_round_time(time, 1, 0, kLength).seconds;
     const double seconds = rt::adaptive_round_time(time, 1, 1, kLength).seconds;
     expect(rt::adaptive_expected_tokens(pool, fresh, 1, 1) / seconds > cutoff &&
                rt::adaptive_expected_tokens(pool, poor, 1, 1) / seconds < cutoff,
            "with a cold law pool, the local K1 rates straddle the thinning cutoff");
     auto poor_pool = pool;
-    bool paired = true;
-    int fresh_k1 = 0;
+    bool paired    = true;
+    int fresh_k1   = 0;
     for (int i = 0; i < 4096; ++i) {
         const auto a = rt::adaptive_pick_draft(pool, time, arms, fresh_rows, kLength);
         const auto b = rt::adaptive_pick_draft(poor_pool, time, arms, poor_rows, kLength);
-        paired = paired && a.role == b.role &&
-                 (a.role != AdaptiveRoundRole::PoolProbe || a.arm == b.arm);
+        paired       = paired && a.role == b.role &&
+                       (a.role != AdaptiveRoundRole::PoolProbe || a.arm == b.arm);
         if (a.role == AdaptiveRoundRole::PoolProbe && a.arm == 1) { ++fresh_k1; }
     }
     expect(fresh_k1 > 0 && paired, "probe draws and thinning ignore request-local evidence");
@@ -418,8 +418,8 @@ void test_probe_draw_is_law_conditioned() {
     const rt::AdaptiveDraftRow p_less_rows[] = {{&fresh, 2}};
     const rt::AdaptiveDraftRow greedy_rows[] = {{&greedy, 2}};
     const rt::AdaptiveDraftRow capped_rows[] = {{&greedy, 1}};
-    auto greedy_pool = pool;
-    auto capped_pool = pool;
+    auto greedy_pool                         = pool;
+    auto capped_pool                         = pool;
     std::array<std::uint32_t, 3> p_less_draws{}, greedy_draws{}, capped_draws{};
     const auto tally = [](const auto& choice, auto& draws) {
         if (choice.role == AdaptiveRoundRole::PoolProbe) { ++draws[choice.arm]; }

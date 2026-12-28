@@ -53,13 +53,13 @@ static_assert(sizeof(FoldAccess) <= 4096U, "replay fold arguments must fit the k
 // precede projection; the large recurrent state stays untouched until the record consumer.
 template <int ValueHeads, int ConvChannels>
 __device__ __forceinline__ void prepare_layer(fold::LayerArgs args, fold::Planes staged,
-                                             fold::Qwen4DeferredArgs checked = {}) {
+                                              fold::Qwen4DeferredArgs checked = {}) {
     constexpr int blocks_per_row = ConvChannels / fold::kStateDim;
-    constexpr int group = ValueHeads / fold::kQkHeads;
-    const int batch = static_cast<int>(blockIdx.x) / blocks_per_row;
-    const int head = static_cast<int>(blockIdx.x) % blocks_per_row;
-    const int tid = static_cast<int>(threadIdx.x);
-    const auto source = args.rows[batch];
+    constexpr int group          = ValueHeads / fold::kQkHeads;
+    const int batch              = static_cast<int>(blockIdx.x) / blocks_per_row;
+    const int head               = static_cast<int>(blockIdx.x) % blocks_per_row;
+    const int tid                = static_cast<int>(threadIdx.x);
+    const auto source            = args.rows[batch];
     if constexpr (ValueHeads == 32) {
         if (!fold::validate_qwen4_row(args, checked, source, batch, head == 0 && tid == 0)) return;
         args.planes.width = source.writer_width;
@@ -70,7 +70,8 @@ __device__ __forceinline__ void prepare_layer(fold::LayerArgs args, fold::Planes
         .record_row = source.record_row, .slot = source.slot, .columns = source.columns};
     // publish_conv_history maps (value_head,state_tile) to this channel block.
     fold::publish_conv_history<ConvChannels>(args.planes, args.layer, row, args.conv_layer,
-                                            head / fold::kStateTiles, head % fold::kStateTiles, tid);
+                                             head / fold::kStateTiles, head % fold::kStateTiles,
+                                             tid);
     if (head >= ValueHeads) return;
     for (int token = 0; token < source.columns; ++token) {
         const auto input     = fold::record_column(args.planes, args.layer, row, token);
@@ -90,13 +91,13 @@ __device__ __forceinline__ void prepare_layer(fold::LayerArgs args, fold::Planes
 }
 
 __global__ __launch_bounds__(128) void replay_prepare_layer_kernel(fold::LayerArgs args,
-                                                                  fold::Planes staged) {
+                                                                   fold::Planes staged) {
     prepare_layer<48, 10240>(args, staged);
 }
 
 __global__ __launch_bounds__(128) void qwen4_prepare_layer_kernel(fold::LayerArgs args,
-                                                                 fold::Planes staged,
-                                                                 fold::Qwen4DeferredArgs checked) {
+                                                                  fold::Planes staged,
+                                                                  fold::Qwen4DeferredArgs checked) {
     prepare_layer<32, 8192>(args, staged, checked);
 }
 
@@ -129,21 +130,23 @@ __global__ __launch_bounds__(kWaveSize* kWavesPerBlock,
 }
 
 // One layer's deferred fold (ops::gdn_replay_fold_layer): one 128-thread item per CTA.
-__global__ __launch_bounds__(fold::kItemThreads) void replay_fold_layer_kernel(fold::LayerArgs args) {
+__global__
+__launch_bounds__(fold::kItemThreads) void replay_fold_layer_kernel(fold::LayerArgs args) {
     __shared__ float key[1][kStateDim];
     __shared__ float reduction[1][kStateDim];
     fold::fold_layer_cta<fold::kItemThreads>(r9700::persistent::LaunchCta{}, args, blockIdx.x, key,
-                                           reduction);
+                                             reduction);
 }
 
 __global__ __launch_bounds__(fold::kItemThreads) void qwen4_fold_layer_kernel(
     fold::LayerArgs args, fold::Qwen4DeferredArgs checked) {
-    constexpr int heads = FoldGeometry30x32::kValueHeads;
+    constexpr int heads         = FoldGeometry30x32::kValueHeads;
     constexpr auto ctas_per_row = fold::layer_ctas_per_row<heads>(fold::kItemThreads);
-    const auto batch = blockIdx.x / ctas_per_row;
-    const auto source = args.rows[batch];
+    const auto batch            = blockIdx.x / ctas_per_row;
+    const auto source           = args.rows[batch];
     if (!fold::validate_qwen4_row(args, checked, source, static_cast<int>(batch),
-                                  blockIdx.x % ctas_per_row == 0 && threadIdx.x == 0)) return;
+                                  blockIdx.x % ctas_per_row == 0 && threadIdx.x == 0))
+        return;
     args.planes.width = source.writer_width;
     __shared__ float key[1][kStateDim];
     __shared__ float reduction[1][kStateDim];
@@ -202,8 +205,8 @@ void launch_replay_fold_layer(const fold::LayerArgs& args, const fold::Qwen4Defe
     const auto batch = static_cast<unsigned>(args.batch);
     if (checked.status != nullptr) {
         constexpr auto ctas = fold::layer_ctas_per_row<32>(fold::kItemThreads);
-        hipLaunchKernelGGL(qwen4_fold_layer_kernel, dim3(batch * ctas), dim3(fold::kItemThreads),
-                           0, stream, args, checked);
+        hipLaunchKernelGGL(qwen4_fold_layer_kernel, dim3(batch * ctas), dim3(fold::kItemThreads), 0,
+                           stream, args, checked);
     } else {
         constexpr auto ctas = fold::layer_ctas_per_row(fold::kItemThreads);
         hipLaunchKernelGGL(replay_fold_layer_kernel, dim3(batch * ctas), dim3(fold::kItemThreads),

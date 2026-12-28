@@ -30,25 +30,25 @@ public:
         {
             std::lock_guard lock(mutex_);
             offset_ = offset;
-            bytes_ = bytes;
-            state_ = State::Pending;
+            bytes_  = bytes;
+            state_  = State::Pending;
         }
         ready_.notify_all();
     }
 
-    void run(std::stop_token stop, const artifact::Reader::DirectFile& file,
-             std::size_t prefix) {
+    void run(std::stop_token stop, const artifact::Reader::DirectFile& file, std::size_t prefix) {
         std::unique_lock lock(mutex_);
         while (ready_.wait(lock, stop, [&] { return state_ == State::Pending; })) {
             if (stop.stop_requested()) { return; }
             const auto offset = offset_;
-            const auto bytes = bytes_;
+            const auto bytes  = bytes_;
             lock.unlock();
             std::exception_ptr error;
             try {
                 const auto request = bytes + (prefix == 0 ? 0 : kAlignment);
                 for (std::size_t read = 0; read < prefix + bytes;) {
-                    const auto n = file.read_direct(offset + read, {data_.get() + read, request - read});
+                    const auto n =
+                        file.read_direct(offset + read, {data_.get() + read, request - read});
                     read += n;
                     if (read >= prefix + bytes) { break; } // Suffix padding may be absent at EOF.
                     if (n == 0 || n % kAlignment != 0) {
@@ -76,9 +76,9 @@ private:
     std::unique_ptr<std::byte, decltype(&std::free)> data_;
     std::mutex mutex_;
     std::condition_variable_any ready_;
-    State state_ = State::Idle;
+    State state_          = State::Idle;
     std::uint64_t offset_ = 0;
-    std::size_t bytes_ = 0;
+    std::size_t bytes_    = 0;
     std::exception_ptr error_;
 };
 
@@ -94,13 +94,13 @@ ExpertRecordSource::ExpertRecordSource(const ExpertRecordRange& range) : range_(
 }
 
 void ExpertRecordSource::stream(const Sink& sink) const {
-    const std::size_t count = record_count();
-    const std::size_t chunks = (count + kExpertRecordsPerRead - 1) / kExpertRecordsPerRead;
-    const std::size_t slot_count = std::min(kReadSlots, chunks);
-    const std::size_t prefix = range_.absolute_offset % kAlignment;
+    const std::size_t count          = record_count();
+    const std::size_t chunks         = (count + kExpertRecordsPerRead - 1) / kExpertRecordsPerRead;
+    const std::size_t slot_count     = std::min(kReadSlots, chunks);
+    const std::size_t prefix         = range_.absolute_offset % kAlignment;
     const std::uint64_t aligned_base = range_.absolute_offset - prefix;
-    const std::size_t buffer_bytes = std::min(count, kExpertRecordsPerRead) * kExpertRecordBytes +
-                                     (prefix == 0 ? 0 : kAlignment);
+    const std::size_t buffer_bytes   = std::min(count, kExpertRecordsPerRead) * kExpertRecordBytes +
+                                       (prefix == 0 ? 0 : kAlignment);
     std::array<std::unique_ptr<ReadSlot>, kReadSlots> slots;
     // Join before destroying slots, including when a read or the sink throws.
     std::array<std::jthread, kReadSlots> workers;
@@ -110,10 +110,9 @@ void ExpertRecordSource::stream(const Sink& sink) const {
                     std::min(count - first, kExpertRecordsPerRead) * kExpertRecordBytes);
     };
     for (std::size_t i = 0; i < slot_count; ++i) {
-        slots[i] = std::make_unique<ReadSlot>(buffer_bytes);
-        workers[i] = std::jthread([&, i](std::stop_token stop) {
-            slots[i]->run(stop, range_.file, prefix);
-        });
+        slots[i]   = std::make_unique<ReadSlot>(buffer_bytes);
+        workers[i] = std::jthread(
+            [&, i](std::stop_token stop) { slots[i]->run(stop, range_.file, prefix); });
         submit(*slots[i], i);
     }
     for (std::size_t chunk = 0; chunk < chunks; ++chunk) {

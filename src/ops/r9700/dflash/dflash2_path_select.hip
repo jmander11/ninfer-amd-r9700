@@ -22,8 +22,8 @@ void dflash2_column_topk_launch(const Tensor& logits, float* cand_val, int* cand
     HIP_CHECK(hipGetLastError());
 }
 
-void qwen4_dflash2_column_topk_launch(const Tensor& logits, unsigned* partial,
-                                     float* cand_val, int* cand_idx, hipStream_t stream) {
+void qwen4_dflash2_column_topk_launch(const Tensor& logits, unsigned* partial, float* cand_val,
+                                      int* cand_idx, hipStream_t stream) {
     const int columns = logits.ne[1] * logits.ne[2];
     qwen4_topk_split<<<dim3(kQwen4TopkSplits, columns), kQwen4TopkThreads, 0, stream>>>(
         static_cast<const std::uint16_t*>(logits.data), partial);

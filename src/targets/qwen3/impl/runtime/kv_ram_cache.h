@@ -205,25 +205,29 @@ struct RamCaptureResult {
 // input identity, claims and fences. Only ordinary retained entries can
 // lend this view to the disk spill worker.
 struct ExactRamImage {
-    PrefixReusePath path = PrefixReusePath::FullReset;
+    PrefixReusePath path   = PrefixReusePath::FullReset;
     std::uint32_t frontier = 0;
-    std::uint64_t hash = 0;
+    std::uint64_t hash     = 0;
 };
+
 struct ExactRamRecord {
     std::array<ExactRamImage, 3> images{}; // current, rewrite, occupy rollback
-    std::size_t page_bytes = 0;
-    std::size_t image_bytes = 0;
-    std::size_t page_offset = 0;
+    std::size_t page_bytes      = 0;
+    std::size_t image_bytes     = 0;
+    std::size_t page_offset     = 0;
     std::size_t live_tail_bytes = 0; // opaque request state, absent from retained prefixes
 
     [[nodiscard]] static std::size_t packed_bytes(std::size_t ledger_tokens, std::size_t page_bytes,
-                                                 std::size_t images_bytes, std::size_t live_tail_bytes);
+                                                  std::size_t images_bytes,
+                                                  std::size_t live_tail_bytes);
+
     [[nodiscard]] std::size_t image_count(std::size_t end = 3) const noexcept {
         std::size_t count = 0;
         for (std::size_t i = 0; i < end; ++i) count += images[i].frontier != 0;
         return count;
     }
 };
+
 struct ExactRamView {
     const ExactRamRecord& record;
     std::span<const TokenId> ledger;
@@ -283,16 +287,17 @@ public:
                       std::size_t recurrent_bytes, std::size_t hidden_bytes,
                       std::size_t cyclic_bytes, std::size_t checkpoint_count);
     [[nodiscard]] RamCaptureResult capture(const RamCaptureSource& source);
-    [[nodiscard]] std::optional<ExactRamMatch> plan_exact(std::span<const TokenId> prompt,
-        std::span<const std::uint64_t> hashes,
-        const std::function<bool(std::span<const std::byte>, std::uint32_t frontier)>& ready,
-        std::optional<std::uint32_t> system = {}) const;
-    [[nodiscard]] RamCaptureResult capture_exact(bool system, std::span<const TokenId> ledger,
-        ExactRamRecord, hipStream_t stream, std::span<const std::uint64_t> keep,
-        const std::function<void(std::span<std::byte> pages, std::span<std::byte> images,
-                                 std::span<std::byte> live_tail)>& enqueue,
-        std::uint64_t live_owner = 0, bool defer_ordinary_eviction = false,
-        bool allow_system_eviction = true);
+    [[nodiscard]] std::optional<ExactRamMatch>
+    plan_exact(std::span<const TokenId> prompt, std::span<const std::uint64_t> hashes,
+               const std::function<bool(std::span<const std::byte>, std::uint32_t frontier)>& ready,
+               std::optional<std::uint32_t> system = {}) const;
+    [[nodiscard]] RamCaptureResult
+    capture_exact(bool system, std::span<const TokenId> ledger, ExactRamRecord, hipStream_t stream,
+                  std::span<const std::uint64_t> keep,
+                  const std::function<void(std::span<std::byte> pages, std::span<std::byte> images,
+                                           std::span<std::byte> live_tail)>& enqueue,
+                  std::uint64_t live_owner = 0, bool defer_ordinary_eviction = false,
+                  bool allow_system_eviction = true);
     void restore_exact(std::uint64_t id, hipStream_t stream,
                        const std::function<void(const ExactRamView&)>& enqueue);
     [[nodiscard]] bool is_system_prompt(std::uint64_t entry_id) const;

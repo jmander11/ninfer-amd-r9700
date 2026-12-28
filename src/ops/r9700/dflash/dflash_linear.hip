@@ -13,8 +13,8 @@
 namespace ninfer::ops {
 namespace {
 
-using Bf16x8 = short __attribute__((ext_vector_type(8)));
-using F32x8 = float __attribute__((ext_vector_type(8)));
+using Bf16x8         = short __attribute__((ext_vector_type(8)));
+using F32x8          = float __attribute__((ext_vector_type(8)));
 constexpr int kWaves = 4;
 constexpr int kTileN = kWaves * 16;
 constexpr int kTileT = 16;
@@ -27,36 +27,36 @@ __global__ __launch_bounds__(32 * kWaves) void dflash_linear_kernel(
     const short* __restrict__ x, const std::uint8_t* __restrict__ codes,
     const std::uint8_t* __restrict__ scales, hip_bfloat16* __restrict__ out,
     hip_bfloat16* __restrict__ value, int n, int k, int columns, float divisor) {
-    const int tid = static_cast<int>(threadIdx.x);
-    const int row = static_cast<int>(blockIdx.x) * kTileN + (tid / 32) * 16 + tid % 16;
-    const int weight_row = row + (KvOnly ? 2048 : 0);
-    const int half = (tid % 32) / 16;
+    const int tid         = static_cast<int>(threadIdx.x);
+    const int row         = static_cast<int>(blockIdx.x) * kTileN + (tid / 32) * 16 + tid % 16;
+    const int weight_row  = row + (KvOnly ? 2048 : 0);
+    const int half        = (tid % 32) / 16;
     const int column_base = static_cast<int>(blockIdx.y) * kTileT;
-    const int column = column_base + tid % 16;
+    const int column      = column_base + tid % 16;
     const auto* row_codes = reinterpret_cast<const std::uint32_t*>(codes + weight_row * (k / 2));
-    const auto* row_scale = scales + (weight_row / 128) * (k / 64) * 512 +
-                            (weight_row % 32) * 16 + ((weight_row % 128) / 32) * 4;
+    const auto* row_scale = scales + (weight_row / 128) * (k / 64) * 512 + (weight_row % 32) * 16 +
+                            ((weight_row % 128) / 32) * 4;
     F32x8 acc{};
     for (int g = 0; g < k / 16; ++g) {
         const std::uint32_t packed = row_codes[g * 2 + half];
-        const auto s = row_scale[(g / 4) * 512 + g % 4];
-        const float scale = __builtin_amdgcn_cvt_f32_fp8(s, 0) * 0.5F;
+        const auto s               = row_scale[(g / 4) * 512 + g % 4];
+        const float scale          = __builtin_amdgcn_cvt_f32_fp8(s, 0) * 0.5F;
         Bf16x8 weights;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const unsigned code = (packed >> (4 * i)) & 15U;
+            const unsigned code      = (packed >> (4 * i)) & 15U;
             const unsigned magnitude = (0xc8643210U >> (4 * (code & 7U))) & 15U;
-            const float decoded = scale * static_cast<float>(magnitude);
+            const float decoded      = scale * static_cast<float>(magnitude);
             weights[i] = static_cast<short>((__float_as_uint(decoded) >> 16) ^ ((code & 8U) << 12));
         }
-        const auto input = column < columns
-                               ? *reinterpret_cast<const Bf16x8*>(x + column * k + g * 16 + half * 8)
-                               : Bf16x8{};
+        const auto input =
+            column < columns ? *reinterpret_cast<const Bf16x8*>(x + column * k + g * 16 + half * 8)
+                             : Bf16x8{};
         acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(input, weights, acc);
     }
     auto* destination = out;
-    int stride = n;
-    int output_row = row;
+    int stride        = n;
+    int output_row    = row;
     if constexpr (KvOnly) {
         stride = 256;
         if (row >= 256) destination = value;
@@ -71,7 +71,10 @@ __global__ __launch_bounds__(32 * kWaves) void dflash_linear_kernel(
 
 // E2M1 magnitude times an E4M3FN group scale is exactly representable in BF16.
 // Store the two BF16 byte planes separately for v_perm, not expanded weights.
-struct DecodeTable { uint4 levels[128]; };
+struct DecodeTable {
+    uint4 levels[128];
+};
+
 consteval DecodeTable make_table() {
     DecodeTable table{};
     constexpr float magnitude[]{0, .5F, 1, 1.5F, 2, 3, 4, 6};
@@ -80,7 +83,7 @@ consteval DecodeTable make_table() {
         const float scale = e ? (8 + m) * (1U << e) * 0x1p-10F : m * 0x1p-9F;
         unsigned bytes[4]{};
         for (unsigned i = 0; i < 8; ++i) {
-            const unsigned bits = std::bit_cast<unsigned>(scale * magnitude[i]) >> 16;
+            const unsigned bits  = std::bit_cast<unsigned>(scale * magnitude[i]) >> 16;
             const unsigned shift = 8 * (i % 4);
             bytes[i / 4] |= (bits & 255U) << shift;
             bytes[2 + i / 4] |= (bits >> 8) << shift;
@@ -90,6 +93,7 @@ consteval DecodeTable make_table() {
     table.levels[127] = {0xc0c0c0c0U, 0xc0c0c0c0U, 0x7f7f7f7fU, 0x7f7f7f7fU};
     return table;
 }
+
 __device__ const DecodeTable kDecodeTable = make_table();
 
 template <bool EvenOdd>
@@ -97,34 +101,37 @@ __device__ __forceinline__ Bf16x8 decode_e2m1(unsigned packed, unsigned scale, c
     const uint4 table = lut[scale & 127U];
     const unsigned a = packed & 0x07070707U, b = (packed >> 4) & 0x07070707U;
     const unsigned sign = (scale & 128U) ? 0x80808080U : 0U;
-    const unsigned al = __builtin_amdgcn_perm(table.y, table.x, a);
-    const unsigned bl = __builtin_amdgcn_perm(table.y, table.x, b);
-    const unsigned ah = __builtin_amdgcn_perm(table.w, table.z, a) ^ ((packed << 4) & 0x80808080U) ^ sign;
+    const unsigned al   = __builtin_amdgcn_perm(table.y, table.x, a);
+    const unsigned bl   = __builtin_amdgcn_perm(table.y, table.x, b);
+    const unsigned ah =
+        __builtin_amdgcn_perm(table.w, table.z, a) ^ ((packed << 4) & 0x80808080U) ^ sign;
     const unsigned bh = __builtin_amdgcn_perm(table.w, table.z, b) ^ (packed & 0x80808080U) ^ sign;
-    using U32x4 = unsigned __attribute__((ext_vector_type(4)));
+    using U32x4       = unsigned __attribute__((ext_vector_type(4)));
     if constexpr (EvenOdd) {
-        return __builtin_bit_cast(Bf16x8, (U32x4{
-            __builtin_amdgcn_perm(ah, al, 0x05010400U), __builtin_amdgcn_perm(ah, al, 0x07030602U),
-            __builtin_amdgcn_perm(bh, bl, 0x05010400U), __builtin_amdgcn_perm(bh, bl, 0x07030602U)}));
+        return __builtin_bit_cast(Bf16x8, (U32x4{__builtin_amdgcn_perm(ah, al, 0x05010400U),
+                                                 __builtin_amdgcn_perm(ah, al, 0x07030602U),
+                                                 __builtin_amdgcn_perm(bh, bl, 0x05010400U),
+                                                 __builtin_amdgcn_perm(bh, bl, 0x07030602U)}));
     }
     const unsigned hi0 = __builtin_amdgcn_perm(bh, ah, 0x05010400U);
     const unsigned lo0 = __builtin_amdgcn_perm(bl, al, 0x05010400U);
     const unsigned hi1 = __builtin_amdgcn_perm(bh, ah, 0x07030602U);
     const unsigned lo1 = __builtin_amdgcn_perm(bl, al, 0x07030602U);
-    return __builtin_bit_cast(Bf16x8, (U32x4{
-        __builtin_amdgcn_perm(hi0, lo0, 0x05010400U), __builtin_amdgcn_perm(hi0, lo0, 0x07030602U),
-        __builtin_amdgcn_perm(hi1, lo1, 0x05010400U), __builtin_amdgcn_perm(hi1, lo1, 0x07030602U)}));
+    return __builtin_bit_cast(Bf16x8, (U32x4{__builtin_amdgcn_perm(hi0, lo0, 0x05010400U),
+                                             __builtin_amdgcn_perm(hi0, lo0, 0x07030602U),
+                                             __builtin_amdgcn_perm(hi1, lo1, 0x05010400U),
+                                             __builtin_amdgcn_perm(hi1, lo1, 0x07030602U)}));
 }
 
 // Materialize the coalesced BF16 A-fragment layout for gate/up B12xW8.
 // Within each half-fragment use the same even/odd order as the E2M1 decoder.
 __global__ __launch_bounds__(256) void pack_gate_up_activation(const uint4* x, uint4* out) {
     constexpr int K = 2048, Tiles = 6;
-    const int tid = static_cast<int>(threadIdx.x);
+    const int tid  = static_cast<int>(threadIdx.x);
     const int tile = static_cast<int>(blockIdx.x), chunk = static_cast<int>(blockIdx.y);
     const int col = tid / 16, segment = chunk * 16 + tid % 16;
-    const auto a = x[(tile * 16 + col) * (K / 8) + segment];
-    const int lane = col + 16 * (segment % 2);
+    const auto a                                  = x[(tile * 16 + col) * (K / 8) + segment];
+    const int lane                                = col + 16 * (segment % 2);
     out[(segment / 2 * Tiles + tile) * 32 + lane] = {
         __builtin_amdgcn_perm(a.y, a.x, 0x05040100U), __builtin_amdgcn_perm(a.w, a.z, 0x05040100U),
         __builtin_amdgcn_perm(a.y, a.x, 0x07060302U), __builtin_amdgcn_perm(a.w, a.z, 0x07060302U)};
@@ -135,24 +142,24 @@ __global__ __launch_bounds__(256) void pack_gate_up_activation(const uint4* x, u
 template <int Tiles, int Rows, bool Full>
 __global__ __launch_bounds__(32 * Rows) void dflash_gate_up_kernel(
     const short* __restrict__ x, const std::uint8_t* __restrict__ codes,
-    const std::uint8_t* __restrict__ scales, hip_bfloat16* __restrict__ out,
-    int columns, float reciprocal) {
+    const std::uint8_t* __restrict__ scales, hip_bfloat16* __restrict__ out, int columns,
+    float reciprocal) {
     constexpr int K = 2048, N = 12288;
     const int tid = static_cast<int>(threadIdx.x), lane = tid % 32;
-    const int tile_row = tid / 32;
-    const int row = static_cast<int>(blockIdx.x) * (16 * Rows) + tile_row * 16 + lane % 16;
-    const int half = lane / 16;
-    const auto* row_codes = reinterpret_cast<const uint4*>(codes + row * (K / 2)) + half;
-    const auto* row_scales = reinterpret_cast<const unsigned*>(scales + (row / 128) * (K / 64) * 512 +
-                                                              (row % 32) * 16 + ((row / 32) % 4) * 4);
+    const int tile_row     = tid / 32;
+    const int row          = static_cast<int>(blockIdx.x) * (16 * Rows) + tile_row * 16 + lane % 16;
+    const int half         = lane / 16;
+    const auto* row_codes  = reinterpret_cast<const uint4*>(codes + row * (K / 2)) + half;
+    const auto* row_scales = reinterpret_cast<const unsigned*>(
+        scales + (row / 128) * (K / 64) * 512 + (row % 32) * 16 + ((row / 32) % 4) * 4);
     __shared__ uint4 lut[128];
     for (int i = tid; i < 128; i += 32 * Rows) lut[i] = kDecodeTable.levels[i];
     __syncthreads();
     F32x8 acc[Tiles]{};
 #pragma unroll 2
     for (int block = 0; block < K / 64; ++block) {
-        const uint4 raw = row_codes[block * 2];
-        const unsigned s = row_scales[block * 128];
+        const uint4 raw        = row_codes[block * 2];
+        const unsigned s       = row_scales[block * 128];
         const unsigned cross02 = __shfl_xor(half ? raw.x : raw.y, 16, 32);
         const unsigned cross13 = __shfl_xor(half ? raw.z : raw.w, 16, 32);
         const unsigned packed[4]{half ? cross02 : raw.x, half ? cross13 : raw.z,
@@ -165,10 +172,13 @@ __global__ __launch_bounds__(32 * Rows) void dflash_gate_up_kernel(
                 const int column = t * 16 + lane % 16;
                 Bf16x8 a;
                 if constexpr (Full) {
-                    a = reinterpret_cast<const Bf16x8*>(x)[((block * 4 + group) * Tiles + t) * 32 + lane];
+                    a = reinterpret_cast<const Bf16x8*>(
+                        x)[((block * 4 + group) * Tiles + t) * 32 + lane];
                 } else {
-                    a = (t < Tiles - 1 || column < columns) ? *reinterpret_cast<const Bf16x8*>(
-                        x + column * K + block * 64 + group * 16 + half * 8) : Bf16x8{};
+                    a = (t < Tiles - 1 || column < columns)
+                            ? *reinterpret_cast<const Bf16x8*>(x + column * K + block * 64 +
+                                                               group * 16 + half * 8)
+                            : Bf16x8{};
                 }
                 acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, w, acc[t]);
             }
@@ -194,11 +204,11 @@ void require_weight(const Weight& w) {
     if (!registered(w.n, w.k)) throw std::invalid_argument("DFlash linear: unsupported matrix");
     const auto elements = static_cast<std::size_t>(w.n) * w.k;
     if (w.qtype != QType::NVFP4 || w.layout != QuantLayout::BlockScaleK16M128x4 ||
-        w.scale_dtype != DType::FP8_E4M3FN || w.group_size != 16 || w.group != 16 ||
-        w.ndim != 2 || w.shape[0] != w.n || w.shape[1] != w.k ||
-        w.padded_shape[0] != w.n || w.padded_shape[1] != w.k || w.qhigh != nullptr ||
-        w.payload == nullptr || reinterpret_cast<std::uintptr_t>(w.payload) % 16 != 0 ||
-        w.qdata != w.payload || w.qdata_bytes != elements / 2 ||
+        w.scale_dtype != DType::FP8_E4M3FN || w.group_size != 16 || w.group != 16 || w.ndim != 2 ||
+        w.shape[0] != w.n || w.shape[1] != w.k || w.padded_shape[0] != w.n ||
+        w.padded_shape[1] != w.k || w.qhigh != nullptr || w.payload == nullptr ||
+        reinterpret_cast<std::uintptr_t>(w.payload) % 16 != 0 || w.qdata != w.payload ||
+        w.qdata_bytes != elements / 2 ||
         w.scales != static_cast<const std::byte*>(w.payload) + elements / 2 ||
         w.scale_bytes != elements / 16 || w.payload_bytes < elements * 9 / 16 + sizeof(float) ||
         !std::isfinite(w.weight_scale_divisor) || w.weight_scale_divisor <= 0.0F) {
@@ -225,8 +235,8 @@ void project(const Tensor& x, const Weight& w, Tensor& out, Tensor* v, Workspace
              hipStream_t stream, int width) {
     require_weight(w);
     const int columns = x.ne[1];
-    if (columns <= 0 || width < 1 || width > 2048 || columns % width != 0 ||
-        columns / width > 12 || (columns != width && width > 8)) {
+    if (columns <= 0 || width < 1 || width > 2048 || columns % width != 0 || columns / width > 12 ||
+        (columns != width && width > 8)) {
         throw std::invalid_argument("DFlash linear: invalid packed extent");
     }
     require_matrix(x, w.k, columns);
@@ -244,10 +254,11 @@ void project(const Tensor& x, const Weight& w, Tensor& out, Tensor* v, Workspace
     if constexpr (!KvOnly) {
         const float reciprocal = 1.0F / w.weight_scale_divisor;
         if (w.n == 12288 && columns > 16 && columns <= 96 && std::isfinite(reciprocal)) {
-            auto scratch = workspace->scope();
+            auto scratch           = workspace->scope();
             const auto* activation = static_cast<const short*>(x.data);
             if (columns == 96) {
-                const auto packed = workspace->alloc_bytes(dflash_linear_workspace_capacity_bytes(w.n, columns));
+                const auto packed =
+                    workspace->alloc_bytes(dflash_linear_workspace_capacity_bytes(w.n, columns));
                 pack_gate_up_activation<<<dim3(6, 16), 256, 0, stream>>>(
                     static_cast<const uint4*>(x.data), static_cast<uint4*>(packed.data));
                 HIP_CHECK(hipGetLastError());
@@ -255,21 +266,31 @@ void project(const Tensor& x, const Weight& w, Tensor& out, Tensor* v, Workspace
             }
             const auto launch = [&]<int Tiles, bool Full = false>() {
                 constexpr int rows = Full ? 2 : 4;
-                dflash_gate_up_kernel<Tiles, rows, Full><<<12288 / (16 * rows),
-                    32 * rows, 0, stream>>>(activation,
-                    static_cast<const std::uint8_t*>(w.qdata),
-                    static_cast<const std::uint8_t*>(w.scales),
-                    static_cast<hip_bfloat16*>(out.data), columns, reciprocal);
+                dflash_gate_up_kernel<Tiles, rows, Full>
+                    <<<12288 / (16 * rows), 32 * rows, 0, stream>>>(
+                        activation, static_cast<const std::uint8_t*>(w.qdata),
+                        static_cast<const std::uint8_t*>(w.scales),
+                        static_cast<hip_bfloat16*>(out.data), columns, reciprocal);
             };
             switch ((columns + 15) / 16) {
-                case 2: launch.template operator()<2>(); break;
-                case 3: launch.template operator()<3>(); break;
-                case 4: launch.template operator()<4>(); break;
-                case 5: launch.template operator()<5>(); break;
-                case 6:
-                    if (columns == 96) launch.template operator()<6, true>();
-                    else launch.template operator()<6>();
-                    break;
+            case 2:
+                launch.template operator()<2>();
+                break;
+            case 3:
+                launch.template operator()<3>();
+                break;
+            case 4:
+                launch.template operator()<4>();
+                break;
+            case 5:
+                launch.template operator()<5>();
+                break;
+            case 6:
+                if (columns == 96)
+                    launch.template operator()<6, true>();
+                else
+                    launch.template operator()<6>();
+                break;
             }
             HIP_CHECK(hipGetLastError());
             return;
@@ -292,7 +313,8 @@ std::size_t dflash_linear_workspace_capacity_bytes(int n, int max_columns) {
 }
 
 void linear_packed_sequences(const Tensor& x, const Weight& w, Tensor& out,
-                             WorkspaceArena& workspace, hipStream_t stream, std::int32_t sequence_width) {
+                             WorkspaceArena& workspace, hipStream_t stream,
+                             std::int32_t sequence_width) {
     project<false>(x, w, out, nullptr, &workspace, stream, sequence_width);
 }
 

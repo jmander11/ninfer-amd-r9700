@@ -13,7 +13,7 @@ namespace ninfer::targets::qwen4 {
 
 [[nodiscard]] inline std::uint32_t free_whole_extents(const PagedKVPool& pool, KvCacheFormat codec,
                                                       std::uint32_t limit = UINT32_MAX) noexcept {
-    const auto extent = idle_extent_pages(codec);
+    const auto extent   = idle_extent_pages(codec);
     std::uint32_t count = 0;
     for (auto end = pool.page_group_count(); count < limit && end >= extent; end -= extent) {
         count += pool.pages_free(end - extent, extent);

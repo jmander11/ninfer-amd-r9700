@@ -89,7 +89,10 @@ def check_config(drafter_dir):
     d = c["dflash_config"]
     assert c["is_causal"] and c["hidden_size"] == HIDDEN and c["num_hidden_layers"] == LAYERS
     assert (c["num_attention_heads"], c["num_key_value_heads"], c["head_dim"]) == (QH, KVH, HD)
-    assert c["use_sliding_window"] and (c["sliding_window"], c["max_window_layers"]) == (WINDOW, LAYERS)
+    assert c["use_sliding_window"] and (c["sliding_window"], c["max_window_layers"]) == (
+        WINDOW,
+        LAYERS,
+    )
     assert c["rope_theta"] == THETA and c["rms_norm_eps"] == EPS
     assert c["rope_parameters"]["partial_rotary_factor"] == 1.0 and c["is_neox_style"]
     assert tuple(i + 1 for i in d["target_layer_ids"]) == TAP_LAYERS and d["mask_token_id"] == MASK
@@ -218,8 +221,11 @@ def run(args):
     start = time.monotonic()
     target = json.loads((args.target_dump / "run.json").read_text())
     target_snapshot = snapshot_id(args.checkpoint, "config.json")
-    if (target["schema"] != DUMP_SCHEMA or target["target_snapshot"] != target_snapshot
-            or tuple(target["tap_read_layers"]) != TAP_LAYERS):
+    if (
+        target["schema"] != DUMP_SCHEMA
+        or target["target_snapshot"] != target_snapshot
+        or tuple(target["tap_read_layers"]) != TAP_LAYERS
+    ):
         raise ValueError("target dump does not match the checkpoint and next-mixer tap schema")
     drafter = Drafter(args.drafter, args.checkpoint)
     args.out.mkdir(parents=True, exist_ok=True)
@@ -239,7 +245,9 @@ def run(args):
             rows = np.searchsorted(positions, pos)
             if (rows == len(positions)).any() or not np.array_equal(pos, positions[rows]):
                 raise ValueError(f"{src}: missing causal-window taps at frontier {f}")
-            features = torch.from_numpy(words[rows]).view(BF).reshape(len(pos), HIDDEN * len(TAP_LAYERS))
+            features = (
+                torch.from_numpy(words[rows]).view(BF).reshape(len(pos), HIDDEN * len(TAP_LAYERS))
+            )
             pos_tensor = torch.from_numpy(pos)
             anchor = int(tokens[f])
             cache = drafter.context(features, pos_tensor)
@@ -249,19 +257,36 @@ def run(args):
                 raise ValueError(f"{src}: nonfinite draft at frontier {f}")
             file = f"{seq['name']}-f{f}.npz"
             np.savez(args.out / file, hidden=h.numpy(), **proposal)
-            contexts.append({"sequence": seq["name"], "frontier": f, "anchor": anchor,
-                             "context_first": first, "context_rows": len(pos), "file": file,
-                             "draft_ids": proposal["draft_ids"].tolist()})
-    write_json(args.out / "run.json", {
-        "schema": DRAFT_SCHEMA, "source": "BF16 checkpoints; FP32 math with BF16 boundaries",
-        "target_snapshot": target_snapshot,
-        "drafter_snapshot": snapshot_id(args.drafter, "model.safetensors"),
-        "target_dtype": target["dtype"], "tap_read_layers": TAP_LAYERS, "window": WINDOW,
-        "depth": args.depth, "threads": args.threads, "torch": torch.__version__,
-        "contexts": contexts, "seconds": time.monotonic() - start,
-        "peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
-        "argv": [sys.executable, "-m", __spec__.name, *sys.argv[1:]],
-    })
+            contexts.append(
+                {
+                    "sequence": seq["name"],
+                    "frontier": f,
+                    "anchor": anchor,
+                    "context_first": first,
+                    "context_rows": len(pos),
+                    "file": file,
+                    "draft_ids": proposal["draft_ids"].tolist(),
+                }
+            )
+    write_json(
+        args.out / "run.json",
+        {
+            "schema": DRAFT_SCHEMA,
+            "source": "BF16 checkpoints; FP32 math with BF16 boundaries",
+            "target_snapshot": target_snapshot,
+            "drafter_snapshot": snapshot_id(args.drafter, "model.safetensors"),
+            "target_dtype": target["dtype"],
+            "tap_read_layers": TAP_LAYERS,
+            "window": WINDOW,
+            "depth": args.depth,
+            "threads": args.threads,
+            "torch": torch.__version__,
+            "contexts": contexts,
+            "seconds": time.monotonic() - start,
+            "peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+            "argv": [sys.executable, "-m", __spec__.name, *sys.argv[1:]],
+        },
+    )
 
 
 def main():

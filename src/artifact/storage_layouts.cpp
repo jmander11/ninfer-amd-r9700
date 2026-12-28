@@ -186,13 +186,14 @@ std::uint64_t tensor_encoded_size(StorageLayout layout, NumericFormat format,
 ExpertTilesGeometry expert_tiles_geometry(std::span<const std::uint64_t> shape) {
     if (shape.size() != 3 || shape[0] == 0 || shape[1] == 0 || shape[2] == 0 ||
         shape[1] % 128 != 0 || shape[2] % 128 != 0) {
-        throw ArtifactError("moe-expert-tiles-v1 requires positive [E,H,I] with H and I divisible by 128");
+        throw ArtifactError(
+            "moe-expert-tiles-v1 requires positive [E,H,I] with H and I divisible by 128");
     }
     const auto gate_up = checked_mul(shape[2] / 16, shape[1] / 128, "gate/up chunks");
-    const auto down = checked_mul(shape[1] / 32, shape[2] / 128, "down chunks");
+    const auto down    = checked_mul(shape[1] / 32, shape[2] / 128, "down chunks");
     // 32 x 128 elements per chunk, one nibble per element and one scale per 16.
     constexpr std::uint64_t kChunkBytes = 32 * 128 / 2 + 32 * 128 / 16;
-    const auto chunks = checked_add(gate_up, down, "expert chunks per record");
+    const auto chunks                   = checked_add(gate_up, down, "expert chunks per record");
     const auto stride = align_up(checked_mul(chunks, kChunkBytes, "expert record bytes"),
                                  kTensorAlignment, "expert record stride");
     return {gate_up, down, stride, checked_mul(shape[0], stride, "expert bank bytes")};
@@ -201,12 +202,13 @@ ExpertTilesGeometry expert_tiles_geometry(std::span<const std::uint64_t> shape) 
 BlockScaleGeometry block_scale_geometry(std::span<const std::uint64_t> shape) {
     if (shape.size() != 2 || shape[0] == 0 || shape[1] == 0 || shape[0] % 128 != 0 ||
         shape[1] % 64 != 0) {
-        throw ArtifactError("blockscale-k16-m128x4-v1 requires positive [N,K] with N divisible by 128 and K by 64");
+        throw ArtifactError(
+            "blockscale-k16-m128x4-v1 requires positive [N,K] with N divisible by 128 and K by 64");
     }
-    const auto codes = checked_mul(shape[0], shape[1] / 2, "NVFP4 code bytes");
+    const auto codes        = checked_mul(shape[0], shape[1] / 2, "NVFP4 code bytes");
     const auto scale_offset = align_up(codes, kTensorAlignment, "NVFP4 scale offset");
-    const auto scales = checked_mul(shape[0], shape[1] / 16, "NVFP4 scale bytes");
-    const auto divisor = checked_add(scale_offset, scales, "NVFP4 divisor offset");
+    const auto scales       = checked_mul(shape[0], shape[1] / 16, "NVFP4 scale bytes");
+    const auto divisor      = checked_add(scale_offset, scales, "NVFP4 divisor offset");
     return {codes, scale_offset, scales, divisor, checked_add(divisor, 4, "NVFP4 tensor bytes")};
 }
 

@@ -483,8 +483,8 @@ Reader::tensor_content_identity(std::span<const TensorContentSelection> selectio
                 throw ArtifactError("NVFP4 content rows must align to N128: " + tensor->name);
             }
             const auto geometry = block_scale_geometry(tensor->shape);
-            const auto codes = tensor->shape[1] / 2;
-            const auto scales = tensor->shape[1] / 16;
+            const auto codes    = tensor->shape[1] / 2;
+            const auto scales   = tensor->shape[1] / 16;
             ranges.push_back({first * codes, rows * codes});
             ranges.push_back({geometry.scale_plane_offset + first * scales, rows * scales});
             ranges.push_back({geometry.weight_divisor_offset, 4});

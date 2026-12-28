@@ -10,9 +10,13 @@ namespace ninfer::targets::qwen4 {
 // lives in scratch. Committed verify taps are spliced into the ring at the next proposal.
 class Dflash {
 public:
-    Dflash(const ModelView& model, int lanes, int context, int chunk, int width, hipStream_t stream);
+    Dflash(const ModelView& model, int lanes, int context, int chunk, int width,
+           hipStream_t stream);
+
     [[nodiscard]] std::size_t state_bytes() const { return ring_storage_.capacity(); }
+
     [[nodiscard]] std::size_t workspace_bytes() const { return work_.capacity(); }
+
     void append(const Tensor& features, const Tensor& positions, const Tensor& counts,
                 const Tensor& lanes);
     void propose(const Tensor& anchors, const Tensor& frontiers, const Tensor& valid,

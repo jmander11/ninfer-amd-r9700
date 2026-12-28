@@ -29,14 +29,17 @@ using namespace ninfer;
 namespace ar = ninfer::artifact;
 namespace op = ninfer::ops;
 namespace q4 = ninfer::targets::qwen4;
+
 namespace {
 constexpr int H = q4::kHidden, F = q4::kDflashFeatures, Append = 32;
 constexpr int B = 2, Slots = 3, Window = 2048;
 constexpr int W = q4::kDflashWidth, K = W - 1, Vocab = q4::kVocabRows;
 constexpr float Eps = 1e-6F, Scale = 0.08838834764831844F;
+
 struct Ingress {
     std::array<int, B> anchors, frontiers, counts, lanes;
 };
+
 constexpr std::array<Ingress, 2> Frames{{
     {{1516, 198}, {32, 17}, {32, 17}, {0, 2}},
     {{271, 785}, {2051, 37}, {8, 5}, {2, 0}},
@@ -70,25 +73,28 @@ void run(const std::filesystem::path& artifact, const std::filesystem::path& dir
     if (!plan) throw std::runtime_error("expected the complete Qwen4 companion");
     using enum ar::NumericFormat;
     const auto embedding = ar::bind_device_tensor(binder, "text/token_embedding", BF16, {Vocab, H});
-    const auto head = ar::bind_device_tensor(binder, "text/output_head", F8E4M3_ROW_F32S, {Vocab, H});
+    const auto head =
+        ar::bind_device_tensor(binder, "text/output_head", F8E4M3_ROW_F32S, {Vocab, H});
     for (const auto& object : reader.objects()) {
         const auto name = ar::object_name(object);
-        if (name.starts_with("dflash/") || name == "text/token_embedding" || name == "text/output_head")
+        if (name.starts_with("dflash/") || name == "text/token_embedding" ||
+            name == "text/output_head")
             continue;
         if (const auto* t = std::get_if<ar::TensorDescriptor>(&object)) {
             binder.validate_only(binder.require_tensor(name, t->format, t->layout, t->shape));
         } else {
-            binder.validate_only(binder.require_resource(name, std::get<ar::ResourceDescriptor>(object).encoding));
+            binder.validate_only(
+                binder.require_resource(name, std::get<ar::ResourceDescriptor>(object).encoding));
         }
     }
     DeviceContext dev;
     const auto materialized = ar::materialize(reader, binder.finish(), dev);
-    const auto weights = q4::materialize_dflash_companion(materialized, *plan);
-    const auto embedding_w = ar::materialized_weight(materialized, embedding, BF16, Vocab, H);
+    const auto weights      = q4::materialize_dflash_companion(materialized, *plan);
+    const auto embedding_w  = ar::materialized_weight(materialized, embedding, BF16, Vocab, H);
     const auto head_w = ar::materialized_weight(materialized, head, F8E4M3_ROW_F32S, Vocab, H);
     const auto stream = dev.stream;
     LayoutBuilder layout;
-    const auto ring_plan = plan_cyclic_kv_cache(layout, q4::kDflashLayers, Window, 2, 128, Slots);
+    const auto ring_plan  = plan_cyclic_kv_cache(layout, q4::kDflashLayers, Window, 2, 128, Slots);
     const auto ring_bytes = layout.finish();
     DeviceArena ring_storage(ring_bytes);
     CyclicKVCache ring(ring_storage.alloc_bytes(ring_bytes), ring_plan);
@@ -98,12 +104,12 @@ void run(const std::filesystem::path& artifact, const std::filesystem::path& dir
         load(dir / "initial-v.bf16", view.v);
     }
     DeviceArena m(32ULL << 20);
-    auto features = m.alloc(DType::BF16, {F, Append * B});
+    auto features  = m.alloc(DType::BF16, {F, Append * B});
     auto positions = m.alloc(DType::I32, {Append, B}), count = m.alloc(DType::I32, {B});
     auto lane = m.alloc(DType::I32, {B}), frontier = m.alloc(DType::I32, {B});
-    auto projected = m.alloc(DType::BF16, {H, Append * B});
-    auto context = m.alloc(DType::BF16, {H, Append * B});
-    auto ck = m.alloc(DType::BF16, {256, Append * B});
+    auto projected   = m.alloc(DType::BF16, {H, Append * B});
+    auto context     = m.alloc(DType::BF16, {H, Append * B});
+    auto ck          = m.alloc(DType::BF16, {256, Append * B});
     auto value_trace = m.alloc(DType::BF16, {256, Append * B, q4::kDflashLayers});
     auto anchor = m.alloc(DType::I32, {B}), valid = m.alloc(DType::I32, {B});
     constexpr std::array<int, B> valid_cols{W, W};
@@ -124,20 +130,22 @@ void run(const std::filesystem::path& artifact, const std::filesystem::path& dir
     upload(config, greedy.data());
     constexpr op::SwaContextExecutionEnvelope env{17, 2051};
     auto trace = m.alloc(DType::BF16, {H, W * B, q4::kDflashLayers});
-    WorkspaceArena ws(std::max({op::causal_swa_workspace_capacity_bytes(env, W, W, B),
-                                op::grouped_dynamic_conv_prepare_workspace_capacity_bytes(W, B),
-                                op::dflash2_path_select_workspace_capacity_bytes(QType::NVFP4, H, K, K, B),
-                                op::dflash_linear_workspace_capacity_bytes(gu.ne[0], W * B)}));
+    WorkspaceArena ws(
+        std::max({op::causal_swa_workspace_capacity_bytes(env, W, W, B),
+                  op::grouped_dynamic_conv_prepare_workspace_capacity_bytes(W, B),
+                  op::dflash2_path_select_workspace_capacity_bytes(QType::NVFP4, H, K, K, B),
+                  op::dflash_linear_workspace_capacity_bytes(gu.ne[0], W * B)}));
 
     // Both append and proposal run in the same captured graph. Replay changes both
     // frontiers, permutes compact rows, crosses the ring wrap, and shrinks append counts.
     hipGraph_t graph = nullptr;
     HIP_CHECK(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
-    op::linear_packed_sequences(features, weights.feature_projection, projected, ws, stream, Append * B);
+    op::linear_packed_sequences(features, weights.feature_projection, projected, ws, stream,
+                                Append * B);
     op::rmsnorm(projected, weights.context_norm, Eps, false, context, stream);
     for (int i = 0; i < q4::kDflashLayers; ++i) {
         const auto& w = weights.layers[i];
-        auto cv = value_trace.slice(2, i, 1).view({256, Append * B});
+        auto cv       = value_trace.slice(2, i, 1).view({256, Append * B});
         op::linear_kv_projection(context, w.query_key_value, ck, cv, stream, Append * B);
         op::normalized_rope_kv_append(ck.view({128, 2, Append, B}), cv.view({128, 2, Append, B}),
                                       w.key_norm, positions, count, lane, Eps, {0, Append},
@@ -153,21 +161,24 @@ void run(const std::filesystem::path& artifact, const std::filesystem::path& dir
         op::grouped_dynamic_conv_prepare(norm, w.attention_conv.base_kernel,
                                          w.attention_conv.kernel_projection, prep, dyn, ws, stream);
         op::linear_packed_sequences(prep.view({H, W * B}), w.query_key_value, qkv, ws, stream, W);
-        op::qwen4_dflash_qkv_norm_rope(qkv, w.query_norm, w.key_norm, pos.view({W * B}), Eps, q, k, v, stream);
-        op::causal_swa(q.view({128, 16, W, B}), k.view({128, 2, W, B}), v.view({128, 2, W, B}),
-                       pos, valid, lane, Scale, ring.layer_view(i), env, ws, attention, stream);
-        op::linear_packed_sequences(attention.view({H, W * B}), w.attention_output, flat_delta, ws, stream, W);
+        op::qwen4_dflash_qkv_norm_rope(qkv, w.query_norm, w.key_norm, pos.view({W * B}), Eps, q, k,
+                                       v, stream);
+        op::causal_swa(q.view({128, 16, W, B}), k.view({128, 2, W, B}), v.view({128, 2, W, B}), pos,
+                       valid, lane, Scale, ring.layer_view(i), env, ws, attention, stream);
+        op::linear_packed_sequences(attention.view({H, W * B}), w.attention_output, flat_delta, ws,
+                                    stream, W);
         op::grouped_dynamic_conv_finish_residual_rmsnorm(delta, w.attention_conv.base_kernel, dyn,
-                                                        residual, w.post_attention_norm, Eps, norm, stream);
-        op::grouped_dynamic_conv_prepare(norm, w.mlp_conv.base_kernel,
-                                         w.mlp_conv.kernel_projection, prep, dyn, ws, stream);
+                                                         residual, w.post_attention_norm, Eps, norm,
+                                                         stream);
+        op::grouped_dynamic_conv_prepare(norm, w.mlp_conv.base_kernel, w.mlp_conv.kernel_projection,
+                                         prep, dyn, ws, stream);
         op::linear_packed_sequences(prep.view({H, W * B}), w.gate_up, gu, ws, stream, W);
         op::silu_mul(gu.slice(0, 0, 6144), gu.slice(0, 6144, 6144), mlp, stream);
         op::linear_packed_sequences(mlp, w.down, flat_delta, ws, stream, W);
         if (i + 1 < q4::kDflashLayers) {
-            op::grouped_dynamic_conv_finish_residual_rmsnorm(delta, w.mlp_conv.base_kernel, dyn,
-                                                            residual, weights.layers[i + 1].input_norm,
-                                                            Eps, norm, stream);
+            op::grouped_dynamic_conv_finish_residual_rmsnorm(
+                delta, w.mlp_conv.base_kernel, dyn, residual, weights.layers[i + 1].input_norm, Eps,
+                norm, stream);
         } else {
             op::grouped_dynamic_conv_finish(delta, w.mlp_conv.base_kernel, dyn, residual, stream);
         }
@@ -189,13 +200,17 @@ void run(const std::filesystem::path& artifact, const std::filesystem::path& dir
     HIP_CHECK(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
     for (std::size_t frame = 0; frame < Frames.size(); ++frame) {
         const auto frame_dir = dir / ("frame" + std::to_string(frame));
-        const auto& f = Frames[frame];
+        const auto& f        = Frames[frame];
         std::array<int, Append * B> ps{};
         for (int row = 0; row < B; ++row)
-            for (int i = 0; i < Append; ++i) ps[row * Append + i] = f.frontiers[row] - f.counts[row] + i;
+            for (int i = 0; i < Append; ++i)
+                ps[row * Append + i] = f.frontiers[row] - f.counts[row] + i;
         load(frame_dir / "taps.bf16", features);
-        upload(anchor, f.anchors.data()); upload(frontier, f.frontiers.data());
-        upload(count, f.counts.data()); upload(lane, f.lanes.data()); upload(positions, ps.data());
+        upload(anchor, f.anchors.data());
+        upload(frontier, f.frontiers.data());
+        upload(count, f.counts.data());
+        upload(lane, f.lanes.data());
+        upload(positions, ps.data());
         HIP_CHECK(hipGraphLaunch(exec, stream));
         dev.synchronize();
         dump(frame_dir, "layers.bf16", trace);
@@ -222,6 +237,10 @@ int main(int argc, char** argv) {
         std::cerr << "usage: ninfer_r9700_qwen4_dflash_forward ARTIFACT CAPTURE_DIR\n";
         return 1;
     }
-    try { run(argv[1], argv[2]); }
-    catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
+    try {
+        run(argv[1], argv[2]);
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
 }

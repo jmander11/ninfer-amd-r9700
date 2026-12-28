@@ -62,8 +62,8 @@ MatrixPlan bind_fp8(artifact::Binder& binder, const std::string& name, std::int3
                     std::int32_t columns) {
     const auto handle = artifact::bind_device_tensor(binder, name, kFp8, {u64(rows), u64(columns)});
     const auto geometry = artifact::row_scaled_geometry(kFp8, std::array{u64(rows), u64(columns)});
-    const auto payload = binder.payload(handle).data;
-    const auto codes = payload.first(geometry.code_plane_bytes);
+    const auto payload  = binder.payload(handle).data;
+    const auto codes    = payload.first(geometry.code_plane_bytes);
     // E4M3FN has two NaN words, one per sign. This is a Qwen4 contract, not a change to
     // the generic row-scaled FP8 binding used by the 27B target.
     if (std::count_if(codes.begin(), codes.end(), [](std::byte code) {
@@ -232,7 +232,7 @@ std::array<std::int64_t, N> read_i64_words(artifact::Binder& binder, std::string
     for (std::size_t i = 0; i < N; ++i) {
         const std::uint64_t low  = read_u32_le(bytes, 8 * i, name);
         const std::uint64_t high = read_u32_le(bytes, 8 * i + 4, name);
-        out.at(i)               = std::bit_cast<std::int64_t>(low | (high << 32U));
+        out.at(i)                = std::bit_cast<std::int64_t>(low | (high << 32U));
     }
     return out;
 }
@@ -246,8 +246,8 @@ NgramHashConstants bind_ngram_constants(artifact::Binder& binder, const std::str
     }
     constants.head_offsets = read_i64_words<kNgramHeads>(binder, prefix + "/ngram_head_offsets");
     constants.head_sizes   = read_i64_words<kNgramHeads>(binder, prefix + "/ngram_head_sizes");
-    constexpr auto end = Geometry::ngram_addressed_rows;
-    std::int64_t next = 0;
+    constexpr auto end     = Geometry::ngram_addressed_rows;
+    std::int64_t next      = 0;
     for (std::size_t head = 0; head < constants.head_sizes.size(); ++head) {
         const auto size = constants.head_sizes[head];
         if (constants.head_offsets[head] != next || size <= 0 || size > end - next) {
@@ -268,15 +268,16 @@ void bind_routed_experts(artifact::Binder& binder, ModelPlan& plan) {
     // Gate and up share one multiplier word. Unlike group scales these must be strictly positive.
     const std::span<const std::byte> words = binder.payload(scales).data;
     for (std::int32_t expert = 0; expert < kRoutedExpertsTotal; ++expert) {
-        const auto base = static_cast<std::size_t>(expert) * kExpertMatrices * sizeof(float);
+        const auto base      = static_cast<std::size_t>(expert) * kExpertMatrices * sizeof(float);
         const auto gate_word = read_u32_le(words, base, kMatrixScales);
-        const auto up_word = read_u32_le(words, base + sizeof(float), kMatrixScales);
-        const float gate = std::bit_cast<float>(gate_word);
-        const float down = std::bit_cast<float>(read_u32_le(words, base + 2 * sizeof(float),
-                                                            kMatrixScales));
-        if (gate_word != up_word || !std::isfinite(gate) || gate <= 0 ||
-            !std::isfinite(down) || down <= 0) {
-            throw artifact::ArtifactError(std::string(kMatrixScales) + ": invalid multipliers for expert " +
+        const auto up_word   = read_u32_le(words, base + sizeof(float), kMatrixScales);
+        const float gate     = std::bit_cast<float>(gate_word);
+        const float down =
+            std::bit_cast<float>(read_u32_le(words, base + 2 * sizeof(float), kMatrixScales));
+        if (gate_word != up_word || !std::isfinite(gate) || gate <= 0 || !std::isfinite(down) ||
+            down <= 0) {
+            throw artifact::ArtifactError(std::string(kMatrixScales) +
+                                          ": invalid multipliers for expert " +
                                           std::to_string(expert));
         }
     }
@@ -286,10 +287,10 @@ void bind_routed_experts(artifact::Binder& binder, ModelPlan& plan) {
                                   .format = NumericFormat::FP32};
 
     // S2b will stream these bytes from the file to their final placement, not the dense arena.
-    plan.records = artifact::bind_tensor(
-        binder, kRecords, NumericFormat::E2M1G16_E4M3FN,
-        {u64(kRoutedExpertsTotal), u64(kHidden), u64(kMoe.intermediate)},
-        artifact::TensorPlacement::ValidateOnly);
+    plan.records =
+        artifact::bind_tensor(binder, kRecords, NumericFormat::E2M1G16_E4M3FN,
+                              {u64(kRoutedExpertsTotal), u64(kHidden), u64(kMoe.intermediate)},
+                              artifact::TensorPlacement::ValidateOnly);
 }
 
 // The BF16 token embedding stays in device-mapped pinned host memory: each token reads one 4 KiB
@@ -309,9 +310,9 @@ PlePlan bind_ple(artifact::Binder& binder, const std::string& ple) {
             bind_blob(binder, ple + "/key_projection", NumericFormat::BF16, {kPleKeyRows, kHidden}),
         .value_projection = bind_blob(binder, ple + "/value_projection", NumericFormat::BF16,
                                       {kPleValueRows, kHidden}),
-        .key_norm = bind_blob(binder, ple + "/key_norm", NumericFormat::BF16, {kPleChannels}),
+        .key_norm   = bind_blob(binder, ple + "/key_norm", NumericFormat::BF16, {kPleChannels}),
         .query_norm = bind_blob(binder, ple + "/query_norm", NumericFormat::BF16, {kPleChannels}),
-        .conv_norm = bind_blob(binder, ple + "/conv_norm", NumericFormat::BF16, {kPleChannels}),
+        .conv_norm  = bind_blob(binder, ple + "/conv_norm", NumericFormat::BF16, {kPleChannels}),
         // Artifact [8192,4], taps fastest: Tensor ne {4,8192} as ple_inject reads it.
         .convolution = bind_blob(binder, ple + "/convolution", NumericFormat::BF16,
                                  {kPleChannels, kPleConvWidth}),
@@ -323,16 +324,16 @@ QsaPlan bind_qsa(artifact::Binder& binder, const std::string& a) {
         // FP8 parent [query, key, gate, value], A16 only like every FP8 row-scaled weight.
         .query_key_gate_value =
             bind_fp8(binder, a + "/query_key_gate_value", kQsaProjectionRows, kHidden),
-        .query_norm = bind_blob(binder, a + "/query_norm", NumericFormat::BF16, {kQsaHeadDim}),
-        .key_norm   = bind_blob(binder, a + "/key_norm", NumericFormat::BF16, {kQsaHeadDim}),
+        .query_norm  = bind_blob(binder, a + "/query_norm", NumericFormat::BF16, {kQsaHeadDim}),
+        .key_norm    = bind_blob(binder, a + "/key_norm", NumericFormat::BF16, {kQsaHeadDim}),
         .index_query = bind_blob(binder, a + "/index_query", NumericFormat::BF16,
                                  {kQsaIndexQueryDim, kHidden}),
-        .index_key = bind_blob(binder, a + "/index_key", NumericFormat::BF16,
-                               {kQsaIndexHeadDim, kHidden}),
-        .index_query_norm = bind_blob(binder, a + "/index_query_norm", NumericFormat::BF16,
-                                      {kQsaIndexHeadDim}),
-        .index_key_norm = bind_blob(binder, a + "/index_key_norm", NumericFormat::BF16,
-                                    {kQsaIndexHeadDim}),
+        .index_key =
+            bind_blob(binder, a + "/index_key", NumericFormat::BF16, {kQsaIndexHeadDim, kHidden}),
+        .index_query_norm =
+            bind_blob(binder, a + "/index_query_norm", NumericFormat::BF16, {kQsaIndexHeadDim}),
+        .index_key_norm =
+            bind_blob(binder, a + "/index_key_norm", NumericFormat::BF16, {kQsaIndexHeadDim}),
         .output = bind_fp8(binder, a + "/output", kHidden, kMixerOutputColumns),
     };
 }
@@ -357,9 +358,9 @@ void validate_frontend(const artifact::Binder& binder, const qwen3::FrontendReso
     using namespace qwen3::frontend_internal;
     // Qwen4 tokenizer-compat/chat_template.jinja (upstream Qwen4 template identity).
     constexpr Sha256Digest kQwen4TemplateDigest{
-        0x33, 0xd8, 0xfe, 0x1c, 0xbc, 0x49, 0xb3, 0x32, 0x0a, 0xf4, 0xaf, 0xe5, 0x4b, 0x00,
-        0xb9, 0xcb, 0x14, 0xdb, 0xf2, 0x67, 0x45, 0xe2, 0x28, 0x4f, 0xa6, 0x01, 0xbb, 0xf4,
-        0x6e, 0xb9, 0x58, 0xe0,
+        0x33, 0xd8, 0xfe, 0x1c, 0xbc, 0x49, 0xb3, 0x32, 0x0a, 0xf4, 0xaf,
+        0xe5, 0x4b, 0x00, 0xb9, 0xcb, 0x14, 0xdb, 0xf2, 0x67, 0x45, 0xe2,
+        0x28, 0x4f, 0xa6, 0x01, 0xbb, 0xf4, 0x6e, 0xb9, 0x58, 0xe0,
     };
     const auto resource = [&](ObjectHandle handle) {
         const auto bytes = binder.payload(handle).data;
@@ -371,13 +372,14 @@ void validate_frontend(const artifact::Binder& binder, const qwen3::FrontendReso
                                       sha256_hex(digest) + ")");
     }
     try {
-        const Tokenizer tokenizer({.tokenizer_json = resource(plan.tokenizer_json),
-                                   .tokenizer_config_json = resource(plan.tokenizer_config_json),
-                                   .generation_config_json = resource(plan.generation_config_json)});
+        const Tokenizer tokenizer(
+            {.tokenizer_json         = resource(plan.tokenizer_json),
+             .tokenizer_config_json  = resource(plan.tokenizer_config_json),
+             .generation_config_json = resource(plan.generation_config_json)});
         if (!tokenizer.has_exact_token_domain(Geometry::token_domain)) {
             throw artifact::ArtifactError("Qwen4 frontend/tokenizer.json: expected exact token "
-                                          "domain [0," + std::to_string(Geometry::token_domain) +
-                                          ")");
+                                          "domain [0," +
+                                          std::to_string(Geometry::token_domain) + ")");
         }
     } catch (const std::invalid_argument& error) {
         throw artifact::ArtifactError(std::string("invalid Qwen4 tokenizer resources: ") +
@@ -420,8 +422,9 @@ ModelPlan bind_model(artifact::Binder& binder, bool enable_dflash) {
                                                   HyperConnectionKind::FinalRead);
     plan.head             = bind_fp8(binder, "text/output_head", kVocabRows, kHidden);
     bind_routed_experts(binder, plan);
-    plan.dflash = bind_dflash_companion(binder, enable_dflash ? artifact::TensorPlacement::Device
-                                                             : artifact::TensorPlacement::ValidateOnly);
+    plan.dflash =
+        bind_dflash_companion(binder, enable_dflash ? artifact::TensorPlacement::Device
+                                                    : artifact::TensorPlacement::ValidateOnly);
     return plan;
 }
 
@@ -438,9 +441,9 @@ LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
     }
     artifact::Binder binder(reader);
     const ModelPlan plan = bind_model(binder, enable_dflash);
-    ngram_ = plan.ngram;
-    const auto& records = std::get<artifact::TensorDescriptor>(binder.descriptor(plan.records));
-    const auto geometry = artifact::expert_tiles_geometry(records.shape);
+    ngram_               = plan.ngram;
+    const auto& records  = std::get<artifact::TensorDescriptor>(binder.descriptor(plan.records));
+    const auto geometry  = artifact::expert_tiles_geometry(records.shape);
     if (geometry.record_bytes != u64(kMoe.record_bytes())) {
         throw artifact::ArtifactError("routed-expert layout disagrees with the MoE record stride");
     }
@@ -448,8 +451,8 @@ LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
     experts_.bytes           = records.bytes;
     experts_.record_count    = records.shape[0];
     experts_.record_bytes    = geometry.record_bytes;
-    dense_ = artifact::materialize(reader, binder.finish(), device, progress);
-    frontend_ = qwen3::take_frontend_resources(dense_, plan.frontend);
+    dense_                   = artifact::materialize(reader, binder.finish(), device, progress);
+    frontend_                = qwen3::take_frontend_resources(dense_, plan.frontend);
 
     const auto& d   = dense_;
     view_.embedding = materialize_matrix(d, plan.embedding);
@@ -509,9 +512,9 @@ LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
                     .matrix_scales = Tensor(static_cast<std::byte*>(matrix_scales.data) +
                                                 layer * kScaleLayerBytes,
                                             DType::FP32, {kExpertMatrices, kMoeExperts}),
-                    .shared_gate = materialize_matrix(d, l.shared_gate),
-                    .shared_up   = materialize_matrix(d, l.shared_up),
-                    .shared_down = materialize_matrix(d, l.shared_down),
+                    .shared_gate   = materialize_matrix(d, l.shared_gate),
+                    .shared_up     = materialize_matrix(d, l.shared_up),
+                    .shared_down   = materialize_matrix(d, l.shared_down),
                 },
         };
     }

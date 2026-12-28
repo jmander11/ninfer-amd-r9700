@@ -257,7 +257,7 @@ void LinearAttentionStatePool::pack_slot_to_host(std::int32_t slot, void* conv_d
 }
 
 void LinearAttentionStatePool::pack_slot(std::int32_t slot, void* conv_dst, void* recurrent_dst,
-                                        hipMemcpyKind kind, hipStream_t stream) const {
+                                         hipMemcpyKind kind, hipStream_t stream) const {
     validate_layer_slot(*this, 0, slot, "LinearAttentionStatePool pack_slot");
     if ((conv_dst == nullptr && conv_host_image_bytes() != 0) ||
         (recurrent_dst == nullptr && recurrent_host_image_bytes() != 0)) {
@@ -282,8 +282,8 @@ void LinearAttentionStatePool::unpack_slot_from_host(std::int32_t slot, const vo
 }
 
 void LinearAttentionStatePool::unpack_slot(std::int32_t slot, const void* conv_src,
-                                          const void* recurrent_src, hipMemcpyKind kind,
-                                          hipStream_t stream) {
+                                           const void* recurrent_src, hipMemcpyKind kind,
+                                           hipStream_t stream) {
     validate_layer_slot(*this, 0, slot, "LinearAttentionStatePool unpack_slot");
     if ((conv_src == nullptr && conv_host_image_bytes() != 0) ||
         (recurrent_src == nullptr && recurrent_host_image_bytes() != 0)) {
@@ -295,9 +295,11 @@ void LinearAttentionStatePool::unpack_slot(std::int32_t slot, const void* conv_s
     const auto* rec_in           = static_cast<const unsigned char*>(recurrent_src);
     for (std::uint32_t layer = 0; layer < layer_count(); ++layer) {
         HIP_CHECK(hipMemcpyAsync(recurrent_slot(layer, slot).data,
-                                 rec_in + static_cast<std::size_t>(layer) * rec_bytes, rec_bytes, kind, stream));
+                                 rec_in + static_cast<std::size_t>(layer) * rec_bytes, rec_bytes,
+                                 kind, stream));
         HIP_CHECK(hipMemcpyAsync(conv_slot(layer, slot).data,
-                                 conv_in + static_cast<std::size_t>(layer) * conv_bytes, conv_bytes, kind, stream));
+                                 conv_in + static_cast<std::size_t>(layer) * conv_bytes, conv_bytes,
+                                 kind, stream));
     }
 }
 

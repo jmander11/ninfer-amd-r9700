@@ -17,13 +17,13 @@
 namespace ninfer::targets::qwen3::detail {
 
 inline constexpr char kQwen4DiskFingerprintMagic[8] = {'N', 'I', 'Q', '4', 'F', 'P', '0', '1'};
-inline constexpr char kDiskFingerprintMagic[8] = {'N', 'I', 'D', 'K', 'F', 'P', '0', '1'};
-inline constexpr char kDiskManifestMagic[8]    = {'N', 'I', 'D', 'K', 'M', 'N', '0', '1'};
-inline constexpr char kDiskMetaMagic[8]        = {'N', 'I', 'D', 'K', 'M', 'T', '0', '1'};
-inline constexpr char kDiskPageMagic[8]        = {'N', 'I', 'D', 'K', 'P', 'G', '0', '1'};
-inline constexpr char kDiskTombstoneMagic[8]   = {'N', 'I', 'D', 'K', 'T', 'B', '0', '1'};
-inline constexpr char kDiskPackSetMagic[8]     = {'N', 'I', 'D', 'K', 'P', 'S', '0', '1'};
-inline constexpr char kDiskObjectMapMagic[8]   = {'N', 'I', 'D', 'K', 'O', 'M', '0', '1'};
+inline constexpr char kDiskFingerprintMagic[8]      = {'N', 'I', 'D', 'K', 'F', 'P', '0', '1'};
+inline constexpr char kDiskManifestMagic[8]         = {'N', 'I', 'D', 'K', 'M', 'N', '0', '1'};
+inline constexpr char kDiskMetaMagic[8]             = {'N', 'I', 'D', 'K', 'M', 'T', '0', '1'};
+inline constexpr char kDiskPageMagic[8]             = {'N', 'I', 'D', 'K', 'P', 'G', '0', '1'};
+inline constexpr char kDiskTombstoneMagic[8]        = {'N', 'I', 'D', 'K', 'T', 'B', '0', '1'};
+inline constexpr char kDiskPackSetMagic[8]          = {'N', 'I', 'D', 'K', 'P', 'S', '0', '1'};
+inline constexpr char kDiskObjectMapMagic[8]        = {'N', 'I', 'D', 'K', 'O', 'M', '0', '1'};
 
 inline constexpr std::uint32_t kDiskFormatVersion         = 8;
 inline constexpr std::uint32_t kDiskPageHeaderBytes       = 16;

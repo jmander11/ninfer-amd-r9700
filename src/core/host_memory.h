@@ -34,8 +34,8 @@ struct HostMemoryBudget {
 [[nodiscard]] HostMemoryBudget host_memory_budget();
 
 // Rejects a startup allocation that would exhaust either host or cgroup headroom.
-void require_host_memory(const HostMemoryBudget& budget, std::uint64_t bytes,
-                         std::uint64_t reserve, std::string_view purpose);
+void require_host_memory(const HostMemoryBudget& budget, std::uint64_t bytes, std::uint64_t reserve,
+                         std::string_view purpose);
 
 // The cgroup v2 group path of a /proc/self/cgroup text (its "0::" line), or nullopt for a cgroup
 // v1-only process.

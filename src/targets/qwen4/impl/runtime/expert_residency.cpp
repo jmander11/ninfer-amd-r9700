@@ -9,7 +9,7 @@ namespace ninfer::targets::qwen4 {
 namespace {
 
 constexpr auto kRecordsPerChunk = kMappedExpertRecordsPerChunk;
-constexpr auto kAlignment = static_cast<std::size_t>(ops::kMoeRecordAlignment);
+constexpr auto kAlignment       = static_cast<std::size_t>(ops::kMoeRecordAlignment);
 
 } // namespace
 
@@ -24,7 +24,7 @@ void MappedExpertTail::grow_to(std::size_t records) {
         const auto count = std::min(records - records_, kRecordsPerChunk);
         PinnedHostBuffer storage(count * kExpertRecordBytes, kAlignment,
                                  hipHostMallocMapped | hipHostMallocCoherent);
-        void* device = nullptr;
+        void* device     = nullptr;
         const auto error = hipHostGetDevicePointer(&device, storage.data(), 0);
         if (error != hipSuccess) {
             throw std::runtime_error(std::string("Qwen4 expert tail hipHostGetDevicePointer: ") +
@@ -40,9 +40,7 @@ void MappedExpertTail::grow_to(std::size_t records) {
 }
 
 MappedExpertTail::Slot MappedExpertTail::slot(std::size_t rank) const {
-    if (rank >= records_) {
-        throw std::out_of_range("mapped expert tail slot is out of range");
-    }
+    if (rank >= records_) { throw std::out_of_range("mapped expert tail slot is out of range"); }
     const auto& chunk = chunks_[rank / kRecordsPerChunk];
     const auto offset = (rank % kRecordsPerChunk) * kExpertRecordBytes;
     return {static_cast<std::byte*>(chunk.storage.data()) + offset, chunk.device + offset};

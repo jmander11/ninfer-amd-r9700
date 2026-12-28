@@ -214,22 +214,21 @@ struct LayerArgs {
 
 // Only the Qwen4 launchers carry checked, graph-resident metadata.
 struct Qwen4DeferredArgs {
-    int slots = 0;
-    int* status = nullptr;
+    int slots                = 0;
+    int* status              = nullptr;
     const int* initial_slots = nullptr; // Prepare only; standalone fold uses the descriptor slot.
 };
 
 #if defined(__HIPCC__)
 __device__ __forceinline__ bool validate_qwen4_row(const LayerArgs& args,
                                                    const Qwen4DeferredArgs& checked,
-                                                   const DeferredRow& row, int batch,
-                                                   bool report) {
+                                                   const DeferredRow& row, int batch, bool report) {
     if (row.columns == 0) return false;
-    const bool valid = row.writer_width >= 1 && row.writer_width <= args.planes.width &&
-                       row.columns > 0 && row.columns <= row.writer_width &&
-                       row.record_row >= 0 && row.record_row < args.planes.record_capacity &&
-                       row.slot >= 0 && row.slot < checked.slots &&
-                       (checked.initial_slots == nullptr || row.slot == checked.initial_slots[batch]);
+    const bool valid =
+        row.writer_width >= 1 && row.writer_width <= args.planes.width && row.columns > 0 &&
+        row.columns <= row.writer_width && row.record_row >= 0 &&
+        row.record_row < args.planes.record_capacity && row.slot >= 0 && row.slot < checked.slots &&
+        (checked.initial_slots == nullptr || row.slot == checked.initial_slots[batch]);
     // One designated thread per row latches the error. The next launch (not another CTA of this
     // launch) consumes status, so validation itself cannot introduce an inter-CTA race.
     if (!valid && report) checked.status[batch] = 1;
@@ -270,9 +269,10 @@ fold_layer_cta(const Context& context, const LayerArgs& args, std::uint32_t cta,
     const std::int32_t value_head = active ? static_cast<std::int32_t>(item) / kHeadItems : 0;
     const std::int32_t state_tile =
         active ? static_cast<std::int32_t>(item) % kHeadItems * Tiles : 0;
-    fold_item<Tiles, ValueHeads, ConvChannels>(args.planes, args.layer, row, args.recurrent_layer, args.conv_layer,
-                     value_head, state_tile, static_cast<int>(context.thread() % kItemThreads),
-                     active, key[sub], reduction[sub], [&] { context.sync(); });
+    fold_item<Tiles, ValueHeads, ConvChannels>(
+        args.planes, args.layer, row, args.recurrent_layer, args.conv_layer, value_head, state_tile,
+        static_cast<int>(context.thread() % kItemThreads), active, key[sub], reduction[sub],
+        [&] { context.sync(); });
 }
 
 #endif

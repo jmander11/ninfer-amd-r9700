@@ -337,11 +337,12 @@ int qualify_chunked_pressure(const std::filesystem::path& artifact, std::string_
     // It cannot finish beside the peer's committed prompt, even if all unused
     // peer entitlement is reclaimed. Either lifetime fits after evacuation.
     static_assert(pages(first_raw_prompt + 8192 - 1) + pages(second_raw_prompt) < pages(raw_pool));
-    static_assert(pages(first_raw_prompt + raw_output - 1) + pages(second_raw_prompt) > pages(raw_pool));
+    static_assert(pages(first_raw_prompt + raw_output - 1) + pages(second_raw_prompt) >
+                  pages(raw_pool));
     static_assert(pages(second_raw_prompt + raw_output - 1) <= pages(raw_pool));
     const auto context = reasoning ? 16384U : raw_pool;
-    const auto pool = reasoning ? 18432U : raw_pool;
-    const auto output = reasoning ? 12000U : raw_output;
+    const auto pool    = reasoning ? 18432U : raw_pool;
+    const auto output  = reasoning ? 12000U : raw_output;
     ninfer::EngineOptions options;
     options.kv_cache_format       = ninfer::qual::kv_cache_format_from_environment();
     options.artifact_path         = artifact;
@@ -366,7 +367,8 @@ int qualify_chunked_pressure(const std::filesystem::path& artifact, std::string_
             std::this_thread::sleep_for(std::chrono::seconds(2));
             const auto now = engine.runtime_stats();
             if (now.decode_ready_requests + now.kv_growth_blocked_requests == 2 &&
-                now.kv_live_suspensions == 0) simultaneous.store(true);
+                now.kv_live_suspensions == 0)
+                simultaneous.store(true);
             if (now.computed_prefill_tokens != previous.computed_prefill_tokens ||
                 now.committed_decode_tokens != previous.committed_decode_tokens) {
                 changed = std::chrono::steady_clock::now();
@@ -428,7 +430,8 @@ int qualify_chunked_pressure(const std::filesystem::path& artifact, std::string_
     observer.request_stop();
     observer.join();
     require(!stalled.load(), "pressure made no prefill/decode progress for 45 seconds");
-    if (!reasoning) require(simultaneous.load(), "both raw pressure requests were never resident together");
+    if (!reasoning)
+        require(simultaneous.load(), "both raw pressure requests were never resident together");
     if (reasoning) {
         for (const auto* result : {&first_result, &second_result}) {
             require(result->reasoning_limit.used_tokens == 32 &&
@@ -460,8 +463,9 @@ int qualify_chunked_pressure(const std::filesystem::path& artifact, std::string_
             "post-pressure request could not use released live resources");
     std::cout << "chunked_pressure: PASS backend=" << backend << " reasoning=" << reasoning
               << " C2 pool=" << pool << " context=" << context << " output=" << output
-              << "x2 plus queued replacement; simultaneous=" << simultaneous.load() << " extensions="
-              << stats.kv_window_extensions << " suspensions=" << stats.kv_live_suspensions
+              << "x2 plus queued replacement; simultaneous=" << simultaneous.load()
+              << " extensions=" << stats.kv_window_extensions
+              << " suspensions=" << stats.kv_live_suspensions
               << " resumes=" << stats.kv_live_resumes
               << "; lifecycle/budget check, not cross-batch numerical parity\n";
     return 0;

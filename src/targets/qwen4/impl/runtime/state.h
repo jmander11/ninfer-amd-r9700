@@ -22,7 +22,8 @@ private:
     friend class ProgramParityAccess;
     void attach_pool(KvCacheFormat codec, std::uint32_t pages);
     void detach_pool();
-    void open(int lane, int reserve_tokens, bool reset_state = true, std::uint32_t minimum_pages = 0);
+    void open(int lane, int reserve_tokens, bool reset_state = true,
+              std::uint32_t minimum_pages = 0);
     void close(int lane);
     void check_append(int lane, int count) const;
     void materialize_append(int lane, int count);
@@ -37,13 +38,15 @@ private:
     Tensor ple_history_, tail_logits_;
     DeviceBuffer qsa_backing_;
     std::optional<QsaCache> qsa_;
+
     struct Lane {
         std::optional<QsaLane> qsa;
         int reserve_tokens = 0;
-        int draft_pending = 0; // committed taps not yet projected into the BF16 ring
-        bool healthy = false;
-        bool tail_ready = false;
+        int draft_pending  = 0; // committed taps not yet projected into the BF16 ring
+        bool healthy       = false;
+        bool tail_ready    = false;
     };
+
     std::array<Lane, kMaxLanes> members_;
 };
 

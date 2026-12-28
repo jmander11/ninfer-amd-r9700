@@ -29,7 +29,8 @@ PleRowUploads::Frame::Frame(std::size_t capacity) : bytes(capacity) {
 
 PleRowUploads::Frame::~Frame() {
     if (hipEventSynchronize(done) != hipSuccess) {
-        std::fputs("Qwen4: cannot establish PLE upload completion; terminating before freeing DMA frames\n",
+        std::fputs("Qwen4: cannot establish PLE upload completion; terminating before freeing DMA "
+                   "frames\n",
                    stderr);
         std::abort();
     }
@@ -39,18 +40,21 @@ PleRowUploads::Frame::~Frame() {
 PleRowUploads::PleRowUploads(std::int32_t max_part_tokens)
     : frames_{Frame(frame_bytes(max_part_tokens)), Frame(frame_bytes(max_part_tokens))} {}
 
-void PleRowUploads::upload(PleRowFeeder& feeder, std::int32_t part, Tensor& rows, hipStream_t stream) {
+void PleRowUploads::upload(PleRowFeeder& feeder, std::int32_t part, Tensor& rows,
+                           hipStream_t stream) {
     const auto src = feeder.part_rows(part);
-    auto& frame = frames_[next_];
+    auto& frame    = frames_[next_];
     if (!rows.data || rows.dtype != DType::U8 || !rows.is_contiguous() ||
         rows.bytes() != src.size() || src.size() > frame.bytes.size()) {
-        throw std::invalid_argument("PleRowUploads: invalid device tensor or part exceeds capacity");
+        throw std::invalid_argument(
+            "PleRowUploads: invalid device tensor or part exceeds capacity");
     }
     check_hip(hipEventSynchronize(frame.done), "wait for PLE upload frame");
     // Both host pointers are ready on this thread; no stream-ordered host callback is needed.
     std::memcpy(frame.bytes.data(), src.data(), src.size());
-    check_hip(hipMemcpyAsync(rows.data, frame.bytes.data(), src.size(), hipMemcpyHostToDevice, stream),
-              "upload PLE rows");
+    check_hip(
+        hipMemcpyAsync(rows.data, frame.bytes.data(), src.size(), hipMemcpyHostToDevice, stream),
+        "upload PLE rows");
     const auto status = hipEventRecord(frame.done, stream);
     if (status != hipSuccess) {
         drain_or_abort(stream); // No event owns the submitted copy on this path.

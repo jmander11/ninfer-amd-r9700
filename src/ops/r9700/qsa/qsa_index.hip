@@ -12,16 +12,16 @@ namespace {
 
 using namespace qsa_detail;
 using namespace r9700::kv;
-constexpr int kWave = 32;
-constexpr int kDim = kQsaIndexHeadDim;
-constexpr int kHeads = kQsaIndexQueryHeads;
-constexpr int kQuery = kHeads * kDim;
-constexpr int kPage = kPagedKVPageSize;
-constexpr int kBlock = kQsaBlockTokens;
+constexpr int kWave    = 32;
+constexpr int kDim     = kQsaIndexHeadDim;
+constexpr int kHeads   = kQsaIndexQueryHeads;
+constexpr int kQuery   = kHeads * kDim;
+constexpr int kPage    = kPagedKVPageSize;
+constexpr int kBlock   = kQsaBlockTokens;
 constexpr int kThreads = 256, kWaves = kThreads / kWave;
-constexpr int kRadix = 256;
-constexpr int kSelectTile = 4096;
-constexpr int kScratchAlignment = 256;
+constexpr int kRadix              = 256;
+constexpr int kSelectTile         = 4096;
+constexpr int kScratchAlignment   = 256;
 constexpr std::size_t kScoreBytes = 64U << 20;
 constexpr int kPanelQueries = 16, kPanelKeys = 64;
 constexpr int kDecodeKeys = 64;
@@ -48,28 +48,35 @@ Plan plan(int width, int rows, int max_visible, QsaSelectBudget budget) {
         max_visible > kQsaMaximumContext || (k != 512 && k != 1024 && k != 2048)) {
         throw std::invalid_argument("QSA index panel, context or budget is invalid");
     }
-    Plan p{.budget = k, .blocks = max_visible / kBlock, .queries = width * rows,
-           .slab = 0, .tiles = 0, .score_offset = 0, .hist_offset = 0, .tile_offset = 0,
-           .threshold_offset = 0, .bytes = 0};
+    Plan p{.budget           = k,
+           .blocks           = max_visible / kBlock,
+           .queries          = width * rows,
+           .slab             = 0,
+           .tiles            = 0,
+           .score_offset     = 0,
+           .hist_offset      = 0,
+           .tile_offset      = 0,
+           .threshold_offset = 0,
+           .bytes            = 0};
     if (p.blocks <= k) return p;
     const auto row_bytes = p.blocks * sizeof(float);
-    p.slab = std::min(p.queries, static_cast<int>(kScoreBytes / row_bytes));
+    p.slab               = std::min(p.queries, static_cast<int>(kScoreBytes / row_bytes));
     // All full slabs of a prefill panel consist of whole query tiles. At native context
     // even the smallest multi-slab chunk holds at least 64 queries.
     if (width > kQsaMaximumVerifyWidth && p.slab < p.queries)
         p.slab = (p.slab / kPanelQueries) * kPanelQueries;
     // A shorter envelope can hold more queries per slab, so tiled selector
     // metadata can make total scratch peak before the maximum context.
-    p.tiles = ceil_div(p.blocks, kSelectTile);
+    p.tiles        = ceil_div(p.blocks, kSelectTile);
     p.score_offset = p.queries * kQuery * sizeof(float);
-    p.hist_offset = p.score_offset + p.slab * row_bytes;
+    p.hist_offset  = p.score_offset + p.slab * row_bytes;
     if (p.tiles == 1) {
         p.bytes = p.hist_offset; // the selector keeps its digits and cutoff in LDS
         return p;
     }
-    p.tile_offset = p.hist_offset + p.slab * p.tiles * kRadix * sizeof(int);
+    p.tile_offset      = p.hist_offset + p.slab * p.tiles * kRadix * sizeof(int);
     p.threshold_offset = p.tile_offset + p.slab * p.tiles * sizeof(TileCount);
-    p.bytes = p.threshold_offset + p.slab * sizeof(Threshold);
+    p.bytes            = p.threshold_offset + p.slab * sizeof(Threshold);
     return p;
 }
 
@@ -91,8 +98,8 @@ struct Output {
 
 __device__ int visible(Columns c, int token) {
     const int row = token / c.width;
-    return c.results[row].status == 0 && token % c.width < c.results[row].count
-               ? c.slots[token] + 1 : 0;
+    return c.results[row].status == 0 && token % c.width < c.results[row].count ? c.slots[token] + 1
+                                                                                : 0;
 }
 
 __device__ const int* table(Columns c, int row) {
@@ -101,14 +108,15 @@ __device__ const int* table(Columns c, int row) {
 
 __device__ const float* key_ptr(Columns c, const int* pages, int block) {
     return c.sealed + (static_cast<std::size_t>(pages[block / kQsaPageBlocks]) * kQsaPageBlocks +
-                       block % kQsaPageBlocks) * kDim;
+                       block % kQsaPageBlocks) *
+                          kDim;
 }
 
 // Preparation validates the incoming suffix. Confirm the visibility envelope and the
 // *whole* visible table prefix before any consumer can translate it. Unused entitlement and
 // pages past the last active column are deliberately not touched.
 __global__ void validate_prefix(Columns c) {
-    const int row = static_cast<int>(blockIdx.x);
+    const int row   = static_cast<int>(blockIdx.x);
     const auto lane = c.lanes[row];
     __shared__ QsaAppendResult result;
     if (threadIdx.x == 0) result = c.results[row];
@@ -123,14 +131,14 @@ __global__ void validate_prefix(Columns c) {
         if (threadIdx.x == 0) c.results[row].status = Fp8Int4KvAppendInvalidPosition;
         return;
     }
-    const int end = static_cast<int>(lane.first_position) + result.count;
+    const int end   = static_cast<int>(lane.first_position) + result.count;
     const int pages = (end + kPage - 1) / kPage;
     if (static_cast<unsigned>(pages) > lane.mapped_pages) {
         if (threadIdx.x == 0) c.results[row].status = Fp8Int4KvAppendInvalidAddress;
         return;
     }
     const int* mapping = table(c, row);
-    unsigned error = 0;
+    unsigned error     = 0;
     for (int p = static_cast<int>(threadIdx.x); p < pages; p += kThreads) {
         if (static_cast<unsigned>(mapping[p]) >= static_cast<unsigned>(c.physical_pages))
             error = Fp8Int4KvAppendInvalidAddress;
@@ -143,10 +151,10 @@ __global__ void validate_prefix(Columns c) {
 __global__ void normalize_q(Columns c, const hip_bfloat16* raw, const hip_bfloat16* weight,
                             int budget, float* normalized) {
     const int token = static_cast<int>(blockIdx.x);
-    const int row = token / c.width;
-    const int col = token % c.width;
-    const int head = static_cast<int>(threadIdx.x) / kWave;
-    const int lane = static_cast<int>(threadIdx.x) % kWave;
+    const int row   = token / c.width;
+    const int col   = token % c.width;
+    const int head  = static_cast<int>(threadIdx.x) / kWave;
+    const int lane  = static_cast<int>(threadIdx.x) % kWave;
     if (col >= c.results[row].count) return;
     unsigned status = 0;
     if (lane == 0) status = atomicOr(&c.results[row].status, 0U);
@@ -156,7 +164,7 @@ __global__ void normalize_q(Columns c, const hip_bfloat16* raw, const hip_bfloat
     float norm2 = 0.0F;
 #pragma unroll
     for (int v = 0; v < 4; ++v) {
-        q[v] = static_cast<float>(raw[base + v * kWave]);
+        q[v]  = static_cast<float>(raw[base + v * kWave]);
         norm2 = fmaf(q[v], q[v], norm2);
     }
 #pragma unroll
@@ -167,8 +175,8 @@ __global__ void normalize_q(Columns c, const hip_bfloat16* raw, const hip_bfloat
     float sine, cosine;
     index_rope_coefficients(c.positions[(row * 3 + lane % 3) * c.width + col], lane, sine, cosine);
     const float x = q[0];
-    q[0] = x * cosine - q[1] * sine;
-    q[1] = q[1] * cosine + x * sine;
+    q[0]          = x * cosine - q[1] * sine;
+    q[1]          = q[1] * cosine + x * sine;
     if (__ballot(!isfinite(norm2) || !isfinite(q[0]) || !isfinite(q[1]) || !isfinite(q[2]) ||
                  !isfinite(q[3])) != 0) {
         if (lane == 0) atomicOr(&c.results[row].status, Fp8Int4KvAppendNonfiniteInput);
@@ -186,19 +194,21 @@ __device__ int ranked(Columns c, int token, int budget) {
 // Narrow decode/verify: a wave owns one block at a time and amortizes its query
 // loads over eight keys. Vector stripes of a sealed key are coalesced.
 __global__ void __launch_bounds__(kThreads)
-score_decode(Columns c, const float* normalized, int start, int bound, int budget, float* scores) {
+    score_decode(Columns c, const float* normalized, int start, int bound, int budget,
+                 float* scores) {
     const int q = static_cast<int>(blockIdx.y), token = q + start;
-    const int end = ranked(c, token, budget);
-    const int lane = static_cast<int>(threadIdx.x) % kWave;
+    const int end   = ranked(c, token, budget);
+    const int lane  = static_cast<int>(threadIdx.x) % kWave;
     const int first = static_cast<int>(blockIdx.x) * kDecodeKeys;
-    const int wave = static_cast<int>(threadIdx.x) / kWave;
+    const int wave  = static_cast<int>(threadIdx.x) / kWave;
     if (first + wave >= end) return;
     const int* pages = table(c, token / c.width);
     float query[kHeads][4];
 #pragma unroll
     for (int h = 0; h < kHeads; ++h) {
 #pragma unroll
-        for (int v = 0; v < 4; ++v) query[h][v] = normalized[token * kQuery + h * kDim + v * kWave + lane];
+        for (int v = 0; v < 4; ++v)
+            query[h][v] = normalized[token * kQuery + h * kDim + v * kWave + lane];
     }
     for (int b = first + wave; b < min(first + kDecodeKeys, end); b += kWaves) {
         const float* key = key_ptr(c, pages, b);
@@ -213,7 +223,8 @@ score_decode(Columns c, const float* normalized, int start, int bound, int budge
 #pragma unroll
         for (int h = 0; h < kHeads; ++h) {
 #pragma unroll
-            for (int delta = kWave / 2; delta > 0; delta /= 2) dots[h] += __shfl_xor(dots[h], delta, kWave);
+            for (int delta = kWave / 2; delta > 0; delta /= 2)
+                dots[h] += __shfl_xor(dots[h], delta, kWave);
             sum += fmaxf(0.0F, dots[h]);
         }
         if (lane == 0) scores[q * bound + b] = sum;
@@ -224,9 +235,10 @@ score_decode(Columns c, const float* normalized, int start, int bound, int budge
 // Each thread owns 4 heads x 4 keys. Transpose on ingress so one vector
 // load from each LDS tile feeds sixteen FP32 FMAs per feature.
 using Float4 = float __attribute__((ext_vector_type(4)));
+
 __global__ void __launch_bounds__(kThreads)
-score_panel(Columns c, const float* normalized, int start, int count, int bound, int budget,
-            float* scores) {
+    score_panel(Columns c, const float* normalized, int start, int count, int bound, int budget,
+                float* scores) {
     __shared__ alignas(16) float keys[kWave][kPanelKeys];
     __shared__ alignas(16) float queries[kPanelQueries][kWave][kHeads];
     __shared__ int limits[kPanelQueries];
@@ -239,7 +251,7 @@ score_panel(Columns c, const float* normalized, int start, int count, int bound,
     // Causal lengths increase monotonically over the active columns of this row.
     if (t == 0) {
         const int last = min(min(q0 + kPanelQueries, count), c.results[0].count - start) - 1;
-        tile_limit = last >= q0 ? ranked(c, start + last, budget) : 0;
+        tile_limit     = last >= q0 ? ranked(c, start + last, budget) : 0;
     }
     __syncthreads();
     const int last = tile_limit;
@@ -252,26 +264,27 @@ score_panel(Columns c, const float* normalized, int start, int count, int bound,
 #pragma unroll
     for (int j = 0; j < kPanelKeys / kWaves; ++j) {
         const int key = b0 + j * kWaves + wave;
-        key_src[j] = key < last ? key_ptr(c, pages, key) + lane : nullptr;
+        key_src[j]    = key < last ? key_ptr(c, pages, key) + lane : nullptr;
     }
 #pragma unroll
     for (int j = 0; j < kPanelQueries * kHeads / kWaves; ++j) {
-        const int i = j * kWaves + wave;
+        const int i   = j * kWaves + wave;
         const int row = i / kHeads, head = i % kHeads;
-        q_src[j] = b0 < limits[row] ? normalized + (start + q0 + row) * kQuery + head * kDim + lane : nullptr;
+        q_src[j] = b0 < limits[row] ? normalized + (start + q0 + row) * kQuery + head * kDim + lane
+                                    : nullptr;
     }
     Float4 dot[kHeads]{};
 #pragma unroll 1
     for (int f0 = 0; f0 < kDim; f0 += kWave) {
 #pragma unroll
         for (int j = 0; j < kPanelKeys / kWaves; ++j) {
-            const int key = j * kWaves + wave;
-            const int group = (key / 4) ^ (lane & (groups - 1));
+            const int key                   = j * kWaves + wave;
+            const int group                 = (key / 4) ^ (lane & (groups - 1));
             keys[lane][group * 4 + key % 4] = key_src[j] ? key_src[j][f0] : 0.0F;
         }
 #pragma unroll
         for (int j = 0; j < kPanelQueries * kHeads / kWaves; ++j) {
-            const int i = j * kWaves + wave;
+            const int i                           = j * kWaves + wave;
             queries[i / kHeads][lane][i % kHeads] = q_src[j] ? q_src[j][f0] : 0.0F;
         }
         __syncthreads();
@@ -312,12 +325,12 @@ __device__ int count_digits(const float* scores, int n, unsigned prefix, int shi
     for (int w = 0; w < kWaves; ++w) bins[w][t] = 0;
     __syncthreads();
     for (int i = t; i < n; i += kThreads) {
-        const unsigned key = score_key(scores[i]);
-        const unsigned digit = (key >> shift) & 255U;
-        const bool hit = (key & mask) == prefix;
+        const unsigned key    = score_key(scores[i]);
+        const unsigned digit  = (key >> shift) & 255U;
+        const bool hit        = (key & mask) == prefix;
         const unsigned active = static_cast<unsigned>(__ballot(hit));
         if (active != 0) {
-            const int leader = __ffs(active) - 1;
+            const int leader      = __ffs(active) - 1;
             const unsigned common = __shfl(digit, leader, kWave);
             // Exponent digits and exact ties commonly collide across the wave.
             if (__ballot(hit && digit != common) == 0) {
@@ -337,7 +350,7 @@ __global__ void histogram(Columns c, const float* scores, const Threshold* thres
                           int bound, int budget, int tiles, int shift, int* digits) {
     const int tile = static_cast<int>(blockIdx.x), q = static_cast<int>(blockIdx.y);
     const int first = tile * kSelectTile;
-    const int end = min(first + kSelectTile, ranked(c, start + q, budget));
+    const int end   = min(first + kSelectTile, ranked(c, start + q, budget));
     if (first >= end) return;
     const unsigned prefix = shift == 24 ? 0U : threshold[q].key;
     __shared__ int bins[kWaves][kRadix];
@@ -370,23 +383,23 @@ __device__ void update_threshold(Threshold old, int bin, int sum, int shift, uns
 
 __global__ void choose_digit(Columns c, int start, int budget, int tiles, int shift,
                              const int* digits, Threshold* threshold) {
-    const int q = static_cast<int>(blockIdx.x);
+    const int q      = static_cast<int>(blockIdx.x);
     const int blocks = ranked(c, start + q, budget);
     if (blocks == 0) return;
     const auto old = shift == 24 ? Threshold{0, budget} : threshold[q];
-    const int bin = kRadix - 1 - static_cast<int>(threadIdx.x);
-    int sum = 0;
+    const int bin  = kRadix - 1 - static_cast<int>(threadIdx.x);
+    int sum        = 0;
     for (int i = 0; i < (blocks + kSelectTile - 1) / kSelectTile; ++i)
         sum += digits[(q * tiles + i) * kRadix + bin];
     __shared__ unsigned waves[kWaves];
     update_threshold(old, bin, sum, shift, waves, threshold[q]);
 }
 
-__global__ void count_matches(Columns c, const float* scores, const Threshold* threshold,
-                              int start, int bound, int budget, int tiles, TileCount* counts) {
+__global__ void count_matches(Columns c, const float* scores, const Threshold* threshold, int start,
+                              int bound, int budget, int tiles, TileCount* counts) {
     const int tile = static_cast<int>(blockIdx.x), q = static_cast<int>(blockIdx.y);
     const int first = tile * kSelectTile;
-    const int end = min(first + kSelectTile, ranked(c, start + q, budget));
+    const int end   = min(first + kSelectTile, ranked(c, start + q, budget));
     if (first >= end) return;
     const unsigned cut = threshold[q].key;
     int above = 0, equal = 0;
@@ -397,14 +410,15 @@ __global__ void count_matches(Columns c, const float* scores, const Threshold* t
     }
     __shared__ unsigned waves[kWaves];
     const unsigned through = inclusive_sum(above + (equal << 16), waves);
-    if (threadIdx.x == kThreads - 1) counts[q * tiles + tile] = {int(through & 65535U), int(through >> 16)};
+    if (threadIdx.x == kThreads - 1)
+        counts[q * tiles + tile] = {int(through & 65535U), int(through >> 16)};
 }
 
 __device__ void list_suffix(Output out, int token, int visible_tokens, int budget) {
     const int blocks = visible_tokens / kBlock;
     const int listed = blocks > budget ? kBlock * budget : 0;
-    const int skip = max(0, kBlock * (blocks - budget));
-    const int count = visible_tokens - skip;
+    const int skip   = max(0, kBlock * (blocks - budget));
+    const int count  = visible_tokens - skip;
     if (threadIdx.x == 0) out.count[token] = count;
     int* dst = out.ids + static_cast<std::size_t>(token) * out.capacity;
     for (int i = listed + static_cast<int>(threadIdx.x); i < out.capacity; i += kThreads)
@@ -422,10 +436,10 @@ __global__ void prepare_output(Columns c, Output out, int start, int budget, int
         int before = 0, ties = 0;
         const int keep = threshold[q].rank;
         for (int i = 0; i < (blocks + kSelectTile - 1) / kSelectTile; ++i) {
-            auto& entry = counts[q * tiles + i];
+            auto& entry               = counts[q * tiles + i];
             const auto [above, equal] = entry;
-            const int take = min(equal, keep - ties);
-            entry = {before, take};
+            const int take            = min(equal, keep - ties);
+            entry                     = {before, take};
             before += above + take;
             ties += take;
         }
@@ -433,17 +447,18 @@ __global__ void prepare_output(Columns c, Output out, int start, int budget, int
     list_suffix(out, token, n, budget);
 }
 
-__device__ void scatter_tile(int* ids, const float* scores, int first, int blocks,
-                             unsigned cut, int before, int ties, unsigned* waves,
-                             unsigned& totals) {
+__device__ void scatter_tile(int* ids, const float* scores, int first, int blocks, unsigned cut,
+                             int before, int ties, unsigned* waves, unsigned& totals) {
     for (int i = 0; i < blocks; i += kThreads) {
-        const int b = i + static_cast<int>(threadIdx.x);
+        const int b      = i + static_cast<int>(threadIdx.x);
         const unsigned x = b < blocks ? score_key(scores[b]) : 0U;
         const bool above = b < blocks && x > cut, equal = b < blocks && x == cut;
-        const auto through = inclusive_sum(static_cast<unsigned>(above) + (static_cast<unsigned>(equal) << 16), waves);
+        const auto through = inclusive_sum(
+            static_cast<unsigned>(above) + (static_cast<unsigned>(equal) << 16), waves);
         const int seen_equal = static_cast<int>(through >> 16);
         if (above || (equal && seen_equal <= ties)) {
-            const int offset = kBlock * (before + static_cast<int>(through & 65535U) + min(ties, seen_equal) - 1);
+            const int offset =
+                kBlock * (before + static_cast<int>(through & 65535U) + min(ties, seen_equal) - 1);
 #pragma unroll
             for (int s = 0; s < kBlock; ++s) ids[offset + s] = kBlock * (first + b) + s;
         }
@@ -456,25 +471,24 @@ __device__ void scatter_tile(int* ids, const float* scores, int first, int block
     }
 }
 
-__global__ void list_matches(Columns c, Output out, const float* scores,
-                             const Threshold* threshold, int start, int bound,
-                             int budget, int tiles, const TileCount* counts) {
+__global__ void list_matches(Columns c, Output out, const float* scores, const Threshold* threshold,
+                             int start, int bound, int budget, int tiles, const TileCount* counts) {
     const int tile = static_cast<int>(blockIdx.x), q = static_cast<int>(blockIdx.y);
     const int first = tile * kSelectTile, token = q + start;
     const int end = min(first + kSelectTile, ranked(c, token, budget));
     if (first >= end) return;
     const auto entry = counts[q * tiles + tile];
-    const auto cut = threshold[q].key;
-    int* ids = out.ids + static_cast<std::size_t>(token) * out.capacity;
+    const auto cut   = threshold[q].key;
+    int* ids         = out.ids + static_cast<std::size_t>(token) * out.capacity;
     __shared__ unsigned waves[kWaves], totals;
-    scatter_tile(ids, scores + q * bound + first, first, end - first, cut, entry.above,
-                 entry.equal, waves, totals);
+    scatter_tile(ids, scores + q * bound + first, first, end - first, cut, entry.above, entry.equal,
+                 waves, totals);
 }
 
 // A single score tile needs neither inter-workgroup histograms nor launches for
 // the individual radix digits. Keep its score row and cutoff local to the CTA.
-__global__ void select_short(Columns c, Output out, const float* scores, int start,
-                             int bound, int budget) {
+__global__ void select_short(Columns c, Output out, const float* scores, int start, int bound,
+                             int budget) {
     const int q = static_cast<int>(blockIdx.x), token = q + start;
     const int n = visible(c, token), blocks = n / kBlock;
     list_suffix(out, token, n, budget);
@@ -488,12 +502,12 @@ __global__ void select_short(Columns c, Output out, const float* scores, int sta
     if (t == 0) threshold = {0, budget};
     __syncthreads();
     for (int shift = 24; shift >= 0; shift -= 8) {
-        const auto old = threshold;
+        const auto old        = threshold;
         const int digit_count = count_digits(row, blocks, old.key, shift, bins);
         // The histogram is in ascending order; exchange the digit counts across
         // threads through the histogram to search it from largest to smallest.
         const int bin = kRadix - 1 - t;
-        bins[0][t] = digit_count;
+        bins[0][t]    = digit_count;
         __syncthreads();
         const int sum = bins[0][bin];
         update_threshold(old, bin, sum, shift, waves, threshold);
@@ -515,13 +529,16 @@ void qsa_index_select(const Tensor& index_q, const Tensor& q_norm, const QsaAppe
                       const Tensor& selected_ids, const Tensor& selected_count, DeviceSpan scratch,
                       hipStream_t stream) {
     const int w = panel.slots.ne[0], b = panel.slots.ne[1];
-    const auto p = plan(w, b, max_visible_tokens, budget);
+    const auto p       = plan(w, b, max_visible_tokens, budget);
     const auto& tables = layer.block_tables();
     if (stream == nullptr || max_visible_tokens > tables.ne[0] * kPage || b > tables.ne[1] ||
-        panel.lanes == nullptr || reinterpret_cast<std::uintptr_t>(panel.lanes) % alignof(QsaAppendLane) != 0 ||
-        panel.results == nullptr || reinterpret_cast<std::uintptr_t>(panel.results) % alignof(QsaAppendResult) != 0 ||
-        (p.bytes != 0 && (scratch.data == nullptr || scratch.bytes < p.bytes ||
-                          reinterpret_cast<std::uintptr_t>(scratch.data) % kScratchAlignment != 0))) {
+        panel.lanes == nullptr ||
+        reinterpret_cast<std::uintptr_t>(panel.lanes) % alignof(QsaAppendLane) != 0 ||
+        panel.results == nullptr ||
+        reinterpret_cast<std::uintptr_t>(panel.results) % alignof(QsaAppendResult) != 0 ||
+        (p.bytes != 0 &&
+         (scratch.data == nullptr || scratch.bytes < p.bytes ||
+          reinterpret_cast<std::uintptr_t>(scratch.data) % kScratchAlignment != 0))) {
         throw std::invalid_argument("QSA index table, stream, panel or scratch is invalid");
     }
     const int capacity = qsa_selected_capacity(budget);
@@ -533,7 +550,8 @@ void qsa_index_select(const Tensor& index_q, const Tensor& q_norm, const QsaAppe
     require_tensor(selected_count, DType::I32, {w, b, 1, 1}, alignof(int));
     const auto ingress = panel_inputs(panel);
     const std::array inputs{range(index_q), range(q_norm), ingress[0], ingress[1], ingress[2]};
-    const std::array writes{range(selected_ids), range(selected_count), result_range(panel), range(scratch.data, p.bytes)};
+    const std::array writes{range(selected_ids), range(selected_count), result_range(panel),
+                            range(scratch.data, p.bytes)};
     for (std::size_t i = 0; i < writes.size(); ++i) {
         for (auto r : inputs) disjoint(writes[i], r);
         for (std::size_t j = 0; j < i; ++j) disjoint(writes[i], writes[j]);
@@ -541,62 +559,72 @@ void qsa_index_select(const Tensor& index_q, const Tensor& q_norm, const QsaAppe
     check_pool_aliases(*layer.pool_, writes);
     check_pool_aliases(*layer.pool_, inputs);
 
-    const Columns c{static_cast<const int*>(panel.slots.data), static_cast<const int*>(panel.positions.data),
-                    panel.lanes, panel.results, static_cast<const int*>(tables.data),
-                    static_cast<const float*>(layer.block_keys().data), w, tables.ne[0], tables.ne[1],
-                    layer.block_keys().ne[2], max_visible_tokens};
-    const Output out{static_cast<int*>(selected_ids.data), static_cast<int*>(selected_count.data), capacity};
+    const Columns c{static_cast<const int*>(panel.slots.data),
+                    static_cast<const int*>(panel.positions.data),
+                    panel.lanes,
+                    panel.results,
+                    static_cast<const int*>(tables.data),
+                    static_cast<const float*>(layer.block_keys().data),
+                    w,
+                    tables.ne[0],
+                    tables.ne[1],
+                    layer.block_keys().ne[2],
+                    max_visible_tokens};
+    const Output out{static_cast<int*>(selected_ids.data), static_cast<int*>(selected_count.data),
+                     capacity};
     hipLaunchKernelGGL(validate_prefix, dim3(b), dim3(kThreads), 0, stream, c);
     HIP_CHECK(hipGetLastError());
     if (p.bytes == 0) {
-        hipLaunchKernelGGL(prepare_output, dim3(p.queries), dim3(kThreads), 0, stream,
-                           c, out, 0, p.budget, 0, nullptr, nullptr);
+        hipLaunchKernelGGL(prepare_output, dim3(p.queries), dim3(kThreads), 0, stream, c, out, 0,
+                           p.budget, 0, nullptr, nullptr);
         HIP_CHECK(hipGetLastError());
         return;
     }
-    auto* storage = static_cast<std::byte*>(scratch.data);
-    auto* query = reinterpret_cast<float*>(storage);
-    auto* scores = reinterpret_cast<float*>(storage + p.score_offset);
-    auto* digits = reinterpret_cast<int*>(storage + p.hist_offset);
-    auto* counts = reinterpret_cast<TileCount*>(storage + p.tile_offset);
+    auto* storage   = static_cast<std::byte*>(scratch.data);
+    auto* query     = reinterpret_cast<float*>(storage);
+    auto* scores    = reinterpret_cast<float*>(storage + p.score_offset);
+    auto* digits    = reinterpret_cast<int*>(storage + p.hist_offset);
+    auto* counts    = reinterpret_cast<TileCount*>(storage + p.tile_offset);
     auto* threshold = reinterpret_cast<Threshold*>(storage + p.threshold_offset);
     hipLaunchKernelGGL(normalize_q, dim3(p.queries), dim3(kHeads * kWave), 0, stream, c,
-                       static_cast<const hip_bfloat16*>(index_q.data), static_cast<const hip_bfloat16*>(q_norm.data),
-                       p.budget, query);
+                       static_cast<const hip_bfloat16*>(index_q.data),
+                       static_cast<const hip_bfloat16*>(q_norm.data), p.budget, query);
     HIP_CHECK(hipGetLastError());
     for (int start = 0; start < p.queries; start += p.slab) {
         const int n = std::min(p.slab, p.queries - start);
         if (w > kQsaMaximumVerifyWidth) {
-            hipLaunchKernelGGL(score_panel, dim3(ceil_div(p.blocks, kPanelKeys), ceil_div(n, kPanelQueries)),
-                               dim3(kThreads), 0, stream, c, query, start, n, p.blocks, p.budget, scores);
+            hipLaunchKernelGGL(
+                score_panel, dim3(ceil_div(p.blocks, kPanelKeys), ceil_div(n, kPanelQueries)),
+                dim3(kThreads), 0, stream, c, query, start, n, p.blocks, p.budget, scores);
         } else {
-            hipLaunchKernelGGL(score_decode, dim3(ceil_div(p.blocks, kDecodeKeys), n), dim3(kThreads),
-                               0, stream, c, query, start, p.blocks, p.budget, scores);
+            hipLaunchKernelGGL(score_decode, dim3(ceil_div(p.blocks, kDecodeKeys), n),
+                               dim3(kThreads), 0, stream, c, query, start, p.blocks, p.budget,
+                               scores);
         }
         HIP_CHECK(hipGetLastError());
         if (p.tiles == 1) {
-            hipLaunchKernelGGL(select_short, dim3(n), dim3(kThreads), 0, stream,
-                               c, out, scores, start, p.blocks, p.budget);
+            hipLaunchKernelGGL(select_short, dim3(n), dim3(kThreads), 0, stream, c, out, scores,
+                               start, p.blocks, p.budget);
             HIP_CHECK(hipGetLastError());
             continue;
         }
         const dim3 grid(p.tiles, n);
         for (int shift = 24; shift >= 0; shift -= 8) {
-            hipLaunchKernelGGL(histogram, grid, dim3(kThreads), 0, stream,
-                               c, scores, threshold, start, p.blocks, p.budget, p.tiles, shift, digits);
+            hipLaunchKernelGGL(histogram, grid, dim3(kThreads), 0, stream, c, scores, threshold,
+                               start, p.blocks, p.budget, p.tiles, shift, digits);
             HIP_CHECK(hipGetLastError());
-            hipLaunchKernelGGL(choose_digit, dim3(n), dim3(kThreads), 0, stream,
-                               c, start, p.budget, p.tiles, shift, digits, threshold);
+            hipLaunchKernelGGL(choose_digit, dim3(n), dim3(kThreads), 0, stream, c, start, p.budget,
+                               p.tiles, shift, digits, threshold);
             HIP_CHECK(hipGetLastError());
         }
-        hipLaunchKernelGGL(count_matches, grid, dim3(kThreads), 0, stream,
-                           c, scores, threshold, start, p.blocks, p.budget, p.tiles, counts);
+        hipLaunchKernelGGL(count_matches, grid, dim3(kThreads), 0, stream, c, scores, threshold,
+                           start, p.blocks, p.budget, p.tiles, counts);
         HIP_CHECK(hipGetLastError());
-        hipLaunchKernelGGL(prepare_output, dim3(n), dim3(kThreads), 0, stream,
-                           c, out, start, p.budget, p.tiles, threshold, counts);
+        hipLaunchKernelGGL(prepare_output, dim3(n), dim3(kThreads), 0, stream, c, out, start,
+                           p.budget, p.tiles, threshold, counts);
         HIP_CHECK(hipGetLastError());
-        hipLaunchKernelGGL(list_matches, grid, dim3(kThreads), 0, stream,
-                           c, out, scores, threshold, start, p.blocks, p.budget, p.tiles, counts);
+        hipLaunchKernelGGL(list_matches, grid, dim3(kThreads), 0, stream, c, out, scores, threshold,
+                           start, p.blocks, p.budget, p.tiles, counts);
         HIP_CHECK(hipGetLastError());
     }
 }

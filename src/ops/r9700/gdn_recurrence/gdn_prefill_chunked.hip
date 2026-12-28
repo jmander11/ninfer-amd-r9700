@@ -161,8 +161,8 @@ __global__ __launch_bounds__(kWaves *
                       4 * lane]) = *reinterpret_cast<const uint2*>(normalized);
             if (lane == 0) {
                 const float query_inverse = rsqrtf(query_sum + kEpsilon);
-                const float query_scale = query_inverse * scale * live;
-                sh.query_scale[i] = kValueHeads == 32 ? query_inverse * live : query_scale;
+                const float query_scale   = query_inverse * scale * live;
+                sh.query_scale[i]         = kValueHeads == 32 ? query_inverse * live : query_scale;
                 query_scales[(std::size_t(chunk) * kQHeads + query_head) * kChunk + i] =
                     query_scale;
             }
@@ -230,11 +230,11 @@ __global__ __launch_bounds__(kWaves *
                 const int j       = 16 * J + 8 * half + e;
                 const float decay = expf(sh.b[h][i] - sh.b[h][j]);
                 // Qwen4 applies the inverse norm before BF16 -> FP16, then scales the dot.
-                values[e] = query_job
-                                ? _Float16(i >= j ? (kValueHeads == 32 ? scale : sh.query_scale[i]) *
-                                                         decay * acc[e]
-                                                   : 0.0F)
-                                : _Float16(i > j ? sh.beta[h][i] * decay * acc[e] : 0.0F);
+                values[e] =
+                    query_job ? _Float16(i >= j ? (kValueHeads == 32 ? scale : sh.query_scale[i]) *
+                                                      decay * acc[e]
+                                                : 0.0F)
+                              : _Float16(i > j ? sh.beta[h][i] * decay * acc[e] : 0.0F);
             }
             _Float16* tile =
                 query_job ? &chunk_records[h].tiles[(kQueryKey + query_key_tile(I, J)) * kTile]
@@ -627,7 +627,7 @@ __global__ __launch_bounds__(kWaves *
                 const int i       = 16 * I + 8 * half + e;
                 const float decay = expf(sh.b[i] - sh.b[j]);
                 if (query_job) {
-                    const float q_scale = kValueHeads == 32 ? scale : sh.query_scale[i];
+                    const float q_scale   = kValueHeads == 32 ? scale : sh.query_scale[i];
                     sh.p[i * kTPitch + j] = _Float16(i >= j ? q_scale * decay * acc[e] : 0.0F);
                 } else {
                     sh.a[i * kTPitch + j] = _Float16(i > j ? sh.beta[i] * decay * acc[e] : 0.0F);
@@ -701,10 +701,10 @@ __global__ __launch_bounds__(kWaves *
         // O = (scale Gamma q / |q|) S^T + P V'.
 #pragma unroll
         for (int I = 0; I < 4; ++I) {
-            const int token    = 16 * I + n;
-            const bool valid   = t0 + token < width;
-            const float q_scale = kValueHeads == 32 ? sh.query_scale[token] * scale
-                                                   : sh.query_scale[token];
+            const int token  = 16 * I + n;
+            const bool valid = t0 + token < width;
+            const float q_scale =
+                kValueHeads == 32 ? sh.query_scale[token] * scale : sh.query_scale[token];
             const float factor = q_scale * sh.gamma[token];
             const hip_bfloat16* query_row =
                 q + (std::size_t(t0 + token) * kQHeads + query_head) * kDim + 8 * half;
@@ -764,10 +764,10 @@ static_assert(kChunkedMaximumWidth == 0x7fffffff / (kValueHeads * kDim));
 
 template <int kValueHeads>
 static hipError_t launch_prefill(const hip_bfloat16* query, const hip_bfloat16* key,
-                           const hip_bfloat16* value, const float* g, const float* beta,
-                           const float* state_in, float* state_out, hip_bfloat16* output,
-                           std::int32_t width, float scale, void* workspace,
-                           hipStream_t stream) noexcept {
+                                 const hip_bfloat16* value, const float* g, const float* beta,
+                                 const float* state_in, float* state_out, hip_bfloat16* output,
+                                 std::int32_t width, float scale, void* workspace,
+                                 hipStream_t stream) noexcept {
     if (query == nullptr || key == nullptr || value == nullptr || g == nullptr || beta == nullptr ||
         state_in == nullptr || state_out == nullptr || output == nullptr ||
         width < kChunkedMinimumWidth || width > kChunkedMaximumWidth || !std::isfinite(scale) ||
@@ -776,8 +776,9 @@ static hipError_t launch_prefill(const hip_bfloat16* query, const hip_bfloat16* 
         return hipErrorInvalidValue;
     }
     if (width < kPreparedMinimumWidth) {
-        hipLaunchKernelGGL((direct_kernel<kValueHeads>), dim3(kValueHeads), dim3(kWaves * 32), 0, stream, query,
-                           key, value, g, beta, state_in, state_out, output, width, scale);
+        hipLaunchKernelGGL((direct_kernel<kValueHeads>), dim3(kValueHeads), dim3(kWaves * 32), 0,
+                           stream, query, key, value, g, beta, state_in, state_out, output, width,
+                           scale);
         return hipGetLastError();
     }
     if (workspace == nullptr || reinterpret_cast<std::uintptr_t>(workspace) % 16U != 0U) {
@@ -789,12 +790,13 @@ static hipError_t launch_prefill(const hip_bfloat16* query, const hip_bfloat16* 
         reinterpret_cast<float*>(keys + std::size_t(chunks) * kQHeads * kChunk * kDim);
     auto* records =
         reinterpret_cast<ChunkRecord*>(query_scales + std::size_t(chunks) * kQHeads * kChunk);
-    hipLaunchKernelGGL((prepare_chunks<kValueHeads>), dim3(chunks, kQHeads), dim3(kWaves * 32), 0, stream, query,
-                       key, g, beta, keys, query_scales, records, width, scale);
+    hipLaunchKernelGGL((prepare_chunks<kValueHeads>), dim3(chunks, kQHeads), dim3(kWaves * 32), 0,
+                       stream, query, key, g, beta, keys, query_scales, records, width, scale);
     const hipError_t prepare_status = hipGetLastError();
     if (prepare_status != hipSuccess) return prepare_status;
-    hipLaunchKernelGGL((prepared_kernel<kValueHeads>), dim3(kValueHeads), dim3(kWaves * 32), 0, stream, query,
-                       value, state_in, state_out, output, width, keys, query_scales, records);
+    hipLaunchKernelGGL((prepared_kernel<kValueHeads>), dim3(kValueHeads), dim3(kWaves * 32), 0,
+                       stream, query, value, state_in, state_out, output, width, keys, query_scales,
+                       records);
     return hipGetLastError();
 }
 
@@ -804,8 +806,8 @@ hipError_t prefill_chunked(const hip_bfloat16* query, const hip_bfloat16* key,
                            std::int32_t width, float scale, void* workspace, hipStream_t stream,
                            std::int32_t value_heads) noexcept {
     if (value_heads == 32) {
-        return launch_prefill<32>(query, key, value, g, beta, state_in, state_out, output,
-                                  width, scale, workspace, stream);
+        return launch_prefill<32>(query, key, value, g, beta, state_in, state_out, output, width,
+                                  scale, workspace, stream);
     }
     if (value_heads == kValueHeads) {
         return launch_prefill<kValueHeads>(query, key, value, g, beta, state_in, state_out, output,

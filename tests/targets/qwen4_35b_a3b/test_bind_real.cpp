@@ -27,7 +27,7 @@
 
 namespace {
 
-namespace q4 = ninfer::targets::qwen4;
+namespace q4   = ninfer::targets::qwen4;
 namespace leaf = ninfer::targets::qwen4_35b_a3b;
 
 int failures = 0;
@@ -80,8 +80,8 @@ void check_nvfp4(const ninfer::Weight& weight, std::int32_t rows, std::int32_t c
               weight.scale_dtype == ninfer::DType::FP8_E4M3FN && weight.group == 16 &&
               weight.qdata == weight.payload && weight.qdata_bytes == elements / 2 &&
               weight.scales == static_cast<const std::byte*>(weight.payload) + elements / 2 &&
-              weight.scale_bytes == elements / 16 &&
-              std::isfinite(weight.weight_scale_divisor) && weight.weight_scale_divisor > 0.0F,
+              weight.scale_bytes == elements / 16 && std::isfinite(weight.weight_scale_divisor) &&
+              weight.weight_scale_divisor > 0.0F,
           what + " is NVFP4 [" + std::to_string(rows) + "," + std::to_string(columns) + "]");
 }
 
@@ -127,12 +127,12 @@ void check_fused_rows(const ninfer::Weight& weight, std::span<const std::byte> e
     // The artifact contract stores the code rows contiguously, followed by all FP32 scales.
     // Compute both source offsets from the documented shape, not from the bound Weight.
     constexpr std::size_t kRowBytes = 2048;
-    const std::size_t code_bytes = (widths[0] + widths[1] + widths[2] + widths[3]) * kRowBytes;
-    std::size_t first = 0;
+    const std::size_t code_bytes    = (widths[0] + widths[1] + widths[2] + widths[3]) * kRowBytes;
+    std::size_t first               = 0;
     for (const std::size_t width : widths) {
         for (const std::size_t row : {first, first + width - 1}) {
             const std::size_t code_offset = row * kRowBytes;
-            const auto code = to_host<std::byte>(
+            const auto code               = to_host<std::byte>(
                 static_cast<const std::byte*>(weight.qdata) + code_offset, kRowBytes);
             const auto scale = to_host<std::uint32_t>(
                 static_cast<const std::byte*>(weight.scales) + row * sizeof(float), 1);
@@ -148,12 +148,12 @@ void check_fused_rows(const ninfer::Weight& weight, std::span<const std::byte> e
 void check_model(const leaf::LoadedModel& model, const ninfer::artifact::Reader& reader,
                  bool companion) {
     const q4::ModelView& v = model.view();
-    const auto& stats = model.materialization_stats();
+    const auto& stats      = model.materialization_stats();
     check(reader.objects().size() == (companion ? 858 : 792) && stats.resource_count == 6 &&
               stats.tensor_count == (companion ? 848 : 782),
           "closed inventory; routed records and three host n-gram constants are validate-only");
     check_fp8(v.head, q4::kVocabRows, q4::kHidden, "head");
-    const auto head_scales = to_host<std::uint32_t>(v.head.scales, q4::kVocabRows);
+    const auto head_scales  = to_host<std::uint32_t>(v.head.scales, q4::kVocabRows);
     const auto head_payload = reader.payload("text/output_head").data;
     check(std::memcmp(head_scales.data(), head_payload.data() + v.head.qdata_bytes,
                       v.head.scale_bytes) == 0,
@@ -168,7 +168,8 @@ void check_model(const leaf::LoadedModel& model, const ninfer::artifact::Reader&
     check_tensor(v.ple.inject.conv, ninfer::DType::BF16, {q4::kPleConvWidth, q4::kPleChannels},
                  "ple/convolution");
     check_tensor(v.ple.inject.norm_key, ninfer::DType::BF16, {q4::kPleChannels}, "ple/key_norm");
-    check_tensor(v.ple.inject.norm_query, ninfer::DType::BF16, {q4::kPleChannels}, "ple/query_norm");
+    check_tensor(v.ple.inject.norm_query, ninfer::DType::BF16, {q4::kPleChannels},
+                 "ple/query_norm");
     check_tensor(v.ple.inject.norm_conv, ninfer::DType::BF16, {q4::kPleChannels}, "ple/conv_norm");
     for (std::size_t i = 0; i < v.gdn.size(); ++i) {
         const std::string p          = "gdn " + std::to_string(i);
@@ -191,8 +192,8 @@ void check_model(const leaf::LoadedModel& model, const ninfer::artifact::Reader&
         const q4::QsaLayerWeights& q = v.qsa.at(i);
         check_fp8(q.query_key_gate_value, q4::kQsaProjectionRows, q4::kHidden, p + " input");
         // Layers 3,7,... store the Q|K|gate|V groups (not Q|K|V|gate).
-        const auto name = "text/layers/" + std::to_string(4 * i + 3) +
-                          "/attention/query_key_gate_value";
+        const auto name =
+            "text/layers/" + std::to_string(4 * i + 3) + "/attention/query_key_gate_value";
         check_fused_rows(q.query_key_gate_value, reader.payload(name).data, {4096, 512, 4096, 512},
                          name);
         check_tensor(q.index_query, ninfer::DType::BF16, {q4::kHidden, q4::kQsaIndexQueryDim},
@@ -230,9 +231,9 @@ void check_model(const leaf::LoadedModel& model, const ninfer::artifact::Reader&
     }
 
     const auto& records = model.expert_records();
-    const auto* object = reader.find("text/routed_experts/records");
-    check(object && records.record_count == 10240 &&
-              records.record_bytes == 1769472 && records.bytes == 18119393280ULL &&
+    const auto* object  = reader.find("text/routed_experts/records");
+    check(object && records.record_count == 10240 && records.record_bytes == 1769472 &&
+              records.bytes == 18119393280ULL &&
               records.absolute_offset == reader.payload_offset() + object_offset(*object) &&
               stats.file_bytes < records.bytes && stats.h2d_bytes < records.bytes,
           "10,240 NVFP4G16 records are described by file range, not loaded");
@@ -248,10 +249,11 @@ void check_model(const leaf::LoadedModel& model, const ninfer::artifact::Reader&
     const std::int64_t rows = ngram.head_offsets.back() + ngram.head_sizes.back();
     check(contiguous && rows == 160003086, "n-gram heads are contiguous rows [0, 160,003,086)");
 
-    const auto& resources = model.frontend_resources();
+    const auto& resources     = model.frontend_resources();
     const auto template_bytes = reader.payload("frontend/chat_template.jinja").data;
-    check(resources.chat_template_jinja == std::string_view(
-              reinterpret_cast<const char*>(template_bytes.data()), template_bytes.size()),
+    check(resources.chat_template_jinja ==
+              std::string_view(reinterpret_cast<const char*>(template_bytes.data()),
+                               template_bytes.size()),
           "retained frontend template equals the validated bytes");
 }
 
@@ -262,10 +264,10 @@ void check_real(ninfer::DeviceContext& device, const char* path, bool companion)
     std::array<std::array<std::byte, kRowBytes>, kRows.size()> expected_rows{};
     std::array<std::byte, 256> expected_record_prefix{};
     std::uint64_t embedding_bytes = 0;
-    const auto model = [&] {
+    const auto model              = [&] {
         const Reader reader(path);
         const auto embedding = reader.payload("text/token_embedding").data;
-        embedding_bytes = embedding.size();
+        embedding_bytes      = embedding.size();
         for (std::size_t i = 0; i < kRows.size(); ++i) {
             std::memcpy(expected_rows[i].data(), embedding.data() + kRows[i] * kRowBytes,
                         kRowBytes);
@@ -287,16 +289,17 @@ void check_real(ninfer::DeviceContext& device, const char* path, bool companion)
     HIP_CHECK(hipPointerGetAttributes(&attributes, embedding.payload));
     const auto* host = static_cast<const std::byte*>(attributes.hostPointer);
     check(attributes.type == hipMemoryTypeHost && attributes.devicePointer == embedding.payload &&
-              host != nullptr, "embedding is device-mapped host memory");
+              host != nullptr,
+          "embedding is device-mapped host memory");
     for (std::size_t i = 0; i < kRows.size(); ++i) {
-        check(host && std::memcmp(host + kRows[i] * kRowBytes, expected_rows[i].data(),
-                                  kRowBytes) == 0,
+        check(host &&
+                  std::memcmp(host + kRows[i] * kRowBytes, expected_rows[i].data(), kRowBytes) == 0,
               "embedding row " + std::to_string(kRows[i]) + " survives Reader destruction");
     }
 
-    const auto& records = model->expert_records();
+    const auto& records      = model->expert_records();
     constexpr auto alignment = Reader::direct_io_alignment;
-    const auto page_offset = records.absolute_offset / alignment * alignment;
+    const auto page_offset   = records.absolute_offset / alignment * alignment;
     const auto prefix_offset = records.absolute_offset - page_offset;
     alignas(alignment) std::array<std::byte, 2 * alignment> staged{};
     check(records.file.read_direct(page_offset, staged) == staged.size() &&
@@ -310,11 +313,14 @@ void check_wrong_identity(ninfer::DeviceContext& device, const char* field) {
     using namespace ninfer::test::artifact_fixture;
     Json directory{
         {"identity", {{"model_id", leaf::kModelId}, {"weights_id", leaf::kWeightsId}}},
-        {"objects", Json::array({{{"name", "dummy"}, {"kind", "resource"},
-                                  {"encoding", "raw-bytes-v1"}, {"offset", 0}, {"bytes", 1}}})},
+        {"objects", Json::array({{{"name", "dummy"},
+                                  {"kind", "resource"},
+                                  {"encoding", "raw-bytes-v1"},
+                                  {"offset", 0},
+                                  {"bytes", 1}}})},
     };
     directory["identity"][field] = "wrong";
-    const auto fixture = write_fixture(directory, field);
+    const auto fixture           = write_fixture(directory, field);
     const ninfer::artifact::Reader reader(fixture.path);
     try {
         const leaf::LoadedModel model(reader, device);
@@ -332,15 +338,15 @@ void check_partial_companions() {
     using ninfer::artifact::Reader;
     Json directory{{"identity", {{"model_id", leaf::kModelId}, {"weights_id", leaf::kWeightsId}}}};
     constexpr std::uint64_t elements = 2048ULL * 10240;
-    constexpr std::uint64_t divisor = elements / 2 + elements / 16;
-    directory["objects"] = Json::array({{{"name", "dflash/feature_projection"},
-                                         {"kind", "tensor"},
-                                         {"format", "NVFP4"},
-                                         {"layout", "blockscale-k16-m128x4-v1"},
-                                         {"shape", {2048, 10240}},
-                                         {"offset", 0},
-                                         {"bytes", divisor + 4}}});
-    const auto sentinel = write_fixture(directory, "qwen4_dflash_sentinel_only");
+    constexpr std::uint64_t divisor  = elements / 2 + elements / 16;
+    directory["objects"]             = Json::array({{{"name", "dflash/feature_projection"},
+                                                     {"kind", "tensor"},
+                                                     {"format", "NVFP4"},
+                                                     {"layout", "blockscale-k16-m128x4-v1"},
+                                                     {"shape", {2048, 10240}},
+                                                     {"offset", 0},
+                                                     {"bytes", divisor + 4}}});
+    const auto sentinel              = write_fixture(directory, "qwen4_dflash_sentinel_only");
     {
         // The fixture's code and scale fill bytes are valid; set the divisor to exact FP32 1.
         std::fstream file(sentinel.path, std::ios::in | std::ios::out | std::ios::binary);
@@ -357,8 +363,8 @@ void check_partial_companions() {
             (void)q4::bind_dflash_companion(binder);
             check(false, "sentinel requires the companion peers during binding");
         } catch (const ArtifactError& error) {
-            check(error.what() == std::string_view(
-                      "required artifact object is missing: dflash/context_norm"),
+            check(error.what() ==
+                      std::string_view("required artifact object is missing: dflash/context_norm"),
                   "sentinel with missing peer reports the required companion object");
         }
     }
@@ -369,7 +375,7 @@ void check_partial_companions() {
                                          {"shape", {2048}},
                                          {"offset", 0},
                                          {"bytes", 4096}}});
-    const auto orphan = write_fixture(directory, "qwen4_dflash_orphan");
+    const auto orphan    = write_fixture(directory, "qwen4_dflash_orphan");
     const Reader reader(orphan.path);
     Binder binder(reader);
     check(!q4::bind_dflash_companion(binder), "no sentinel leaves the peer unconsumed");
@@ -377,9 +383,11 @@ void check_partial_companions() {
         (void)binder.finish();
         check(false, "closing the inventory rejects orphan companion objects");
     } catch (const ArtifactError& error) {
-        check(error.what() == std::string_view(
-                  "artifact object was not consumed by the selected target: dflash/context_norm"),
-              "closing the inventory reports the orphan companion object");
+        check(
+            error.what() ==
+                std::string_view(
+                    "artifact object was not consumed by the selected target: dflash/context_norm"),
+            "closing the inventory reports the orphan companion object");
     }
 }
 
@@ -393,7 +401,7 @@ int main(int argc, char** argv) {
             return failures == 0 ? 0 : 1;
         }
         if (argc != 1) { return 2; }
-        const char* base = std::getenv("NINFER_QWEN4_35B_A3B_WEIGHTS");
+        const char* base      = std::getenv("NINFER_QWEN4_35B_A3B_WEIGHTS");
         const char* companion = std::getenv("NINFER_QWEN4_35B_A3B_DFLASH_WEIGHTS");
         if (base == nullptr || *base == '\0' || companion == nullptr || *companion == '\0') {
             std::cout << "skip: set NINFER_QWEN4_35B_A3B_WEIGHTS and "

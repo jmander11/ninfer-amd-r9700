@@ -166,9 +166,9 @@ struct GeneratedRound {
 
 struct KvGpuPoolSnapshot {
     std::uint32_t page_group_count = 0;
-    std::uint32_t entitled_pages = 0;
-    std::uint32_t mapped_pages = 0;
-    std::uint32_t free_pages = 0;
+    std::uint32_t entitled_pages   = 0;
+    std::uint32_t mapped_pages     = 0;
+    std::uint32_t free_pages       = 0;
 };
 
 struct KvGpuSnapshot {

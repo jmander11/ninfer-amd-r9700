@@ -28,8 +28,8 @@ struct ForwardLayout {
 };
 
 [[nodiscard]] ForwardLayout plan_forward(int max_chunk, ops::MoeActivationProfile profile,
-                                          int qsa_context, ops::QsaSelectBudget budget, int lanes,
-                                          int verify_width = 1);
+                                         int qsa_context, ops::QsaSelectBudget budget, int lanes,
+                                         int verify_width = 1);
 [[nodiscard]] int qsa_prefill_envelope(int visible, int context, ops::QsaSelectBudget budget);
 
 // Shared by the arena dry run and by enqueue. Only one phase's scratch is live at a time;
@@ -40,8 +40,7 @@ struct PleScratch {
 
 template <class Arena>
 PleScratch allocate_ple(Arena& arena, int t) {
-    return {arena.alloc(DType::BF16, {kHidden, t}),
-            arena.alloc(DType::FP32, {kPleKeyRows, t}),
+    return {arena.alloc(DType::BF16, {kHidden, t}), arena.alloc(DType::FP32, {kPleKeyRows, t}),
             arena.alloc(DType::FP32, {kPleValueRows, t})};
 }
 
@@ -86,8 +85,7 @@ struct MoeScratch {
 template <class Arena>
 MoeScratch allocate_moe(Arena& arena, int t) {
     return {arena.alloc(DType::FP32, {kMoeControlRows, t}),
-            arena.alloc(DType::I32, {kMoe.top_k, t}),
-            arena.alloc(DType::FP32, {kMoe.top_k, t}),
+            arena.alloc(DType::I32, {kMoe.top_k, t}), arena.alloc(DType::FP32, {kMoe.top_k, t}),
             arena.alloc(DType::FP32, {t})};
 }
 

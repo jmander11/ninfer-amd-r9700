@@ -35,7 +35,7 @@ void normalized_rope_kv_append(const Tensor& k, const Tensor& v, const Tensor& k
 // publish contiguous Q [128,16,W*B] and K/V [128,2,W*B]. V is exact.
 // No workspace; all tensors are disjoint; 1<=W*B<=96.
 void qwen4_dflash_qkv_norm_rope(const Tensor& fused, const Tensor& q_norm, const Tensor& k_norm,
-                                const Tensor& positions, float eps, Tensor& q, Tensor& k,
-                                Tensor& v, hipStream_t stream);
+                                const Tensor& positions, float eps, Tensor& q, Tensor& k, Tensor& v,
+                                hipStream_t stream);
 
 } // namespace ninfer::ops

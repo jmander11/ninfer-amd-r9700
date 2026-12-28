@@ -30,16 +30,16 @@ struct GdnRecordFold;
  *   ideal[:,h,t] = scale * S_h * q[:,qh,t].
  *
  * Shapes/dtypes are contiguous q/k BF16 [128,16,T], v/out BF16 [128,Hv,T], g/beta FP32 [Hv,T],
- * and state FP32 [128,128,Hv] (key dimension fastest). Hv is 48 for Qwen3.8-27B or 32 for Qwen4. `scale` is 1/sqrt(128). When
- * `normalize_qk` is true, the recurrent implementation consumes raw q/k and applies
- * x / sqrt(sum(x^2) + 1e-6) independently to every 128-element row before using it. When false,
- * q/k are consumed as supplied. The oracle evaluates the complete recurrence and `ideal` naively
- * in FP64 from the represented inputs and FP32 initial state. The BF16 out is promoted and
- * compared directly with that result; output storage rounding belongs to the Op's numerical
- * criterion, not the oracle. Recurrent implementations may apply the normalization directly;
- * private arithmetic is implementation-defined. Inputs and out do not overlap state or one
- * another. Normalized ordinary prefill T>=65 uses caller-owned transient workspace.
- * The ordinary form accepts T=1..262144 for 27B and T=1..16384 for Qwen4.
+ * and state FP32 [128,128,Hv] (key dimension fastest). Hv is 48 for Qwen3.8-27B or 32 for Qwen4.
+ * `scale` is 1/sqrt(128). When `normalize_qk` is true, the recurrent implementation consumes raw
+ * q/k and applies x / sqrt(sum(x^2) + 1e-6) independently to every 128-element row before using it.
+ * When false, q/k are consumed as supplied. The oracle evaluates the complete recurrence and
+ * `ideal` naively in FP64 from the represented inputs and FP32 initial state. The BF16 out is
+ * promoted and compared directly with that result; output storage rounding belongs to the Op's
+ * numerical criterion, not the oracle. Recurrent implementations may apply the normalization
+ * directly; private arithmetic is implementation-defined. Inputs and out do not overlap state or
+ * one another. Normalized ordinary prefill T>=65 uses caller-owned transient workspace. The
+ * ordinary form accepts T=1..262144 for 27B and T=1..16384 for Qwen4.
  *
  * This overload reads and writes the same `ssm_state`, publishing the state after all T tokens.
  */

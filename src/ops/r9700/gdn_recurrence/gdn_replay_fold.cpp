@@ -94,11 +94,10 @@ bool is_registered_fold_geometry(const GdnReplayRecordSpec& spec) {
 void validate_fold_records(const GdnReplayRecords& records) {
     constexpr const char* kOp       = "gdn_replay_fold";
     const GdnReplayRecordSpec& spec = records.spec;
-    const bool qwen4 = spec.value_heads == 32;
+    const bool qwen4                = spec.value_heads == 32;
     if (!is_registered_fold_geometry(spec) || spec.record_capacity <= 0 ||
         spec.record_capacity > (qwen4 ? 12 : kMaximumRows) || spec.width < (qwen4 ? 1 : 2) ||
-        spec.width > (qwen4 ? 8 : 16) ||
-        spec.key_dim != kStateDim || spec.value_dim != kStateDim) {
+        spec.width > (qwen4 ? 8 : 16) || spec.key_dim != kStateDim || spec.value_dim != kStateDim) {
         throw std::invalid_argument(std::string(kOp) + ": unsupported record geometry");
     }
     if (spec.layers > std::numeric_limits<std::int32_t>::max() / spec.record_capacity) {
@@ -261,8 +260,7 @@ fold::LayerArgs replay_fold_layer_args(const GdnLayerFold& layer_fold) {
     const GdnReplayRecords& records = *layer_fold.records;
     validate_fold_records(records);
     const auto& spec = records.spec;
-    if (layer_fold.layer < 0 ||
-        layer_fold.layer >= spec.layers || layer_fold.batch < 1 ||
+    if (layer_fold.layer < 0 || layer_fold.layer >= spec.layers || layer_fold.batch < 1 ||
         layer_fold.batch > spec.record_capacity ||
         layer_fold.batch > static_cast<std::int32_t>(GdnDeferredFoldRows{}.row.size()) ||
         reinterpret_cast<std::uintptr_t>(layer_fold.rows) % alignof(GdnDeferredFoldRows) != 0U) {
@@ -299,8 +297,9 @@ void gdn_replay_fold_layer(const GdnLayerFold& fold, hipStream_t stream) {
         constexpr const char* op = "gdn_replay_fold_layer";
         require_tensor(fold.status, DType::I32, {args.batch}, 4, op, "row status");
         auto status = tensor_range(fold.status, op);
-        for (const Tensor* operand : {&fold.recurrent, &fold.conv, &fold.records->key,
-                                      &fold.records->value, &fold.records->gate, &fold.records->conv}) {
+        for (const Tensor* operand :
+             {&fold.recurrent, &fold.conv, &fold.records->key, &fold.records->value,
+              &fold.records->gate, &fold.records->conv}) {
             if (overlaps(status, tensor_range(*operand, op))) {
                 throw std::invalid_argument("gdn_replay_fold_layer: overlapping row status");
             }
@@ -317,12 +316,13 @@ void gdn_replay_prepare_layer(const GdnLayerFold& fold, GdnRecordFold& staged, h
     const auto args          = detail::gated_delta_net::replay_fold_layer_args(fold);
     constexpr const char* op = "gdn_replay_prepare_layer";
     const auto width         = args.planes.width;
-    const auto& records = *fold.records;
-    const auto heads = records.spec.value_heads;
+    const auto& records      = *fold.records;
+    const auto heads         = records.spec.value_heads;
     require_tensor(staged.key, DType::BF16, {128, 16, width, args.batch}, 256, op, "key staging");
     require_tensor(staged.value, DType::BF16, {128, heads, width, args.batch}, 256, op,
                    "value staging");
-    require_tensor(staged.gate, DType::FP32, {2, heads, width, args.batch}, 256, op, "gate staging");
+    require_tensor(staged.gate, DType::FP32, {2, heads, width, args.batch}, 256, op,
+                   "gate staging");
     const std::array<MemoryRange, 9> ranges{
         tensor_range(staged.key, op),    tensor_range(staged.value, op),
         tensor_range(staged.gate, op),   tensor_range(records.key, op),
@@ -333,7 +333,8 @@ void gdn_replay_prepare_layer(const GdnLayerFold& fold, GdnRecordFold& staged, h
     detail::gated_delta_net::fold::Qwen4DeferredArgs checked;
     if (heads == 32) {
         require_tensor(fold.status, DType::I32, {args.batch}, 4, op, "row status");
-        require_tensor(staged.initial_state_slots, DType::I32, {args.batch}, 4, op, "current slots");
+        require_tensor(staged.initial_state_slots, DType::I32, {args.batch}, 4, op,
+                       "current slots");
         const std::array metadata{tensor_range(fold.status, op),
                                   tensor_range(staged.initial_state_slots, op),
                                   make_range(fold.rows, sizeof(*fold.rows), op)};
@@ -345,8 +346,8 @@ void gdn_replay_prepare_layer(const GdnLayerFold& fold, GdnRecordFold& staged, h
                 }
             }
         }
-        checked = {fold.recurrent.ne[3], static_cast<int*>(fold.status.data),
-                   static_cast<const int*>(staged.initial_state_slots.data)};
+        checked       = {fold.recurrent.ne[3], static_cast<int*>(fold.status.data),
+                         static_cast<const int*>(staged.initial_state_slots.data)};
         staged.status = fold.status;
     }
     if (stream == nullptr) throw std::invalid_argument("gdn_replay_prepare_layer: null stream");

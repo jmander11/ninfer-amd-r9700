@@ -41,12 +41,12 @@ enum class QType : std::uint16_t {
 };
 
 enum class QuantLayout : std::uint16_t {
-    RowSplit           = 0,
-    Contiguous         = 1,
-    RowScaled          = 2,
-    Q4N16K16           = 3,
-    W8N16K16           = 4,
-    Lq4N16K64          = 5,
+    RowSplit            = 0,
+    Contiguous          = 1,
+    RowScaled           = 2,
+    Q4N16K16            = 3,
+    W8N16K16            = 4,
+    Lq4N16K64           = 5,
     BlockScaleK16M128x4 = 6,
 };
 

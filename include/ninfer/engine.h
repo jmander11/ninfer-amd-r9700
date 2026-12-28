@@ -8,7 +8,9 @@
 
 namespace ninfer {
 
-namespace targets { class TargetStartup; }
+namespace targets {
+class TargetStartup;
+}
 
 // Owning host value; can outlive its Engine, but can only run on the same target frontend.
 class PreparedPrompt {
