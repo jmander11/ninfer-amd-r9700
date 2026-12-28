@@ -1399,6 +1399,29 @@ void retained_parity(Engine& engine) {
     const auto rewrite = engine.generate(engine.prepare(input), reuse_request(4));
     require_hit(rewrite, cold, engine.prepare(input).summary().prompt_tokens - 1,
                 PrefixReuseSource::VramResident, PrefixReusePath::RestoreTurnCheckpoint);
+    // Within a tool turn a reply that comes back in other tokens costs only itself: the read
+    // prompt before it is still resident.
+    // With thinking on the prompt ends at the reply's opener, with it off one token later.
+    for (const bool thinking : {false, true}) {
+        auto turn =
+            chat(thinking ? "Read the file and sum it up." : "Open the file and count.", thinking);
+        turn.options.preserve_thinking = false;
+        const auto step                = [&](const char* reply, const std::string& result) {
+            turn.messages.push_back({.role = ChatRole::Assistant, .parts = {{.text = reply}}});
+            turn.messages.push_back({.role = ChatRole::Tool, .parts = {{.text = result}}});
+        };
+        std::string file;
+        for (int i = 0; i < 15; ++i) file += "line " + std::to_string(i) + "\n";
+        (void)engine.generate(engine.prepare(turn), reuse_request(4));
+        step("I will open the first half.", file);
+        const auto read = engine.prepare(turn).summary().prompt_tokens;
+        (void)engine.generate(engine.prepare(turn), reuse_request(4));
+        step("Now the second half.", "done");
+        const auto resumed = engine.generate(engine.prepare(turn), reuse_request(4));
+        const auto afresh  = engine.generate(engine.prepare(turn), reuse_request(4, false, false));
+        require_hit(resumed, afresh, thinking ? read : read - 1, PrefixReuseSource::VramResident,
+                    PrefixReusePath::RestoreTurnRollback);
+    }
     // Occupied retained slots are not a score destination without explicit reclamation.
     const auto scored = engine.score(engine.prepare(input), ScoreOptions{});
     check(scored.tokens_scored != 0 && engine.available(),

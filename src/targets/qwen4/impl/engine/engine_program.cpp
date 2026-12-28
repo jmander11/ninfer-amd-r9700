@@ -7,6 +7,7 @@
 #include "ninfer/ops/scalar.h"
 #include "ninfer/ops/token_logprobs.h"
 #include "runtime/contract/typical_cycle.h"
+#include "targets/qwen3/impl/frontend/tokenizer.h"
 #include "targets/qwen3/impl/runtime/score_index.h"
 #include "targets/qwen3/impl/runtime/kv_disk_cache.h"
 #include "runtime/engine/idle_lane_policy.h"
@@ -142,7 +143,7 @@ struct EngineProgram::Impl {
         std::vector<std::uint64_t> hashes;
         std::vector<std::uint32_t> closures;
         std::optional<qwen3::RewriteCheckpointSpec> rewrite_spec, capture_rewrite;
-        std::optional<std::uint32_t> capture_system;
+        std::optional<std::uint32_t> capture_system, capture_reply;
         ContinuationHeader rewrite, rollback, staged;
         BeginSummary begin;
         std::uint32_t output_limit = 0, window_output = 0;
@@ -805,7 +806,20 @@ PrefillStepResult EngineProgram::start_prefill_lane(std::uint32_t lane,
     }
     const bool cache_writable = entry.retain_resident && entry.execution.cache_write;
     entry.rollback            = {};
-    if (plan.captures_rollback()) self.snapshot(lane, 1, entry.rollback);
+    entry.capture_reply.reset();
+    if (plan.captures_rollback()) {
+        self.snapshot(lane, 1, entry.rollback);
+        // Within a tool turn the rewrite checkpoint stays at the turn's first reply. A client may
+        // send this reply back in other tokens, so the rollback moves up to its opener once the
+        // prompt is read: only the reply is read again then, not the prompt before it.
+        // The frontend lists no closure at the very end, where a prompt with thinking on stops.
+        const auto opener = data.token_ids.back() == qwen3::frontend_internal::kQwen4ThinkOpenId
+                                ? static_cast<std::uint32_t>(data.token_ids.size())
+                            : entry.closures.empty() ? 0U
+                                                     : entry.closures.back();
+        if (opener > reuse && (!plan.rewrite || opener > plan.rewrite->frontier))
+            entry.capture_reply = opener;
+    }
     entry.capture_system.reset();
     if (cache_writable && self.ram && self.options.system_prompt_limit &&
         data.system_prompt_frontier && *data.system_prompt_frontier > reuse &&
@@ -846,13 +860,18 @@ PrefillStepResult EngineProgram::advance_prefill_lane(std::uint32_t lane, bool) 
         if (split != entry.closures.end()) stop = std::min(stop, static_cast<std::size_t>(*split));
         const bool rewrite = entry.capture_rewrite && entry.capture_rewrite->frontier == stop;
         const bool system  = entry.capture_system == stop;
+        const bool reply   = entry.capture_reply == stop;
         const auto tokens  = std::span(entry.prompt).subspan(begin, stop - begin);
         static_cast<void>(self.program.prefill_chunk(
-            lane, tokens, rewrite || system || stop == entry.prompt.size()));
+            lane, tokens, rewrite || system || reply || stop == entry.prompt.size()));
         self.append_ledger(lane, tokens);
         if (rewrite) {
             self.snapshot(lane, 0, entry.rewrite);
             entry.rewrite_spec = std::exchange(entry.capture_rewrite, {});
+        }
+        if (reply) {
+            self.snapshot(lane, 1, entry.rollback);
+            entry.capture_reply.reset();
         }
         if (system) {
             const auto id = self.capture(lane, true, false, {});
