@@ -409,3 +409,38 @@ checks the existing bundle against both inputs and publishes only the missing re
 Use `--validate-only` with the same paths for a read-only check, whether or not a receipt exists.
 It checks the ordered companion directory and compares every base and companion payload byte
 against the base artifact and an independent mapping and encoding of the drafter checkpoint.
+
+## 11. Optional MTP companion
+
+The checkpoint's `mtp.*` tensors (31, one attention layer with its own experts) can be appended to
+a base or DFlash artifact as 29 objects in the `mtp/` namespace, 508,546,560 payload bytes. The
+identity and every existing object and payload byte stay as they are. The companion is
+all-or-nothing at binding and is validated even when unused; device weights are loaded only with
+`--spec mtp`.
+
+| Objects under `mtp/` | Shape | Format |
+|---|---|---|
+| `hidden_norm` | `[8192]` | BF16 |
+| `embedding_norm` | `[2048]` | BF16 |
+| `hidden_projection`, `embedding_projection` | `[2048,2048]` | FP8 rows |
+| `layer/mixer_hyper_connection/*`, `layer/moe_hyper_connection/*` | as a trunk layer | as a trunk layer |
+| `layer/attention/*` | as a trunk QSA layer | as a trunk QSA layer |
+| `layer/moe/{control,shared_gate,shared_up,shared_down}` | as a trunk layer | as a trunk layer |
+| `final_hyper_connection/{norm,down,up}` | as the trunk's final mixer | as the trunk's final mixer |
+| `routed_experts/records` | `[256,2048,512]` | NVFP4 expert tiles |
+| `routed_experts/matrix_scales` | `[1,256,3]` | FP32 |
+
+The encodings are the trunk's: FP8 row RTN for projections, stored-scale MSE NVFP4 for the routed
+experts, exact BF16 words for norms and controls. The layer has no per-layer embedding.
+
+```bash
+"$PY" -m tools.convert.qwen4_35b_a3b.mtp \
+  --base-artifact "$MODELS/qwen4-35b-a3b-r9700/qwen4-35b-a3b-nvfp4-fp8-dflash.ninfer" \
+  --mtp-model "$MODELS/qwen4-35b-a3b-bf16" \
+  --out "$MODELS/qwen4-35b-a3b-r9700/qwen4-35b-a3b-nvfp4-fp8-dflash-mtp.ninfer"
+```
+
+`--mtp-model` is a checkpoint directory with `model.safetensors.index.json`, or one safetensors
+file that holds the `mtp.*` tensors. The converter checks names, shapes and dtypes first, writes
+to a new path and re-reads the result: base payloads against the base, MTP payloads against what
+it encoded.

@@ -80,6 +80,7 @@ class Family(enum.Enum):
     SHARED_EXPERT = "shared_expert"
     ROUTED_EXPERTS = "routed_experts"
     ROUTED_EXPERT_TABLES = "routed_expert_tables"
+    MTP_STEM = "mtp_stem"
 
 
 class Transform(enum.Enum):
@@ -476,6 +477,88 @@ def build_inventory(frontend_bytes: dict[str, int]) -> tuple[ObjectPlan, ...]:
         _tensor(
             MATRIX_SCALES,
             (LAYERS, EXPERTS, len(MATRICES)),
+            FP32,
+            Family.ROUTED_EXPERT_TABLES,
+            Transform.ROUTED_SCALES,
+        )
+    )
+    return tuple(plans)
+
+
+MTP_PREFIX = "mtp"
+MTP_ROUTED_RECORDS = MTP_PREFIX + "/routed_experts/records"
+MTP_MATRIX_SCALES = MTP_PREFIX + "/routed_experts/matrix_scales"
+
+
+def build_mtp_inventory() -> tuple[ObjectPlan, ...]:
+    """The optional `mtp/` companion: the checkpoint's one draft layer in the trunk's formats.
+
+    The layer is a QSA layer with its own routed experts. Its stem reads the trunk's four-stream
+    residual and the next token's embedding; its own final hyper-connection replaces the trunk's
+    before the shared output head.
+    """
+
+    source = "mtp."
+    layer = source + "layers.0."
+    plans = [
+        _tensor(
+            MTP_PREFIX + "/hidden_norm",
+            (HC_FLAT,),
+            BF16,
+            Family.MTP_STEM,
+            Transform.ROWS,
+            source + "pre_fc_norm_hidden.weight",
+        ),
+        _tensor(
+            MTP_PREFIX + "/embedding_norm",
+            (HIDDEN,),
+            BF16,
+            Family.MTP_STEM,
+            Transform.ROWS,
+            source + "pre_fc_norm_embedding.weight",
+        ),
+        _fp8(
+            MTP_PREFIX + "/hidden_projection",
+            (HIDDEN, HIDDEN),
+            Family.MTP_STEM,
+            source,
+            ("fc_hidden.weight",),
+        ),
+        _fp8(
+            MTP_PREFIX + "/embedding_projection",
+            (HIDDEN, HIDDEN),
+            Family.MTP_STEM,
+            source,
+            ("fc_embedding.weight",),
+        ),
+    ]
+    prefix = MTP_PREFIX + "/layer"
+    plans.extend(
+        _hyper_connection(prefix + "/mixer_hyper_connection", layer, 0, "attn_hyper_connection.")
+    )
+    plans.extend(_attention(prefix + "/attention", layer))
+    plans.extend(
+        _hyper_connection(prefix + "/moe_hyper_connection", layer, 0, "mlp_hyper_connection.")
+    )
+    plans.extend(_moe(prefix + "/moe", layer))
+    plans.extend(
+        _hyper_connection(
+            MTP_PREFIX + "/final_hyper_connection", source, "final", "hyper_connection_mixer."
+        )
+    )
+    plans.append(
+        _tensor(
+            MTP_ROUTED_RECORDS,
+            (EXPERTS, HIDDEN, INTERMEDIATE),
+            E2M1,
+            Family.ROUTED_EXPERTS,
+            Transform.ROUTED_RECORDS,
+        )
+    )
+    plans.append(
+        _tensor(
+            MTP_MATRIX_SCALES,
+            (1, EXPERTS, len(MATRICES)),
             FP32,
             Family.ROUTED_EXPERT_TABLES,
             Transform.ROUTED_SCALES,
