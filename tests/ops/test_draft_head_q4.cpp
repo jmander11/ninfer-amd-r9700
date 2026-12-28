@@ -93,10 +93,40 @@ int main() try {
         const Tensor x(dhidden.data(), DType::BF16, {K, tokens});
         Tensor out(dlogits.data(), DType::BF16, {N, tokens});
         const float margin = 100.0F; // aligned rows differ by a few per cent
-        ops::draft_head_q4(x, head, {storage.data(), ops::draft_head_q4_storage_bytes(head)},
-                           eligible, margin, out,
-                           {scratch.data(), ops::draft_head_q4_scratch_bytes()}, stream);
+        DeviceBuffer dids(tokens * sizeof(int));
+        Tensor ids(dids.data(), DType::I32, {tokens});
+        ops::draft_head_q4_argmax(x, head, {storage.data(), ops::draft_head_q4_storage_bytes(head)},
+                                  eligible, margin, out, ids,
+                                  {scratch.data(), ops::draft_head_q4_scratch_bytes()}, stream);
         HIP_CHECK(hipStreamSynchronize(stream));
+        std::vector<int> best(tokens);
+        dids.copy_to_host(best.data(), tokens * sizeof(int));
+        // The same columns again, sampled: one request a column, proposal at hop 1 of 3.
+        const float temperature = 40.0F; // the fixture's leading logits are tens apart
+        std::vector<ops::SamplingConfig> configs(tokens);
+        std::vector<int> positions(tokens), sampled(tokens),
+            sel_ids(std::size_t(tokens) * 3 * 16, -1);
+        std::vector<float> sel_q(std::size_t(tokens) * 3 * 16, -1.0F);
+        for (int j = 0; j < tokens; ++j)
+            configs[j].temperature = temperature, configs[j].seed = 77 + j, positions[j] = 100 + j;
+        DeviceBuffer dconfigs(tokens * sizeof(ops::SamplingConfig)),
+            dpositions(tokens * sizeof(int));
+        DeviceBuffer dsel_ids(sel_ids.size() * sizeof(int)), dsel_q(sel_q.size() * sizeof(float)),
+            dlogits2(std::size_t(N) * tokens * 2);
+        dconfigs.copy_from_host(configs.data(), tokens * sizeof(ops::SamplingConfig));
+        dpositions.copy_from_host(positions.data(), tokens * sizeof(int));
+        Tensor out2(dlogits2.data(), DType::BF16, {N, tokens});
+        const Tensor pos(dpositions.data(), DType::I32, {tokens});
+        ops::draft_head_q4_sample(x, head, {storage.data(), ops::draft_head_q4_storage_bytes(head)},
+                                  eligible, margin, out2, ids,
+                                  static_cast<const ops::SamplingConfig*>(dconfigs.data()), pos, 1,
+                                  static_cast<std::int32_t*>(dsel_ids.data()) + 16,
+                                  static_cast<float*>(dsel_q.data()) + 16, 3 * 16,
+                                  {scratch.data(), ops::draft_head_q4_scratch_bytes()}, stream);
+        HIP_CHECK(hipStreamSynchronize(stream));
+        dids.copy_to_host(sampled.data(), tokens * sizeof(int));
+        dsel_ids.copy_to_host(sel_ids.data(), sel_ids.size() * sizeof(int));
+        dsel_q.copy_to_host(sel_q.data(), sel_q.size() * sizeof(float));
         std::vector<std::uint16_t> got(std::size_t(N) * tokens);
         dlogits.copy_to_host(got.data(), got.size() * 2);
         for (int j = 0; j < tokens; ++j) {
@@ -127,6 +157,43 @@ int main() try {
                 } else
                     worst_approx = std::max(worst_approx, error / rms);
             }
+            // The returned row is the largest logit of the column as written (lowest row on ties).
+            int expect = 0;
+            for (int n = 1; n < eligible; ++n)
+                if (bf16(got[std::size_t(j) * N + n]) > bf16(got[std::size_t(j) * N + expect]))
+                    expect = n;
+            require(best[j] == expect, "argmax row differs from the column's largest logit");
+            // A sampled pick: the proposal names the sixteen largest logits in order, sums to
+            // one and follows the softmax at the request's temperature; the pick is one of them.
+            for (int c = 0; c < 16; ++c) {
+                const int row = sel_ids[(std::size_t(j) * 3 + 1) * 16 + c];
+                require(row >= 0 && row < eligible, "proposal row outside the domain");
+                for (int e = 0; e < c; ++e)
+                    require(sel_ids[(std::size_t(j) * 3 + 1) * 16 + e] != row,
+                            "proposal rows repeat");
+            }
+            double mass = 0, expect_mass = 0;
+            const auto logit = [&](int c) {
+                return double(
+                    bf16(got[std::size_t(j) * N + sel_ids[(std::size_t(j) * 3 + 1) * 16 + c]]));
+            };
+            for (int c = 0; c < 16; ++c) {
+                const double q = sel_q[(std::size_t(j) * 3 + 1) * 16 + c];
+                mass += q;
+                if (q > 0) expect_mass += std::exp((logit(c) - logit(0)) / temperature);
+                if (c > 0 && q > 0)
+                    require(logit(c) <= logit(c - 1), "proposal rows are not in logit order");
+            }
+            require(sel_ids[(std::size_t(j) * 3 + 1) * 16] == expect,
+                    "the proposal does not lead with the largest logit");
+            require(std::abs(mass - 1.0) < 1e-4, "proposal probabilities do not sum to one");
+            require(std::abs(sel_q[(std::size_t(j) * 3 + 1) * 16] - 1.0 / expect_mass) < 1e-3,
+                    "proposal is not the softmax at the temperature");
+            bool member = false;
+            for (int c = 0; c < 16; ++c)
+                member |= sampled[j] == sel_ids[(std::size_t(j) * 3 + 1) * 16 + c] &&
+                          sel_q[(std::size_t(j) * 3 + 1) * 16 + c] > 0;
+            require(member, "the sampled row has no proposal mass");
             std::printf("T=%d column %d: top %.2f rms %.2f, %d rows within BF16 of exact (%d near "
                         "the top), worst approximate error %.3f rms\n",
                         tokens, j, top, rms, rescored, winners, worst_approx);

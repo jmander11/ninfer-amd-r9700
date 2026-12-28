@@ -1,4 +1,5 @@
 #include "ninfer/ops/draft_head_q4.h"
+#include "ninfer/ops/sampling.h"
 
 #include "core/device.h"
 
@@ -10,6 +11,7 @@ namespace {
 
 constexpr int kK = 2048, kRowBytes = kK / 2, kMaxT = 16, kWave = 32;
 constexpr int kBlockRows = 1024, kCandidates = 256, kRescoreThreads = 1024;
+constexpr int kSelect = kDraftHeadQ4Candidates;
 
 using U2 = unsigned __attribute__((ext_vector_type(2)));
 using U4 = unsigned __attribute__((ext_vector_type(4)));
@@ -36,6 +38,24 @@ __device__ __forceinline__ float bf16(std::uint16_t x) {
 
 __device__ __forceinline__ std::uint16_t to_bf16(float v) {
     return static_cast<std::uint16_t>((__float_as_uint(v) + 0x8000U) >> 16U);
+}
+
+// The draw of dflash2_path_select: keyed by seed, the round's first position and the hop.
+__device__ __forceinline__ unsigned long long splitmix64(unsigned long long x) {
+    x += 0x9E3779B97F4A7C15ull;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+}
+
+__device__ __forceinline__ float uniform(unsigned long long seed, int position, unsigned hop) {
+    constexpr unsigned long long purpose = 16; // kDflash2PathSelectRngPurpose
+    unsigned long long key =
+        splitmix64(seed ^ (static_cast<unsigned long long>(static_cast<unsigned>(position)) *
+                           0xD1B54A32D192ED03ull));
+    key = splitmix64(key ^ (purpose << 21) ^
+                     (static_cast<unsigned long long>(hop) * 0x2545F4914F6CDD1Dull));
+    return static_cast<float>(static_cast<unsigned>(key >> 40)) * (1.0F / 16777216.0F);
 }
 
 template <class T, class Op>
@@ -184,12 +204,14 @@ __global__ __launch_bounds__(256) void approximate(const std::uint8_t* codes, co
 
 // A workgroup a column: rows within `margin` of the column's largest approximate logit get the
 // exact FP32 dot of their FP8 weights and the BF16 hidden state.
-__global__ __launch_bounds__(kRescoreThreads) void rescore(const std::uint8_t* fp8,
-                                                           const float* row_scale,
-                                                           const std::uint16_t* hidden, int rows,
-                                                           int eligible, float margin,
-                                                           std::uint16_t* logits) {
+__global__ __launch_bounds__(kRescoreThreads) void rescore(
+    const std::uint8_t* fp8, const float* row_scale, const std::uint16_t* hidden, int rows,
+    int eligible, float margin, std::uint16_t* logits, int* ids, const SamplingConfig* configs,
+    const int* positions, int hop, int* selector_ids, float* selector_q, int selector_stride) {
     __shared__ float x[kK];
+    __shared__ float exact[kCandidates];
+    __shared__ float top_value[kSelect];
+    __shared__ int top_row[kSelect];
     __shared__ float peaks[kRescoreThreads / kWave];
     __shared__ int list[kCandidates];
     __shared__ int count;
@@ -237,7 +259,66 @@ __global__ __launch_bounds__(kRescoreThreads) void rescore(const std::uint8_t* f
 #pragma unroll 8
         for (int k = lane; k < kK; k += kWave) sum = fmaf(e4m3(row[k]), x[k], sum);
         sum = wave_reduce(sum, [](float a, float b) { return a + b; });
-        if (lane == 0) column[n] = to_bf16(row_scale[n] * sum);
+        if (lane == 0) {
+            const auto word = to_bf16(row_scale[n] * sum);
+            column[n]       = word;
+            exact[c]        = bf16(word);
+        }
+    }
+    if (ids == nullptr) return;
+    // The column's leading rows are among the re-scored ones. A thread a candidate counts the
+    // candidates ahead of it (larger logit, lower row on ties) and files itself by that rank.
+    __syncthreads();
+    if (t < found) {
+        const float v = exact[t];
+        const int row = list[t];
+        int rank      = 0;
+        for (int c = 0; c < found; ++c) rank += exact[c] > v || (exact[c] == v && list[c] < row);
+        if (rank < kSelect) top_value[rank] = v, top_row[rank] = row;
+    }
+    __syncthreads();
+    if (t != 0) return;
+    const int n = min(found, kSelect);
+    float q[kSelect];
+    int pick          = 0;
+    float temperature = 0.0F;
+    if (configs != nullptr && selector_q != nullptr)
+        temperature =
+            configs[j].p_less != 0 ? configs[j].draft_temperature : configs[j].temperature;
+    if (temperature > 0.0F && n > 1) {
+        float total = 0.0F;
+        for (int c = 0; c < n; ++c)
+            total += q[c] = expf((top_value[c] - top_value[0]) / temperature);
+        const float u =
+            uniform(configs[j].seed, positions[j] + 1, static_cast<unsigned>(hop)) * total;
+        float below = 0.0F;
+        pick        = n - 1;
+        for (int c = 0; c < n; ++c) {
+            below += q[c];
+            if (u < below) {
+                pick = c;
+                break;
+            }
+        }
+        for (int c = 0; c < n; ++c) q[c] /= total;
+    } else {
+        for (int c = 0; c < n; ++c) q[c] = c == 0 ? 1.0F : 0.0F;
+    }
+    ids[j] = n > 0 ? top_row[pick] : 0;
+    if (selector_ids == nullptr) return;
+    auto* out_ids = selector_ids + static_cast<std::size_t>(j) * selector_stride;
+    auto* out_q   = selector_q + static_cast<std::size_t>(j) * selector_stride;
+    for (int c = 0; c < n; ++c) out_ids[c] = top_row[c], out_q[c] = q[c];
+    if (n == 0) out_ids[0] = 0, out_q[0] = 1.0F;
+    // Unused entries name distinct rows outside the candidates, with no proposal mass.
+    int pad = 0;
+    for (int c = max(n, 1); c < kSelect; ++c) {
+        for (bool used = true; used; pad += used) {
+            used = false;
+            for (int e = 0; e < c; ++e) used |= out_ids[e] == pad;
+        }
+        out_ids[c] = pad++;
+        out_q[c]   = 0.0F;
     }
 }
 
@@ -269,13 +350,37 @@ void draft_head_q4_build(const Weight& head, DeviceSpan storage, hipStream_t str
 
 void draft_head_q4(const Tensor& hidden, const Weight& head, DeviceSpan storage, int eligible_rows,
                    float margin, Tensor& logits, DeviceSpan scratch, hipStream_t stream) {
+    Tensor none;
+    draft_head_q4_argmax(hidden, head, storage, eligible_rows, margin, logits, none, scratch,
+                         stream);
+}
+
+void draft_head_q4_argmax(const Tensor& hidden, const Weight& head, DeviceSpan storage,
+                          int eligible_rows, float margin, Tensor& logits, Tensor& ids,
+                          DeviceSpan scratch, hipStream_t stream) {
+    draft_head_q4_sample(hidden, head, storage, eligible_rows, margin, logits, ids, nullptr, {}, 0,
+                         nullptr, nullptr, 0, scratch, stream);
+}
+
+void draft_head_q4_sample(const Tensor& hidden, const Weight& head, DeviceSpan storage,
+                          int eligible_rows, float margin, Tensor& logits, Tensor& ids,
+                          const SamplingConfig* configs, const Tensor& positions, int hop,
+                          std::int32_t* selector_ids, float* selector_q, int selector_stride,
+                          DeviceSpan scratch, hipStream_t stream) {
     require_head(head);
+    if ((selector_ids == nullptr) != (selector_q == nullptr) ||
+        (selector_ids != nullptr &&
+         (configs == nullptr || ids.data == nullptr || selector_stride < kDraftHeadQ4Candidates ||
+          hop < 0 || positions.dtype != DType::I32 ||
+          positions.bytes() != static_cast<std::size_t>(hidden.ne[1]) * sizeof(std::int32_t))))
+        throw std::invalid_argument("draft_head_q4_sample: invalid proposal operands");
     const int tokens = hidden.ne[1];
     if (hidden.dtype != DType::BF16 || hidden.ne[0] != kK || tokens < 1 || tokens > kMaxT ||
         logits.dtype != DType::BF16 || logits.ne[0] != head.n || logits.ne[1] != tokens ||
         eligible_rows < 1 || eligible_rows > head.n || !(margin >= 0.0F) ||
         storage.data == nullptr || storage.bytes < draft_head_q4_storage_bytes(head) ||
-        scratch.data == nullptr || scratch.bytes < sizeof(Scratch) || stream == nullptr)
+        scratch.data == nullptr || scratch.bytes < sizeof(Scratch) || stream == nullptr ||
+        (ids.data != nullptr && (ids.dtype != DType::I32 || ids.bytes() != tokens * sizeof(int))))
         throw std::invalid_argument("draft_head_q4: invalid operands");
     const auto* codes = static_cast<const std::uint8_t*>(storage.data);
     const auto* scales =
@@ -293,10 +398,11 @@ void draft_head_q4(const Tensor& hidden, const Weight& head, DeviceSpan storage,
         hipLaunchKernelGGL((approximate<16>), grid, dim3(256), 0, stream, codes, scales, staged,
                            head.n, tokens, out);
     HIP_CHECK(hipGetLastError());
-    hipLaunchKernelGGL(rescore, dim3(tokens), dim3(kRescoreThreads), 0, stream,
-                       static_cast<const std::uint8_t*>(head.qdata),
-                       static_cast<const float*>(head.scales), x, head.n, eligible_rows, margin,
-                       out);
+    hipLaunchKernelGGL(
+        rescore, dim3(tokens), dim3(kRescoreThreads), 0, stream,
+        static_cast<const std::uint8_t*>(head.qdata), static_cast<const float*>(head.scales), x,
+        head.n, eligible_rows, margin, out, static_cast<int*>(ids.data), configs,
+        static_cast<const int*>(positions.data), hop, selector_ids, selector_q, selector_stride);
     HIP_CHECK(hipGetLastError());
 }
 
