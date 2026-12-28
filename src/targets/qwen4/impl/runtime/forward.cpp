@@ -42,7 +42,10 @@ Forward::Forward(const ModelView& model, const ResidentExperts& experts, State& 
       append_results_(layout_.append_result.bytes),
       positions_stage_(layout_.qsa_positions.region.bytes),
       decode_ingress_(state.lanes_ * 3 * sizeof(std::int32_t)),
-      decode_ple_rows_(state.lanes_ * kNgramTokenBytes), uploads_(max_chunk) {
+      decode_ple_rows_(state.lanes_ * kNgramTokenBytes), uploads_(max_chunk),
+      hc_chain_(ops::kHyperConnectionChainBytes) {
+    check_hip(hipMemsetAsync(hc_chain_.data(), 0, hc_chain_.size(), stream_),
+              "clear Qwen4 hyper-connection counters");
     if (draft_tokens) {
         spec_ = std::make_unique<Speculation>(model_, state.lanes_, state.context_, max_chunk_,
                                               *draft_tokens + 1, stream_, capture_proposal_q,
@@ -396,6 +399,7 @@ void Forward::enqueue_layers(Chunk& c, int begin, int end, const Tensor& ple_row
                              int trace_first, const PrefillTrace* trace) {
     for (int layer = begin; layer < end; ++layer) {
         if (layer == kPleLayer) {
+            settle_inject(c); // PLE updates the residual itself
             ple(c, ple_rows);
             mark("PLE projections/inject");
             if (trace != nullptr && trace->after_ple) {
@@ -403,22 +407,39 @@ void Forward::enqueue_layers(Chunk& c, int begin, int end, const Tensor& ple_row
             }
         }
         const auto& weights = model_.layers.at(static_cast<std::size_t>(layer));
-        ops::hyper_connection_read(c.residual, weights.mixer_connection, c.input, c.write_scale,
-                                   work_, stream_);
-        mark("hyper-connection");
+        connect(c, weights.mixer_connection);
         capture_tap(layer, c);
         if (is_qsa_layer(layer)) {
             qsa_mixer(layer, c, *qsa, panel, max_visible);
         } else {
             gdn_mixer(layer, c);
         }
-        ops::hyper_connection_inject(c.residual, c.output, c.write_scale, c.residual, stream_);
-        mark("hyper-connection");
+        c.inject_pending = true;
         moe(layer, c);
+        if (trace != nullptr) settle_inject(c);
         if (trace != nullptr && trace->after_layer) {
             trace->after_layer(layer, c.residual, trace_first, stream_);
         }
     }
+    settle_inject(c); // the residual is complete at every segment boundary
+}
+
+void Forward::connect(Chunk& c, const ops::HyperConnectionWeights& weights) {
+    if (c.inject_pending) {
+        c.inject_pending = false;
+        ops::hyper_connection_inject_read(c.residual, c.output, weights, c.input, c.write_scale,
+                                          {hc_chain_.data(), hc_chain_.size()}, work_, stream_);
+    } else {
+        ops::hyper_connection_read(c.residual, weights, c.input, c.write_scale, work_, stream_);
+    }
+    mark("hyper-connection");
+}
+
+void Forward::settle_inject(Chunk& c) {
+    if (!c.inject_pending) return;
+    c.inject_pending = false;
+    ops::hyper_connection_inject(c.residual, c.output, c.write_scale, c.residual, stream_);
+    mark("hyper-connection");
 }
 
 void Forward::ple(Chunk& c, const Tensor& rows) {
@@ -554,9 +575,7 @@ void Forward::qsa_mixer(int layer, Chunk& c, QsaAppendBatch& append,
 
 void Forward::moe(int layer, Chunk& c) {
     const auto& w = model_.layers.at(static_cast<std::size_t>(layer));
-    ops::hyper_connection_read(c.residual, w.moe_connection, c.input, c.write_scale, work_,
-                               stream_);
-    mark("hyper-connection");
+    connect(c, w.moe_connection);
     auto scope = work_.scope();
     auto s     = allocate_moe(work_, c.tokens());
     ops::bf16_projection(c.input, w.moe_control, s.control, stream_);
@@ -568,8 +587,7 @@ void Forward::moe(int layer, Chunk& c) {
                      c.decode() ? ops::MoeActivationProfile::A16 : profile_, c.output, work_,
                      stream_);
     mark("MoE routed+shared");
-    ops::hyper_connection_inject(c.residual, c.output, c.write_scale, c.residual, stream_);
-    mark("hyper-connection");
+    c.inject_pending = true;
 }
 
 Tensor Forward::head(const Tensor& residual, int first, int count) {

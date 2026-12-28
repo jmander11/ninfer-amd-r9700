@@ -404,8 +404,11 @@ __device__ __forceinline__ unsigned widen_pair(unsigned code) {
                                  0x07060302U);
 }
 
-__device__ __forceinline__ B16x8 widen_codes(const std::uint8_t* p) {
-    const auto code = *reinterpret_cast<const U32x2*>(p);
+__device__ __forceinline__ U32x2 load_codes(const std::uint8_t* p) {
+    return *reinterpret_cast<const U32x2*>(p);
+}
+
+__device__ __forceinline__ B16x8 widen_codes(U32x2 code) {
     return __builtin_bit_cast(B16x8,
                               (U32x4{widen_pair<false>(code[0]), widen_pair<true>(code[0]),
                                      widen_pair<false>(code[1]), widen_pair<true>(code[1])}));
@@ -432,8 +435,7 @@ __device__ __forceinline__ unsigned half_pair(unsigned code) {
     return halves;
 }
 
-__device__ __forceinline__ F16x8 half_codes(const std::uint8_t* p) {
-    const auto code = *reinterpret_cast<const U32x2*>(p);
+__device__ __forceinline__ F16x8 half_codes(U32x2 code) {
     return __builtin_bit_cast(F16x8, (U32x4{half_pair<false>(code[0]), half_pair<true>(code[0]),
                                             half_pair<false>(code[1]), half_pair<true>(code[1])}));
 }
@@ -451,49 +453,95 @@ struct HalfAccumulator {
     __device__ __forceinline__ F32x8 sum() const { return dot; }
 };
 
-template <int Tiles, int Splits>
-__global__ __launch_bounds__(128) void down_wmma(const Bf16* residual, const Bf16* norm, Fp8 down,
-                                                 const Bf16* write, float* partial, float* inverse,
-                                                 float* write_partial, unsigned tokens) {
+template <int Tiles>
+struct DownShared {
+    B16x8 weights[64][9];
+    Split16 inputs[Tiles * 16][9];
+};
+
+// Weight and norm reads do not depend on the residual: Ahead issues all of them, then
+// calls ready() (the one-launch form waits there), then issues all residual reads.
+template <int Tiles, int Splits, bool Ahead, class Ready>
+__device__ __forceinline__ void
+down_body(DownShared<Tiles>& shared, unsigned block, const Bf16* residual, const Bf16* norm,
+          Fp8 down, const Bf16* write, float* partial, float* inverse, float* write_partial,
+          unsigned tokens, const Ready& ready) {
     constexpr unsigned TileK   = 64;
     constexpr unsigned Stride  = TileK / 8;
     constexpr unsigned TileT   = Tiles * 16;
     constexpr unsigned TileN   = 64;
     const unsigned token_tiles = (tokens + TileT - 1) / TileT;
     const unsigned dot_blocks  = (R / TileN) * token_tiles * Splits;
-    if (blockIdx.x >= dot_blocks) {
-        prepare_meta<128>(residual, norm, write, inverse, write_partial, blockIdx.x - dot_blocks);
+    if (block >= dot_blocks) {
+        ready();
+        prepare_meta<128>(residual, norm, write, inverse, write_partial, block - dot_blocks);
         return;
     }
-    __shared__ B16x8 weights[TileN][Stride + 1];
-    __shared__ Split16 inputs[TileT][Stride + 1];
+    static_assert(TileN == 64 && Stride == 8);
+    auto& weights           = shared.weights;
+    auto& inputs            = shared.inputs;
     const unsigned tid      = threadIdx.x;
     const unsigned axis     = tid % 16;
     const unsigned half     = tid % kWave / 16;
-    const unsigned row0     = blockIdx.x % (R / TileN) * TileN;
-    const unsigned tile_id  = blockIdx.x / (R / TileN);
+    const unsigned row0     = block % (R / TileN) * TileN;
+    const unsigned tile_id  = block / (R / TileN);
     const unsigned split_id = tile_id % Splits;
     const unsigned first    = tile_id / Splits * TileT;
     const unsigned row      = tid / kWave * 16 + axis;
     const unsigned start    = split_id * (F / Splits);
     Accumulator acc[Tiles]{};
-    for (unsigned k0 = start; k0 < start + F / Splits; k0 += TileK) {
-#pragma nounroll
-        for (unsigned i = tid; i < TileN * Stride; i += 128) {
-            const unsigned r       = i / Stride;
-            const unsigned k       = k0 + i % Stride * 8;
-            weights[r][i % Stride] = widen_codes(down.codes + (row0 + r) * F + k);
+    constexpr unsigned Steps  = F / Splits / TileK;
+    constexpr unsigned Items  = TileN * Stride / 128;
+    constexpr unsigned Inputs = TileT * Stride / 128;
+    U32x2 codes[Ahead ? Steps : 1][Items];
+    U32x4 gamma[Ahead ? Steps : 1][Inputs];
+    U32x4 state[Ahead ? Steps : 1][Inputs];
+    const auto load_static = [&](unsigned slot, unsigned k0) {
+#pragma unroll
+        for (unsigned q = 0; q < Items; ++q) {
+            const unsigned i = tid + q * 128;
+            codes[slot][q] = load_codes(down.codes + (row0 + i / Stride) * F + k0 + i % Stride * 8);
         }
-#pragma nounroll
-        for (unsigned i = tid; i < TileT * Stride; i += 128) {
-            const unsigned t = first + i / Stride;
-            const unsigned k = k0 + i % Stride * 8;
+#pragma unroll
+        for (unsigned q = 0; q < Inputs; ++q)
+            gamma[slot][q] =
+                *reinterpret_cast<const U32x4*>(norm + k0 + (tid + q * 128) % Stride * 8);
+    };
+    const auto load_state = [&](unsigned slot, unsigned k0) {
+#pragma unroll
+        for (unsigned q = 0; q < Inputs; ++q) {
+            const unsigned i = tid + q * 128, t = first + i / Stride;
+            state[slot][q] =
+                t < tokens ? *reinterpret_cast<const U32x4*>(residual + t * F + k0 + i % Stride * 8)
+                           : U32x4{};
+        }
+    };
+    if constexpr (Ahead) {
+#pragma unroll
+        for (unsigned n = 0; n < Steps; ++n) load_static(n, start + n * TileK);
+        ready();
+#pragma unroll
+        for (unsigned n = 0; n < Steps; ++n) load_state(n, start + n * TileK);
+    } else {
+        ready();
+    }
+    const auto tile_step = [&](unsigned slot, unsigned k0) {
+        if constexpr (!Ahead) {
+            load_static(slot, k0);
+            load_state(slot, k0);
+        }
+#pragma unroll
+        for (unsigned q = 0; q < Items; ++q) {
+            const unsigned i                = tid + q * 128;
+            weights[i / Stride][i % Stride] = widen_codes(codes[slot][q]);
+        }
+#pragma unroll
+        for (unsigned q = 0; q < Inputs; ++q) {
+            const unsigned i = tid + q * 128;
             Split16 packed{};
-            if (t < tokens) {
-                const auto r = __builtin_bit_cast(
-                    Bf16Word, *reinterpret_cast<const uint4*>(residual + t * F + k));
-                const auto g =
-                    __builtin_bit_cast(Bf16Word, *reinterpret_cast<const uint4*>(norm + k));
+            if (first + i / Stride < tokens) {
+                const auto r = __builtin_bit_cast(Bf16Word, state[slot][q]);
+                const auto g = __builtin_bit_cast(Bf16Word, gamma[slot][q]);
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
                     const float v = float(r.elems[e]);
@@ -515,6 +563,12 @@ __global__ __launch_bounds__(128) void down_wmma(const Bf16* residual, const Bf1
                 acc[tile].project(inputs[tile * 16 + axis][k], w);
         }
         __syncthreads();
+    };
+    if constexpr (Ahead) {
+#pragma unroll
+        for (unsigned n = 0; n < Steps; ++n) tile_step(n, start + n * TileK);
+    } else {
+        for (unsigned k0 = start; k0 < start + F / Splits; k0 += TileK) tile_step(0, k0);
     }
 #pragma unroll
     for (int tile = 0; tile < Tiles; ++tile) {
@@ -527,13 +581,31 @@ __global__ __launch_bounds__(128) void down_wmma(const Bf16* residual, const Bf1
     }
 }
 
+template <int Tiles, int Splits>
+__global__ __launch_bounds__(128) void down_wmma(const Bf16* residual, const Bf16* norm, Fp8 down,
+                                                 const Bf16* write, float* partial, float* inverse,
+                                                 float* write_partial, unsigned tokens) {
+    __shared__ DownShared<Tiles> shared;
+    down_body<Tiles, Splits, Splits == kSmallDownSplits>(shared, blockIdx.x, residual, norm, down,
+                                                         write, partial, inverse, write_partial,
+                                                         tokens, [] {});
+}
+
+struct FinishShared {
+    alignas(16) short stage[2][R];
+};
+
+// One wave per token. The caller's block holds whole waves and enters together.
 template <int Splits>
-__global__ __launch_bounds__(32) void finish_down(Fp8 down, const float* partial,
-                                                  const float* inverse, const float* write_partial,
-                                                  Split16* latent, int* latent_exponent,
-                                                  float* scale) {
-    const unsigned t = blockIdx.x;
-    const unsigned j = threadIdx.x;
+__device__ __forceinline__ void finish_body(FinishShared& shared, unsigned t, unsigned tokens,
+                                            Fp8 down, const float* partial, const float* inverse,
+                                            const float* write_partial, Split16* latent,
+                                            int* latent_exponent, float* scale) {
+    const unsigned j = threadIdx.x % kWave;
+    if (t >= tokens) {
+        __syncthreads();
+        return;
+    }
     float u[8];
     float max_abs = 1.0e-30F;
 #pragma unroll
@@ -560,7 +632,7 @@ __global__ __launch_bounds__(32) void finish_down(Fp8 down, const float* partial
     const float magnify = __builtin_bit_cast(float, static_cast<unsigned>(267 - exponent) << 23);
     if (j == 0) latent_exponent[t] = exponent - 140;
     // Transpose the coalesced rank loads into contiguous K fragments for WMMA.
-    alignas(16) __shared__ short stage[2][R];
+    auto& stage = shared.stage;
 #pragma unroll
     for (int e = 0; e < 8; ++e) {
         const float v = u[e] * magnify;
@@ -583,31 +655,51 @@ __global__ __launch_bounds__(32) void finish_down(Fp8 down, const float* partial
     }
 }
 
+template <int Splits>
+__global__ __launch_bounds__(32) void finish_down(Fp8 down, const float* partial,
+                                                  const float* inverse, const float* write_partial,
+                                                  Split16* latent, int* latent_exponent,
+                                                  float* scale) {
+    __shared__ FinishShared shared;
+    finish_body<Splits>(shared, blockIdx.x, gridDim.x, down, partial, inverse, write_partial,
+                        latent, latent_exponent, scale);
+}
+
+template <int Tiles>
+struct UpShared {
+    float mix[S - 1][Tiles * 16][16];
+};
+
 // A wave owns one stream of 16 features. Keep gates private and exchange only
 // their FP32 products for the four-stream mix, then round once at the output.
-template <int Tiles>
-__global__ __launch_bounds__(128) void up_wmma(const Bf16* residual, const Bf16* norm, Fp8 up,
-                                               const Split16* latent, const float* inverse,
-                                               const int* latent_exponent, Bf16* x,
-                                               unsigned tokens) {
-    __shared__ float mix[S - 1][Tiles * 16][16];
+template <int Tiles, class Ready>
+__device__ __forceinline__ void
+up_body(UpShared<Tiles>& shared, unsigned feature_block, unsigned token_block, const Bf16* residual,
+        const Bf16* norm, Fp8 up, const Split16* latent, const float* inverse,
+        const int* latent_exponent, Bf16* x, unsigned tokens, const Ready& ready) {
+    auto& mix            = shared.mix;
     const unsigned axis  = threadIdx.x % 16;
     const unsigned half  = threadIdx.x % kWave / 16;
     const unsigned s     = threadIdx.x / kWave;
-    const unsigned d     = blockIdx.x * 16 + axis;
+    const unsigned d     = feature_block * 16 + axis;
     const unsigned row   = s * H + d;
-    const unsigned first = blockIdx.y * (Tiles * 16);
+    const unsigned first = token_block * (Tiles * 16);
     const float gamma    = float(norm[row]);
     const float scale    = up.scales[row];
     const float mantissa = __builtin_amdgcn_frexp_mantf(scale);
     const int exponent   = __builtin_amdgcn_frexp_expf(scale);
+    U32x2 codes[R / 16];
+#pragma unroll
+    for (unsigned step = 0; step < R / 16; ++step)
+        codes[step] = load_codes(up.codes + row * R + step * 16 + half * 8);
+    ready();
     HalfAccumulator acc[Tiles]{};
     F32x8 mixed[Tiles]{};
-    for (unsigned k0 = 0; k0 < R; k0 += 64) {
+    {
 #pragma unroll
-        for (int step = 0; step < 4; ++step) {
-            const unsigned k = k0 + step * 16 + half * 8;
-            const auto w     = half_codes(up.codes + row * R + k);
+        for (unsigned step = 0; step < R / 16; ++step) {
+            const unsigned k = step * 16 + half * 8;
+            const auto w     = half_codes(codes[step]);
 #pragma unroll
             for (int tile = 0; tile < Tiles; ++tile) {
                 const unsigned t = first + tile * 16 + axis;
@@ -653,6 +745,149 @@ __global__ __launch_bounds__(128) void up_wmma(const Bf16* residual, const Bf16*
             }
         }
     }
+}
+
+template <int Tiles>
+__global__ __launch_bounds__(128) void up_wmma(const Bf16* residual, const Bf16* norm, Fp8 up,
+                                               const Split16* latent, const float* inverse,
+                                               const int* latent_exponent, Bf16* x,
+                                               unsigned tokens) {
+    __shared__ UpShared<Tiles> shared;
+    up_body<Tiles>(shared, blockIdx.x, blockIdx.y, residual, norm, up, latent, inverse,
+                   latent_exponent, x, tokens, [] {});
+}
+
+// ---- One-launch inject + read ----------------------------------------------------------------
+// inject -> down/RMS -> finish -> up as phases of one launch, without the three launch boundaries.
+// A block takes a ticket when it starts, and tickets map to phases in order: whatever order the
+// hardware starts blocks in, a waiting block depends only on blocks that already run, so no
+// co-residency is needed. The last block of the launch returns the counters to zero.
+struct Chain {
+    unsigned ticket;
+    unsigned done[4];
+};
+
+static_assert(sizeof(Chain) <= kHyperConnectionChainBytes);
+
+struct ChainArgs {
+    Chain* chain;
+    Bf16* residual;
+    const Bf16* output;
+    const Bf16* norm;
+    Fp8 down, up;
+    const Bf16* write;
+    Bf16* x;
+    float* scale; // inject reads the previous scales; finish replaces them (null: final read)
+    const float* inject_scale;
+    Split16* latent;
+    float* partial;
+    float* inverse;
+    float* write_partial;
+    int* latent_exponent;
+    unsigned tokens;
+};
+
+// Release the block's writes to the agent, then count it. Every thread must call these.
+__device__ __forceinline__ unsigned chain_complete(unsigned* counter) {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    __syncthreads();
+    return threadIdx.x == 0
+               ? __hip_atomic_fetch_add(counter, 1U, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) +
+                     1U
+               : 0U;
+}
+
+__device__ __forceinline__ void chain_wait(const unsigned* counter, unsigned target) {
+    if (threadIdx.x == 0) {
+        while (__hip_atomic_load(counter, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != target)
+            __builtin_amdgcn_s_sleep(1);
+    }
+    __syncthreads();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+}
+
+struct ChainPlan {
+    unsigned inject, down, finish, up;
+};
+
+template <int Tiles, int Splits>
+__host__ __device__ constexpr ChainPlan chain_plan(unsigned tokens) {
+    const unsigned tiles = (tokens + Tiles * 16 - 1) / (Tiles * 16);
+    return {tokens * S, R / 64 * tiles * Splits + tokens * S, (tokens + 3) / 4, H / 16 * tiles};
+}
+
+template <int Tiles, int Splits>
+__global__ __launch_bounds__(128) void inject_read_chain(ChainArgs a) {
+    __shared__ union {
+        DownShared<Tiles> down;
+        FinishShared finish[128 / kWave];
+        UpShared<Tiles> up;
+    } shared;
+
+    __shared__ unsigned ticket;
+    const ChainPlan plan = chain_plan<Tiles, Splits>(a.tokens);
+    const unsigned j     = threadIdx.x;
+    if (j == 0)
+        ticket = __hip_atomic_fetch_add(&a.chain->ticket, 1U, __ATOMIC_RELAXED,
+                                        __HIP_MEMORY_SCOPE_AGENT);
+    __syncthreads();
+    unsigned block = ticket;
+    if (block < plan.inject) {
+        constexpr unsigned words = H / 8;
+        const unsigned t = block / S, s = block % S;
+        const float scale  = a.inject_scale[block];
+        auto* residual     = reinterpret_cast<uint4*>(a.residual) + std::size_t(block) * words;
+        const auto* output = reinterpret_cast<const uint4*>(a.output) + std::size_t(t) * words;
+        (void)s;
+#pragma unroll
+        for (unsigned i = j; i < words; i += 128) {
+            auto input       = __builtin_bit_cast(Bf16Word, residual[i]);
+            const auto value = __builtin_bit_cast(Bf16Word, output[i]);
+#pragma unroll
+            for (int e = 0; e < 8; ++e)
+                input.elems[e] = Bf16(fmaf(scale, float(value.elems[e]), float(input.elems[e])));
+            residual[i] = __builtin_bit_cast(uint4, input);
+        }
+        chain_complete(&a.chain->done[0]);
+        return;
+    }
+    block -= plan.inject;
+    if (block < plan.down) {
+        // Two token tiles would hold too many registers for the launch's resident blocks.
+        down_body<Tiles, Splits, Tiles == 1>(
+            shared.down, block, a.residual, a.norm, a.down, a.write, a.partial, a.inverse,
+            a.write_partial, a.tokens, [&] { chain_wait(&a.chain->done[0], plan.inject); });
+        chain_complete(&a.chain->done[1]);
+        return;
+    }
+    block -= plan.down;
+    if (block < plan.finish) {
+        chain_wait(&a.chain->done[1], plan.down);
+        finish_body<Splits>(shared.finish[j / kWave], block * 4 + j / kWave, a.tokens, a.down,
+                            a.partial, a.inverse, a.write_partial, a.latent, a.latent_exponent,
+                            a.scale);
+        chain_complete(&a.chain->done[2]);
+        return;
+    }
+    block -= plan.finish;
+    up_body<Tiles>(shared.up, block % (H / 16), block / (H / 16), a.residual, a.norm, a.up,
+                   a.latent, a.inverse, a.latent_exponent, a.x, a.tokens,
+                   [&] { chain_wait(&a.chain->done[2], plan.finish); });
+    if (chain_complete(&a.chain->done[3]) == plan.up) *a.chain = {};
+}
+
+template <int Tiles, int Splits>
+void launch_chain(ChainArgs a, float* scratch, hipStream_t stream) {
+    const unsigned count = a.tokens;
+    a.latent             = reinterpret_cast<Split16*>(scratch);
+    a.partial            = reinterpret_cast<float*>(a.latent + ((count + 15) / 16 * 16) * (R / 8));
+    a.inverse            = a.partial + count * Splits * R;
+    a.write_partial      = a.inverse + count * S;
+    a.latent_exponent    = reinterpret_cast<int*>(a.write_partial + count * S * S);
+    const ChainPlan plan = chain_plan<Tiles, Splits>(count);
+    inject_read_chain<Tiles, Splits>
+        <<<plan.inject + plan.down + plan.finish + plan.up, 128, 0, stream>>>(a);
+    HIP_CHECK(hipGetLastError());
 }
 
 const Bf16* bf16(const Tensor& t) { return static_cast<const Bf16*>(t.data); }
@@ -766,6 +1001,56 @@ void hyper_connection_read(const Tensor& residual, const HyperConnectionWeights&
                     static_cast<float*>(scratch.data), static_cast<unsigned>(count), stream);
         begin += count;
     }
+}
+
+void hyper_connection_inject_read(Tensor& residual, const Tensor& block_output,
+                                  const HyperConnectionWeights& weights, Tensor& x,
+                                  Tensor& write_scale, DeviceSpan chain, WorkspaceArena& workspace,
+                                  hipStream_t stream) {
+    const int tokens = residual.ne[2];
+    if (tokens <= kCompactLimit || tokens > kSmallWmmaLimit) {
+        hyper_connection_inject(residual, block_output, write_scale, residual, stream);
+        hyper_connection_read(residual, weights, x, write_scale, workspace, stream);
+        return;
+    }
+    const bool write = weights.write.data != nullptr;
+    require(chain.bytes >= kHyperConnectionChainBytes,
+            "hyper_connection_inject_read: chain storage");
+    std::array<Range, 9> views{tensor_range(residual, DType::BF16, H, S, tokens),
+                               tensor_range(weights.norm, DType::BF16, F, 1),
+                               fp8_range(weights.down, R, F),
+                               fp8_range(weights.up, F, R),
+                               tensor_range(x, DType::BF16, H, tokens),
+                               tensor_range(block_output, DType::BF16, H, tokens),
+                               tensor_range(write_scale, DType::FP32, S, tokens),
+                               range(chain.data, kHyperConnectionChainBytes)};
+    if (write) views[8] = tensor_range(weights.write, DType::BF16, F, S);
+    for (std::size_t i = 0; i < views.size(); ++i)
+        for (std::size_t j = 0; j < i; ++j)
+            require(!overlaps(views[i], views[j]),
+                    "hyper_connection_inject_read: overlapping views");
+    auto scope                = workspace.scope();
+    const auto scratch        = workspace.alloc_bytes(ScratchLayout(tokens).bytes());
+    const Range scratch_range = range(scratch.data, scratch.bytes);
+    for (auto view : views)
+        require(!overlaps(view, scratch_range),
+                "hyper_connection_inject_read: scratch overlaps a view");
+    ChainArgs a{};
+    a.chain        = static_cast<Chain*>(chain.data);
+    a.residual     = static_cast<Bf16*>(residual.data);
+    a.output       = bf16(block_output);
+    a.norm         = bf16(weights.norm);
+    a.down         = planes(weights.down);
+    a.up           = planes(weights.up);
+    a.write        = bf16(weights.write);
+    a.x            = static_cast<Bf16*>(x.data);
+    a.inject_scale = static_cast<const float*>(write_scale.data);
+    a.scale        = write ? static_cast<float*>(write_scale.data) : nullptr;
+    a.tokens       = static_cast<unsigned>(tokens);
+    if (tokens <= 16)
+        launch_chain<1, kSmallDownSplits>(a, static_cast<float*>(scratch.data), stream);
+    else
+        launch_chain<2, kSmallDownSplits>(a, static_cast<float*>(scratch.data), stream);
 }
 
 void hyper_connection_inject(const Tensor& residual, const Tensor& block_output,

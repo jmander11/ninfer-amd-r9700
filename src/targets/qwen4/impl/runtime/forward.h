@@ -129,6 +129,7 @@ private:
         Tensor residual, input, output, write_scale;
         Tensor valid, ple_slots, taps;
         bool* writes_possible = nullptr;
+        bool inject_pending   = false; // output and write_scale still belong in the residual
 
         [[nodiscard]] int tokens() const { return width * rows; }
 
@@ -150,6 +151,9 @@ private:
     void qsa_mixer(int layer, Chunk& chunk, QsaAppendBatch& append,
                    const ops::QsaAppendPanel& panel, int max_visible_tokens);
     void moe(int layer, Chunk& chunk);
+    // Hyper-connection read of the next block, together with the previous block's inject.
+    void connect(Chunk& chunk, const ops::HyperConnectionWeights& weights);
+    void settle_inject(Chunk& chunk);
     Tensor head(const Tensor& residual, int first, int count);
     void score_chunk(const Tensor& residual, std::span<const std::int32_t> targets,
                      std::span<float> logprobs, int position, const PrefillTrace* trace,
@@ -177,6 +181,7 @@ private:
     PinnedHostBuffer embedding_stage_, append_lanes_, append_results_, positions_stage_;
     PinnedHostBuffer decode_ingress_, decode_ple_rows_;
     PleRowUploads uploads_;
+    DeviceBuffer hc_chain_;
     std::unique_ptr<ExpertRouteProfile> route_profile_;
     std::vector<std::unique_ptr<QsaAppendGraph>> decode_graphs_;
     std::unique_ptr<Speculation> spec_;

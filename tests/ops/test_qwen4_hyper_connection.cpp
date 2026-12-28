@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <iostream>
 #include <limits>
+#include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -500,6 +501,108 @@ void run_case(const DeviceContext& device, const Fixture& f, int tokens,
     }
 }
 
+// The one-launch form must reproduce inject + read bit for bit, every time, from any scratch image.
+void check_inject_read(const DeviceContext& device, const Fixture& f, int tokens, bool timing) {
+    const std::string label = "HC inject+read T=" + std::to_string(tokens);
+    const auto stream       = device.stream;
+    const auto cells        = std::size_t(tokens) * H;
+    std::vector<Word> residual(cells * Streams), block(cells);
+    std::vector<float> gain(std::size_t(tokens) * Streams);
+    std::mt19937 rng(911 + tokens);
+    std::normal_distribution<float> normal(0.0F, 1.0F);
+    for (auto& v : residual) v = bf16(normal(rng));
+    for (auto& v : block) v = bf16(normal(rng));
+    for (auto& v : gain) v = 1.0F + 0.3F * normal(rng);
+    const auto bytes = hyper_connection_read_workspace_bytes(kQwen4HyperConnection, tokens);
+    DeviceBuffer scratch(bytes), chain(kHyperConnectionChainBytes);
+    chain.fill_async(0, stream);
+
+    struct Run {
+        DeviceBuffer residual, block, x, scale;
+    };
+
+    const auto make = [&] {
+        return Run{DeviceBuffer(cells * Streams * sizeof(Word)), DeviceBuffer(cells * sizeof(Word)),
+                   DeviceBuffer(cells * sizeof(Word)), DeviceBuffer(gain.size() * sizeof(float))};
+    };
+    Run want = make(), got = make();
+    const auto reset = [&](Run& r) {
+        upload(r.residual, residual);
+        upload(r.block, block);
+        upload(r.scale, gain);
+        r.x.fill_async(0x44, stream);
+        scratch.fill_async(0x7f, stream);
+        device.synchronize();
+    };
+    for (const bool final_read : {false, true}) {
+        auto weights = f.weights;
+        if (final_read) weights.write = {};
+        const auto body = [&](Run& r, bool fused) {
+            Tensor state(r.residual.data(), DType::BF16, {H, Streams, tokens});
+            const Tensor y(r.block.data(), DType::BF16, {H, tokens});
+            Tensor x(r.x.data(), DType::BF16, {H, tokens});
+            Tensor scale(r.scale.data(), DType::FP32, {Streams, tokens});
+            WorkspaceArena work(DeviceSpan{scratch.data(), bytes});
+            if (fused) {
+                hyper_connection_inject_read(state, y, weights, x, scale,
+                                             DeviceSpan{chain.data(), chain.size()}, work, stream);
+            } else {
+                hyper_connection_inject(state, y, scale, state, stream);
+                hyper_connection_read(state, weights, x, scale, work, stream);
+            }
+        };
+        const auto image = [&](const Run& r) {
+            std::vector<std::byte> out;
+            for (const auto* b : {&r.residual, &r.x, &r.scale}) {
+                const auto at = out.size();
+                out.resize(at + b->size());
+                b->copy_to_host(out.data() + at, b->size());
+            }
+            return out;
+        };
+        reset(want);
+        body(want, false);
+        device.synchronize();
+        const auto reference = image(want);
+        DecodeGraphDefinition definition;
+        DecodeGraphExecutable graph;
+        definition.capture(stream, [&] { body(got, true); });
+        graph.instantiate(definition);
+        for (int i = 0; i < 24; ++i) {
+            reset(got);
+            if (i % 2)
+                graph.launch(stream);
+            else
+                body(got, true);
+            device.synchronize();
+            if (image(got) != reference)
+                throw std::runtime_error(label + ": differs from inject + read, repeat " +
+                                         std::to_string(i));
+        }
+        if (timing && !final_read) {
+            // Zero gains keep the residual fixed over the repeats; chain them in one graph.
+            const std::vector<float> zero(gain.size(), 0.0F);
+            constexpr int repeats = 40;
+            std::array<float, 2> us{};
+            for (const bool fused : {false, true}) {
+                DecodeGraphDefinition timed;
+                DecodeGraphExecutable timed_graph;
+                block.assign(block.size(), 0);
+                reset(got);
+                timed.capture(stream, [&] {
+                    for (int i = 0; i < repeats; ++i) body(got, fused);
+                });
+                timed_graph.instantiate(timed);
+                us[fused] =
+                    time_ms(device, [&] { timed_graph.launch(stream); }) * 1000.0F / repeats;
+            }
+            std::cout << label << " graph_us separate=" << us[0] << " one_launch=" << us[1] << '\n';
+            return;
+        }
+    }
+    std::cout << label << " bitwise equal to inject + read\n";
+}
+
 void check_sparse_read(const DeviceContext& device, const Fixture& f,
                        const std::vector<Word>& token, const std::string& label,
                        double read_slack = 2.0e-5) {
@@ -640,6 +743,11 @@ void qwen4_hyper_connection_panel(const DeviceContext& device, bool full_chunk,
                                   void (*check_before_timing)()) {
     check_sparse_cases(device);
     const Fixture fixture;
+    for (int tokens : {1, 3, 4, 5, 8, 15, 16, 17, 24, 32, 33, 56, 64, 96, 97})
+        check_inject_read(device, fixture, tokens, false);
+    if (check_before_timing)
+        for (int tokens : {3, 6, 8, 16, 24, 32, 64})
+            check_inject_read(device, fixture, tokens, true);
     for (int tokens : {1, 2, 3, 4, 5, 8, 12, 16, 17, 24, 48, 96, 97, 257, 1000, 1025, 1027, 4096})
         run_case(device, fixture, tokens, check_before_timing);
     if (full_chunk) run_case(device, fixture, 16384, check_before_timing);
