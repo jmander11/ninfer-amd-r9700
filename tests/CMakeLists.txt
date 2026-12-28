@@ -624,3 +624,9 @@ target_include_directories(ninfer_r9700_draft_head_q4_test PRIVATE
   ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src)
 target_compile_options(ninfer_r9700_draft_head_q4_test PRIVATE -fno-fast-math -ffp-contract=off)
 target_link_libraries(ninfer_r9700_draft_head_q4_test PRIVATE ninfer_r9700_core)
+
+add_executable(ninfer_r9700_qwen4_mtp_test ops/test_qwen4_mtp.cpp)
+target_include_directories(ninfer_r9700_qwen4_mtp_test PRIVATE
+  ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src)
+target_compile_options(ninfer_r9700_qwen4_mtp_test PRIVATE -fno-fast-math -ffp-contract=off)
+target_link_libraries(ninfer_r9700_qwen4_mtp_test PRIVATE ninfer_r9700_core)

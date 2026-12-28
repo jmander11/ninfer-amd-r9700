@@ -36,7 +36,7 @@ struct PleWeights {
 
 /**
  * Inject PLE into BF16 residual [2048,4,W,B], with FP32 key [8192,W,B] and value [2048,W,B]
- * from the decoded embedding's BF16 projections. W >= 1, 1 <= B <= 12. Inside each stream
+ * from the decoded embedding's BF16 projections. W >= 1, 1 <= B <= 16. Inside each stream
  * (width 2048), apply independent offset RMSNorm (epsilon 1e-6) to key and residual. Let s be
  * their dot / sqrt(2048), g = sign(s) * sqrt(max(abs(s),1e-6)), G = sigmoid(g) * value.
  * The represented convolution input C is BF16_rne(offset_RMSNorm(G)). Compute the depthwise

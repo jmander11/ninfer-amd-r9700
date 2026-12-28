@@ -37,7 +37,7 @@ void causal_conv1d_silu(const Tensor& x, const Tensor& weight, const Tensor& con
 void causal_conv1d_silu_split(const Tensor& x, const Tensor& weight, Tensor& history, Tensor& query,
                               Tensor& key, Tensor& value, hipStream_t stream);
 
-// Batched split form, with columns [W,B] replacing T in x and the outputs (W=1..8, B=1..12).
+// Batched split form, with columns [W,B] replacing T in x and the outputs (W=1..8, B=1..16).
 // Pools are BF16 [8192,3,S], initial_slots and snapshot_bases are device I32 [B]. Each
 // valid column j saves its post-column history to snapshot_bases[b]+j. Reservations [base,
 // base+W) are disjoint and cannot overwrite other rows' initial slots. For W=1 the slot vectors

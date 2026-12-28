@@ -69,6 +69,7 @@ add_library(ninfer_r9700_core STATIC
   ops/r9700/dflash/swa.cpp
   ops/r9700/dflash/swa.hip
   ops/r9700/speculative/mtp_round.hip
+  ops/r9700/speculative/qwen4_mtp.hip
   ops/r9700/speculative/speculative_round.hip
   ops/r9700/schedule/scalar_schedule_tensor_ops.cpp
   ops/r9700/schedule/scalar_schedule_ops.hip

@@ -96,7 +96,7 @@ void validate_fold_records(const GdnReplayRecords& records) {
     const GdnReplayRecordSpec& spec = records.spec;
     const bool qwen4                = spec.value_heads == 32;
     if (!is_registered_fold_geometry(spec) || spec.record_capacity <= 0 ||
-        spec.record_capacity > (qwen4 ? 12 : kMaximumRows) || spec.width < (qwen4 ? 1 : 2) ||
+        spec.record_capacity > (qwen4 ? 16 : kMaximumRows) || spec.width < (qwen4 ? 1 : 2) ||
         spec.width > (qwen4 ? 8 : 16) || spec.key_dim != kStateDim || spec.value_dim != kStateDim) {
         throw std::invalid_argument(std::string(kOp) + ": unsupported record geometry");
     }

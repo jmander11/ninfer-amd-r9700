@@ -133,7 +133,7 @@ void launch(const Tensor& x, const Tensor& weight, const Tensor& histories, cons
     const int width        = x.ne[1];
     const int batch        = x.ne[2];
     const int slots_count  = histories.ne[2];
-    if (width < 1 || width > (prefill ? 16384 : 8) || batch < 1 || batch > (prefill ? 1 : 12) ||
+    if (width < 1 || width > (prefill ? 16384 : 8) || batch < 1 || batch > (prefill ? 1 : 16) ||
         slots_count < 1 || stream == nullptr) {
         throw std::invalid_argument("causal_conv1d_silu_split: invalid launch domain");
     }
@@ -228,7 +228,7 @@ template <History Mode>
 Tensor projection_scratch(const Tensor& x, WorkspaceArena& workspace) {
     constexpr bool prefill = Mode == History::Prefill;
     const int width = x.ne[1], batch = x.ne[2];
-    if (width < 1 || width > (prefill ? 16384 : 8) || batch < 1 || batch > (prefill ? 1 : 12))
+    if (width < 1 || width > (prefill ? 16384 : 8) || batch < 1 || batch > (prefill ? 1 : 16))
         throw std::invalid_argument("gdn_input_proj: invalid width or batch");
     const auto bytes = gdn_input_proj_conv_workspace_capacity_bytes(width * batch);
     return Tensor(bytes == 0 ? nullptr : workspace.alloc_bytes(bytes).data, DType::BF16,

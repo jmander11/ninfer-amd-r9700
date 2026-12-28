@@ -749,7 +749,8 @@ unsigned token_count(const Tensor& x) {
 bool fp8_shape(std::int32_t n, std::int32_t k) {
     switch (k) {
     case 2048:
-        return n == 12288 || n == 9216 || n == 512 || n == 248320;
+        // 2048: the MTP stem's hidden and embedding projections.
+        return n == 12288 || n == 9216 || n == 2048 || n == 512 || n == 248320;
     case 4096:
         return n == 2048;
     case 8192:

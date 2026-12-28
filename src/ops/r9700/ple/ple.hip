@@ -201,7 +201,7 @@ void inject(Tensor& residual, const Tensor& key, const Tensor& value, const PleW
             Tensor& states, const Tensor& valid, const Tensor& initial, int slots_per_lane,
             WorkspaceArena& workspace, hipStream_t stream) {
     const int width = residual.ne[2], batch = residual.ne[3], slots = states.ne[2];
-    require(width > 0 && batch > 0 && batch <= 12 && (!Snapshot || width <= 16) &&
+    require(width > 0 && batch > 0 && batch <= 16 && (!Snapshot || width <= 16) &&
                 shaped(residual, DType::BF16, H, S, width, batch),
             "PLE: invalid residual shape");
     require(shaped(key, DType::FP32, C, width, batch) &&

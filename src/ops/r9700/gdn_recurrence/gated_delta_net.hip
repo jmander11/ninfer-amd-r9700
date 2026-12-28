@@ -366,7 +366,7 @@ Geometry validate_inputs(const Tensor& q, const Tensor& k, const Tensor& v, cons
         throw std::invalid_argument("gated_delta_net: unsupported value-head count");
     }
     if (qwen4) maximum_width = maximum_width == kMaximumPrefillWidth ? kQwen4PrefillWidth : 8;
-    if (width < 1 || width > maximum_width || batch < 1 || batch > (qwen4 ? 12 : kMaximumBatch)) {
+    if (width < 1 || width > maximum_width || batch < 1 || batch > (qwen4 ? 16 : kMaximumBatch)) {
         throw std::invalid_argument("gated_delta_net: unsupported B/W domain");
     }
     require_tensor(q, DType::BF16, {kDim, kQHeads, width, batch}, "q");

@@ -36,7 +36,7 @@ void gdn_input_proj_conv(const Tensor& x, const Weight& weight, const Tensor& ta
                          Tensor& q, Tensor& k, Tensor& v, Tensor& z, WorkspaceArena& workspace,
                          hipStream_t stream, DeviceSpan activation = {});
 
-// Snapshot: [W,B] replaces T in all column operands; W=1..8, B=1..12. Select the
+// Snapshot: [W,B] replaces T in all column operands; W=1..8, B=1..16. Select the
 // initial BF16 history from the pool [8192,3,S] by I32 initial_slots[B]. Each valid
 // column j writes its post-column history to snapshot_bases[b]+j. Caller reserves
 // non-overlapping full width intervals that do not overwrite another row's initial slot.
