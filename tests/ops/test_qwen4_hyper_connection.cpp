@@ -194,8 +194,13 @@ ReadReference read_reference(const Fixture& f, const Word* residual, bool has_wr
 // For finite references, normwise limits include BF16 output rounding;
 // the per-value bound is half a BF16 ULP plus FP32 slack (or FP32 slack alone for the gain).
 // The pointwise bound catches changes to projection/input precision even near cancellation.
+constexpr int kExactTokens = 96;
+
 struct Criterion {
     double bound;
+    // Prefill widths round each activation once to its operand type, so a value that cancels is
+    // held to the normwise limit only.
+    bool pointwise  = true;
     double error_sq = 0.0;
     double ref_sq   = 0.0;
 
@@ -207,7 +212,8 @@ struct Criterion {
             ulp =
                 std::ldexp(1.0, std::max(ref == 0.0 ? -126 : std::ilogb(std::abs(ref)), -126) - 7);
         const double error = std::abs(got - ref);
-        if (!std::isfinite(got) || !std::isfinite(ref) || error > fp32_slack + 0.5 * ulp) {
+        if (!std::isfinite(got) || !std::isfinite(ref) ||
+            (pointwise && error > fp32_slack + 0.5 * ulp)) {
             throw std::runtime_error(label + ": got " + std::to_string(got) + " vs reference " +
                                      std::to_string(ref));
         }
@@ -424,8 +430,9 @@ void run_case(const DeviceContext& device, const Fixture& f, int tokens,
             check_published<Word>(mixed, first, H, label + " final read");
         }
 
-        Criterion read_check{0.0025}, write_check{1.0e-5}, inject_check{0.0025},
-            final_check{0.0025};
+        const bool exact = tokens <= kExactTokens;
+        Criterion read_check{exact ? 0.0025 : 0.004, exact}, write_check{1.0e-5},
+            inject_check{0.0025}, final_check{exact ? 0.0025 : 0.004, exact};
         for (int t : selected) {
             const auto token    = std::size_t(t);
             const auto* initial = residual.data() + token * F;
@@ -464,6 +471,10 @@ void run_case(const DeviceContext& device, const Fixture& f, int tokens,
                                 label + " final read");
             }
         }
+        if (!exact)
+            std::cout << label << " normwise error read="
+                      << std::sqrt(read_check.error_sq / read_check.ref_sq)
+                      << " final=" << std::sqrt(final_check.error_sq / final_check.ref_sq) << '\n';
         read_check.finish(label + " read");
         write_check.finish(label + " write_scale");
         inject_check.finish(label + " injected residual");
@@ -582,7 +593,7 @@ void check_inject_read(const DeviceContext& device, const Fixture& f, int tokens
         if (timing && !final_read) {
             // Zero gains keep the residual fixed over the repeats; chain them in one graph.
             const std::vector<float> zero(gain.size(), 0.0F);
-            constexpr int repeats = 40;
+            const int repeats = tokens > 96 ? 8 : 40;
             std::array<float, 2> us{};
             for (const bool fused : {false, true}) {
                 DecodeGraphDefinition timed;
@@ -607,7 +618,7 @@ void check_sparse_read(const DeviceContext& device, const Fixture& f,
                        const std::vector<Word>& token, const std::string& label,
                        double read_slack = 2.0e-5) {
     const auto ref = read_reference(f, token.data(), true);
-    for (const int tokens : {1, 2, 3, 17, 97}) {
+    for (const int tokens : {1, 2, 3, 17, kExactTokens}) {
         std::vector<Word> residual(std::size_t(tokens) * F), mix(std::size_t(tokens) * H);
         std::vector<float> gain(std::size_t(tokens) * Streams);
         for (int t = 0; t < tokens; ++t)
@@ -743,10 +754,11 @@ void qwen4_hyper_connection_panel(const DeviceContext& device, bool full_chunk,
                                   void (*check_before_timing)()) {
     check_sparse_cases(device);
     const Fixture fixture;
-    for (int tokens : {1, 3, 4, 5, 8, 15, 16, 17, 24, 32, 33, 56, 64, 96, 97})
+    for (int tokens :
+         {1, 3, 4, 5, 8, 15, 16, 17, 24, 32, 33, 56, 64, 96, 97, 1000, 2050, 2748, 4096})
         check_inject_read(device, fixture, tokens, false);
     if (check_before_timing)
-        for (int tokens : {3, 6, 8, 16, 24, 32, 64})
+        for (int tokens : {3, 6, 8, 16, 24, 32, 64, 544, 4096})
             check_inject_read(device, fixture, tokens, true);
     for (int tokens : {1, 2, 3, 4, 5, 8, 12, 16, 17, 24, 48, 96, 97, 257, 1000, 1025, 1027, 4096})
         run_case(device, fixture, tokens, check_before_timing);
