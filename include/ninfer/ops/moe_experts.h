@@ -31,7 +31,15 @@ struct MoeExpertBank {
     Weight shared_gate;
     Weight shared_up;
     Weight shared_down;
+    // FITQ 2.0 routed experts (experimental): this layer's side block and the start of the side
+    // buffer, both on the device. The table's records then hold trellis streams
+    // (src/ops/r9700/moe/moe_fitq.h) and matrix_scales is not read. Null: NVFP4 records.
+    const std::uint8_t* fitq_side = nullptr;
+    const std::uint8_t* fitq_base = nullptr;
 };
+
+/** True when workspaces must also fit the FITQ 2.0 expert path (NINFER_FITQ_EXPERTS is set). */
+[[nodiscard]] bool moe_fitq_enabled();
 
 /** Scratch high-water bytes from a 256-byte aligned cursor for T in [min_tokens,max_tokens]. */
 [[nodiscard]] std::size_t moe_experts_workspace_capacity_bytes(const MoeGeometry& geometry,

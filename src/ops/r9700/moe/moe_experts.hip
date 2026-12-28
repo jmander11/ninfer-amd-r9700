@@ -13,6 +13,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <type_traits>
 
 namespace ninfer::ops {
@@ -463,11 +464,10 @@ __global__ void decode_tiles(Compact p) {
 // The routed and shared WMMA workgroups use the same fragment geometry,
 // but iterate the two physical layouts independently.
 template <bool GateUp>
-__device__ __forceinline__ void grouped_shared(Compact p, int first) {
+__device__ __forceinline__ void grouped_shared(Compact p, int first, int tile) {
     const int lane  = static_cast<int>(threadIdx.x) % kWave;
     const int n     = lane % 16;
     const int half  = lane / 16;
-    const int tile  = static_cast<int>(blockIdx.x) * kWaves + static_cast<int>(threadIdx.x) / kWave;
     const int slots = p.tokens * kTop;
     const int size  = min(kTileTokens, p.tokens - first);
     const int token = first + (n < size ? n : 0);
@@ -512,7 +512,9 @@ __global__ void verify_experts(Compact args, Group g) {
     const int shared_jobs = div_up(args.tokens, kTileTokens);
     const int j           = static_cast<int>(blockIdx.y) - shared_jobs;
     if (j < 0) {
-        grouped_shared<GateUp>(args, (j + shared_jobs) * kTileTokens);
+        grouped_shared<GateUp>(args, (j + shared_jobs) * kTileTokens,
+                               static_cast<int>(blockIdx.x) * kWaves +
+                                   static_cast<int>(threadIdx.x) / kWave);
         return;
     }
     if (j >= g.schedule->jobs) return;
@@ -571,6 +573,10 @@ __global__ void verify_experts(Compact args, Group g) {
     }
 }
 
+#include "ops/r9700/moe/moe_fitq.h"
+static_assert(kTiles<true> == (2 * kIntermediate / 128) * kWaves &&
+              kTiles<false> == (kHidden / 128) * kWaves);
+
 template <bool Fp32>
 __global__ void merge(const void* contributions, const float* shared_down,
                       const float* shared_scale, std::uint16_t* y) {
@@ -605,6 +611,111 @@ void launch_verify(Compact p, Group g, int max_jobs, hipStream_t stream) {
         launch.template operator()<false, false>();
 }
 
+// Decoding a tile costs more than in the NVFP4 path, so jobs widen sooner. Jobs of 128 assignments
+// are slower than 64 at every width (measured to 8192 tokens).
+constexpr int kFitqTile32At = 512;
+constexpr int kFitqTile64At = 1024;
+
+struct FitqLayout {
+    int panels;
+    int buckets;
+    int max_jobs;
+    std::size_t hist, schedule, jobs, assignments, ax, sx, gate_up, ag, sg, contributions;
+    std::size_t shared_down, bytes;
+};
+
+FitqLayout fitq_layout(int tokens) {
+    const auto t      = static_cast<std::size_t>(tokens);
+    const auto routes = t * kTop;
+    const auto value  = tokens <= kFp32Max ? sizeof(float) : sizeof(std::uint16_t);
+    FitqLayout l{};
+    l.panels         = tokens < kFitqTile32At ? 1 : (tokens < kFitqTile64At ? 2 : 4);
+    l.buckets        = div_up(tokens * kTop, kPrefillBucket);
+    l.max_jobs       = std::min(tokens * kTop, tokens * kTop / (16 * l.panels) + kExperts);
+    const auto alloc = [&](std::size_t size) {
+        const auto result = align_up<kAlign>(l.bytes);
+        l.bytes           = result + size;
+        return result;
+    };
+    // The shared expert keeps its BF16 gated rows after the routed slots, as in the other paths.
+    alloc((routes + t) * kIntermediate * sizeof(std::uint16_t));
+    l.hist          = alloc(static_cast<std::size_t>(l.buckets) * kExperts * sizeof(int));
+    l.schedule      = alloc(sizeof(Schedule));
+    l.jobs          = alloc(static_cast<std::size_t>(l.max_jobs) * sizeof(Job));
+    l.assignments   = alloc(routes * sizeof(int));
+    l.ax            = alloc(t * kHidden);
+    l.sx            = alloc(t * (kHidden / 128) * sizeof(float2));
+    l.gate_up       = alloc(routes * 2 * kIntermediate * value);
+    l.ag            = alloc(routes * kIntermediate);
+    l.sg            = alloc(routes * (kIntermediate / 128) * sizeof(float2));
+    l.contributions = alloc(routes * kHidden * value);
+    l.shared_down   = alloc(t * kHidden * sizeof(float));
+    return l;
+}
+
+void launch_fitq(Compact p, const MoeExpertBank& bank, std::byte* base, const FitqLayout& l,
+                 std::uint16_t* y, hipStream_t stream) {
+    const int routes = p.tokens * kTop;
+    Group g{reinterpret_cast<int*>(base + l.hist), reinterpret_cast<Schedule*>(base + l.schedule),
+            reinterpret_cast<Job*>(base + l.jobs), reinterpret_cast<int*>(base + l.assignments)};
+    if (p.tokens <= kVerifyMax) {
+        hipLaunchKernelGGL(plan_verify, dim3(1), dim3(kBlock), 0, stream, p.routed.ids, routes, g);
+    } else {
+        hipLaunchKernelGGL((prefill_counting_sort<false>), dim3(l.buckets), dim3(kBlock), 0, stream,
+                           p.routed.ids, routes, g);
+        HIP_CHECK(hipGetLastError());
+        hipLaunchKernelGGL(plan, dim3(1), dim3(kBlock), 0, stream, g, l.buckets, 16 * l.panels);
+        HIP_CHECK(hipGetLastError());
+        hipLaunchKernelGGL((prefill_counting_sort<true>), dim3(l.buckets), dim3(kBlock), 0, stream,
+                           p.routed.ids, routes, g);
+    }
+    HIP_CHECK(hipGetLastError());
+    const Fitq f{bank.fitq_side,
+                 bank.fitq_base,
+                 p.routed.table,
+                 p.routed.ids,
+                 p.routed.weights,
+                 p.routed.x,
+                 reinterpret_cast<std::int8_t*>(base + l.ax),
+                 reinterpret_cast<float2*>(base + l.sx),
+                 base + l.gate_up,
+                 reinterpret_cast<std::int8_t*>(base + l.ag),
+                 reinterpret_cast<float2*>(base + l.sg),
+                 p.routed.contributions,
+                 l.max_jobs,
+                 p.tokens};
+    const int shared_jobs = div_up(p.tokens, kTileTokens);
+    const auto run        = [&]<bool Fp32, int Panels>() {
+        const auto pass = [&]<bool GateUp>() {
+            constexpr int width = GateUp ? kHidden : kIntermediate;
+            const int items     = GateUp ? p.tokens : routes;
+            hipLaunchKernelGGL(
+                (fitq_rotate<!GateUp, Fp32>),
+                dim3(width / 128, std::min(items, kFitqRotateRows), div_up(items, kFitqRotateRows)),
+                dim3(128), 0, stream, f);
+            HIP_CHECK(hipGetLastError());
+            hipLaunchKernelGGL(
+                (fitq_experts<GateUp, Fp32, Panels>),
+                dim3((GateUp ? 2 * kIntermediate : kHidden) / 128, l.max_jobs + shared_jobs),
+                dim3(256), 0, stream, f, g, p);
+            HIP_CHECK(hipGetLastError());
+        };
+        pass.template operator()<true>();
+        pass.template operator()<false>();
+        hipLaunchKernelGGL((merge<Fp32>), dim3(kHidden / kBlock, p.tokens), dim3(kBlock), 0, stream,
+                           p.routed.contributions, p.shared_down, p.shared_scale, y);
+        HIP_CHECK(hipGetLastError());
+    };
+    if (p.tokens <= kFp32Max)
+        run.template operator()<true, 1>();
+    else if (l.panels == 1)
+        run.template operator()<false, 1>();
+    else if (l.panels == 2)
+        run.template operator()<false, 2>();
+    else
+        run.template operator()<false, 4>();
+}
+
 void require_profile(int tokens, MoeActivationProfile profile) {
     if (tokens < 1 || tokens > kMoeMaxTokens ||
         (profile != MoeActivationProfile::A16 && profile != MoeActivationProfile::A8))
@@ -613,6 +724,11 @@ void require_profile(int tokens, MoeActivationProfile profile) {
 
 } // namespace
 
+bool moe_fitq_enabled() {
+    static const bool enabled = std::getenv("NINFER_FITQ_EXPERTS") != nullptr;
+    return enabled;
+}
+
 std::size_t moe_experts_workspace_capacity_bytes(const MoeGeometry& geometry,
                                                  std::int32_t min_tokens, std::int32_t max_tokens,
                                                  MoeActivationProfile profile) {
@@ -620,14 +736,21 @@ std::size_t moe_experts_workspace_capacity_bytes(const MoeGeometry& geometry,
     if (geometry != kQwen4Moe || min_tokens < 1 || min_tokens > max_tokens)
         throw std::invalid_argument("moe_experts: invalid geometry or workspace interval");
     const bool a8   = profile == MoeActivationProfile::A8;
+    const bool fitq = moe_fitq_enabled();
     const auto size = [&](int t) {
-        return a8 || t > kVerifyMax ? prefill_layout(t, a8).bytes : scratch_layout(t).bytes;
+        const auto bytes =
+            a8 || t > kVerifyMax ? prefill_layout(t, a8).bytes : scratch_layout(t).bytes;
+        return fitq ? std::max(bytes, fitq_layout(t).bytes) : bytes;
     };
     // Check both sides of the compact/prefill, contribution and tile-width boundaries.
-    auto bytes = size(max_tokens);
-    for (const int boundary : {kFp32Max, kVerifyMax, 767, 2047})
+    auto bytes       = size(max_tokens);
+    const auto cover = [&](int boundary) {
         if (min_tokens <= boundary && max_tokens > boundary)
             bytes = std::max(bytes, size(boundary));
+    };
+    for (const int boundary : {kFp32Max, kVerifyMax, 767, 2047}) cover(boundary);
+    if (fitq)
+        for (const int boundary : {kFitqTile32At - 1, kFitqTile64At - 1}) cover(boundary);
     return bytes;
 }
 
@@ -654,9 +777,16 @@ void moe_experts(const Tensor& x, const Tensor& expert_ids, const Tensor& route_
         payload_range(bank.shared_down)};
     const auto output  = detail::moe_tensor(y, DType::BF16, kHidden, tokens, shape_error);
     const bool a8      = profile == MoeActivationProfile::A8;
-    const bool prefill = a8 || tokens > kVerifyMax;
+    const bool fitq    = bank.fitq_side != nullptr;
+    const bool prefill = !fitq && (a8 || tokens > kVerifyMax);
     const auto pf      = prefill ? prefill_layout(tokens, a8) : PrefillLayout{};
-    const auto layout  = prefill ? ScratchLayout{} : scratch_layout(tokens);
+    const auto fl      = fitq ? fitq_layout(tokens) : FitqLayout{};
+    auto layout        = prefill || fitq ? ScratchLayout{} : scratch_layout(tokens);
+    if (fitq) {
+        layout.phase       = fl.contributions;
+        layout.shared_down = fl.shared_down;
+        layout.bytes       = fl.bytes;
+    }
     auto scope         = workspace.scope();
     const auto storage = workspace.alloc_bytes(prefill ? pf.bytes : layout.bytes, kAlign);
     const auto scratch = detail::moe_range(storage.data, storage.bytes, shape_error);
@@ -699,6 +829,10 @@ void moe_experts(const Tensor& x, const Tensor& expert_ids, const Tensor& route_
                     static_cast<const float*>(shared_scale.data)};
     if (prefill) {
         launch_prefill(p, base, pf, a8, static_cast<std::uint16_t*>(y.data), stream);
+        return;
+    }
+    if (fitq) {
+        launch_fitq(p, bank, base, fl, static_cast<std::uint16_t*>(y.data), stream);
         return;
     }
     if (tokens <= kDecodeMax) {
