@@ -101,6 +101,10 @@ std::size_t Forward::dflash_workspace_bytes() const {
                  : 0;
 }
 
+void Forward::enable_q4_draft_head() {
+    if (spec_ && spec_->drafter) spec_->drafter->enable_q4_head();
+}
+
 void Forward::capture_tap(int layer, const Chunk& c) {
     if (!c.taps.data) return;
     for (int i = 0; i < kDflashLayers; ++i) {

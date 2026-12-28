@@ -1,3 +1,4 @@
+#include "ninfer/ops/draft_head_q4.h"
 #include "targets/qwen4/impl/runtime/dflash.h"
 
 #include "core/device.h"
@@ -101,6 +102,13 @@ Dflash::Dflash(const ModelView& model, int lanes, int context, int chunk, int wi
     HIP_CHECK(hipMemsetAsync(ring_storage_.base(), 0, ring_storage_.capacity(), stream_));
 }
 
+void Dflash::enable_q4_head() {
+    const auto bytes    = ops::draft_head_q4_storage_bytes(model_.head);
+    draft_head_         = DeviceBuffer(bytes);
+    draft_head_scratch_ = DeviceBuffer(ops::draft_head_q4_scratch_bytes());
+    ops::draft_head_q4_build(model_.head, {draft_head_.data(), bytes}, stream_);
+}
+
 void Dflash::append(const Tensor& features, const Tensor& positions, const Tensor& counts,
                     const Tensor& lanes) {
     auto scope      = work_.scope();
@@ -169,7 +177,18 @@ void Dflash::propose(const Tensor& anchors, const Tensor& frontiers, const Tenso
         ops::rmsnorm(residual.slice(1, row * width + 1, k), weights_.final_norm, kRmsEpsilon, false,
                      out, stream_);
     }
-    ops::linear(s.hidden, model_.head, s.logits, stream_);
+    if (draft_head_.data() && k * batch <= 16) {
+        // Rows more than six below a column's largest logit hold under 0.3% of the candidates'
+        // softmax mass each; they keep their 4-bit value.
+        constexpr float margin = 6.0F;
+        ops::draft_head_q4(s.hidden, model_.head,
+                           {draft_head_.data(), ops::draft_head_q4_storage_bytes(model_.head)},
+                           kTokenDomain, margin, s.logits,
+                           {draft_head_scratch_.data(), ops::draft_head_q4_scratch_bytes()},
+                           stream_);
+    } else {
+        ops::linear(s.hidden, model_.head, s.logits, stream_);
+    }
     ops::dflash2_path_select(s.logits.view({kVocabRows, k, batch}), s.hidden.view({H, k, batch}),
                              weights_.hidden_projection, weights_.predecessor_codebook,
                              weights_.successor_codebook, anchors, frontiers, configs, drafts,

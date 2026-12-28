@@ -133,6 +133,9 @@ projections in prefill chunks of 1,024 or more tokens.
 `--prefill-block-score fp32|bf16` defaults to `fp32`; `bf16` rounds the queries and block keys of
 the block-score products in prefill panels wider than eight tokens, which is faster and may swap
 blocks near the selection cutoff. Decode and verification always score in FP32.
+`--draft-head full|q4` defaults to `full`; `q4` lets DFlash propose from a 4-bit copy of the output
+head and re-score the leading candidates exactly, in rounds of at most 16 draft columns. It takes
+255 MiB more VRAM and changes drafts only: verification and sampling still use the head.
 `--prefill-chunk` accepts 1–16,384 tokens and defaults to 2048. The G16 build supports `--kv-cache nvfp4`
 (default) or `tq-k4-v3`, not `fp8-int4`. Qwen4 supports exact resident prefix reuse and the
 optional RAM and persistent SSD completed-prefix caches. The SSD tier requires KV RAM and a

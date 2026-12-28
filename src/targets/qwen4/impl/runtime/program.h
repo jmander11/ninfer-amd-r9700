@@ -17,6 +17,7 @@ struct ProgramOptions {
     ops::MoeActivationProfile prefill_activation = ops::MoeActivationProfile::A8;
     bool dense_prefill_a8 =
         false; // lossy FP8 inputs of the mixers' FP8 projections in wide prefill
+    bool draft_head_q4    = false; // 4-bit proposal head with exact re-scoring (drafts only)
     bool block_score_bf16 = false; // lossy BF16 block-score products in wide prefill panels
     std::optional<int> kv_capacity_tokens;
     std::size_t headroom_bytes = 64U << 20;

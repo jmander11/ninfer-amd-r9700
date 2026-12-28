@@ -59,6 +59,7 @@ add_library(ninfer_r9700_core STATIC
   ops/r9700/dflash/dflash2_path_select.hip
   ops/r9700/dflash/dflash_linear.hip
   ops/r9700/dflash/normalized_rope_kv_append.hip
+  ops/r9700/dflash/draft_head_q4.hip
   ops/r9700/dflash/bidirectional_gqa_attention.cpp
   ops/r9700/dflash/bidirectional_gqa_attention.hip
   ops/r9700/dflash/kv_cache_append_prefix.cpp

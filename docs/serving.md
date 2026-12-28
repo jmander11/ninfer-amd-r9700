@@ -593,6 +593,7 @@ curl http://127.0.0.1:8080/v1/models \
 | `--expert-prefill-activation a16\|a8` | Qwen4 routed-expert prefill activation; decode and verify use A16 | `a16` |
 | `--dense-prefill-activation a16\|a8` | Qwen4 mixer projections in prefill chunks of 1,024 or more tokens; `a8` is lossy and faster | `a16` |
 | `--prefill-block-score fp32\|bf16` | Qwen4 block-score products in prefill panels wider than eight tokens; `bf16` is lossy and faster | `fp32` |
+| `--draft-head full\|q4` | Qwen4 DFlash proposal head; `q4` is a 4-bit copy with exact re-scoring of the leading candidates (rounds of at most 16 draft columns, 255 MiB more VRAM) | `full` |
 | `--kv-idle-timeout SECONDS` | Qwen4 retained-lane expiry under whole-extent pressure; `0` disables; positive requires KV RAM | `30` with KV RAM, `0` otherwise |
 | `--kv-idle-headroom TOKENS` | Qwen4 idle-expiry free headroom, rounded up to whole extents | `200000` |
 | `--speculation-log FILE` | Qwen4 DFlash versioned round/request/timing trace | off |

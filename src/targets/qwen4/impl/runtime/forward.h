@@ -114,6 +114,7 @@ private:
     friend class Program;
     void flush_prefill_taps(int lane);
     struct Speculation;
+    void enable_q4_draft_head(); // no effect without a drafter
     void capture_spec_graphs(std::span<const QsaAppendRequest> members);
     void enqueue_proposal(int width, int rows);
     void enqueue_verify(int width, int rows, QsaAppendBatch& append,
