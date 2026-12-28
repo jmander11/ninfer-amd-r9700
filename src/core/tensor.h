@@ -8,6 +8,10 @@
 
 namespace ninfer {
 
+namespace ops::r9700::linear {
+struct FitqDenseMatrix;
+}
+
 struct Tensor {
     void* data         = nullptr;
     DType dtype        = DType::BF16;
@@ -74,6 +78,8 @@ struct Weight {
     std::int64_t scale_nb[4]  = {0, 0, 0, 0};
     // NVFP4 only: divide the group-scaled value by this stored FP32 scalar.
     float weight_scale_divisor = 0.0F;
+    // F8E4M3_ROW_F32S only: the matrix is stored in FITQ 2.0 and the payload is not mapped.
+    const ops::r9700::linear::FitqDenseMatrix* fitq_dense = nullptr;
 };
 
 } // namespace ninfer

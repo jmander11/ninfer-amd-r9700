@@ -137,8 +137,9 @@ void launch(const Tensor& x, const Tensor& weight, const Tensor& histories, cons
         slots_count < 1 || stream == nullptr) {
         throw std::invalid_argument("causal_conv1d_silu_split: invalid launch domain");
     }
-    const int tokens        = width * batch;
-    const bool fused_decode = projection != nullptr && tokens == 1;
+    const int tokens = width * batch;
+    const bool fused_decode =
+        projection != nullptr && tokens == 1 && projection->parent.fitq_dense == nullptr;
     if (!fused_decode || x.data != nullptr) require(x, DType::BF16, {kChannels, width, batch, 1});
     require(weight, DType::BF16, {kChannels, 4, 1, 1});
     require(histories, DType::BF16, {kChannels, 3, prefill ? 1 : slots_count, 1});
@@ -269,7 +270,7 @@ void gdn_input_proj(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& 
 std::size_t gdn_input_proj_conv_workspace_capacity_bytes(std::int32_t tokens) {
     if (tokens < 1 || tokens > 16384)
         throw std::invalid_argument("gdn_input_proj: expected 1 <= T <= 16384");
-    return tokens == 1 ? 0 : static_cast<std::size_t>(tokens) * kChannels * sizeof(hip_bfloat16);
+    return static_cast<std::size_t>(tokens) * kChannels * sizeof(hip_bfloat16);
 }
 
 void gdn_input_proj_conv(const Tensor& x, const Weight& weight, const Tensor& taps, Tensor& history,

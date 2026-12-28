@@ -4,6 +4,7 @@
 #include "ninfer/ops/a8_projection.h"
 #include "ninfer/ops/bf16_projection.h"
 #include "ops/r9700/gdn/gdn_projected_decode.h"
+#include "ops/r9700/linear/fitq_dense.h"
 #include "ops/r9700/linear/fp8_small_t_linear.h"
 
 #include <hip/hip_bfloat16.h>
@@ -11,8 +12,14 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <fstream>
 #include <limits>
 #include <stdexcept>
+#include <string>
+#include <vector>
+
+#include <sys/mman.h>
 
 namespace ninfer::ops {
 namespace {
@@ -716,6 +723,8 @@ __global__ __launch_bounds__(TileN * 4U) void paneled_a8(Projection p, EncodedIn
     }
 }
 
+#include "ops/r9700/linear/fitq_projection.h"
+
 struct Range {
     std::uintptr_t begin;
     std::uintptr_t end;
@@ -823,10 +832,20 @@ Projection bind_fp8(const Tensor& x, const Weight& w, std::span<const Tensor> ou
 template <bool QualifyTile64 = false>
 void project_fp8(const Tensor& x, const Weight& w, std::span<const Tensor> outputs,
                  hipStream_t stream) {
-    const auto p = bind_fp8(x, w, outputs);
+    const auto p    = bind_fp8(x, w, outputs);
+    const bool fp32 = outputs.front().dtype == DType::FP32;
+    if (w.fitq_dense != nullptr) {
+        if (p.count > 1U)
+            launch_fitq<false, true>(p, *w.fitq_dense, stream);
+        else if (fp32)
+            launch_fitq<true, false>(p, *w.fitq_dense, stream);
+        else
+            launch_fitq<false, false>(p, *w.fitq_dense, stream);
+        return;
+    }
     if (p.count > 1U)
         launch<true, false, true, QualifyTile64>(p, stream);
-    else if (outputs.front().dtype == DType::FP32)
+    else if (fp32)
         launch<true, true, false, QualifyTile64>(p, stream);
     else
         launch<true, false, false, QualifyTile64>(p, stream);
@@ -861,6 +880,135 @@ void project_bf16(const Tensor& x, const Tensor& w, Tensor& y, hipStream_t strea
 
 } // namespace
 
+namespace {
+std::vector<char> read_fitq_dense(const std::string& path, bool header) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    const std::size_t size = file ? static_cast<std::size_t>(file.tellg()) : 0U;
+    std::uint32_t head[4]{};
+    std::uint64_t bytes = 0;
+    file.seekg(0);
+    if (size < 64U || !file.read(reinterpret_cast<char*>(head), 16) ||
+        !file.read(reinterpret_cast<char*>(&bytes), 8) || std::memcmp(head, "NIFITQ2D", 8) != 0 ||
+        head[2] != 1U || bytes != size || head[3] > 4096U || size < 64U + 128U * head[3])
+        throw std::runtime_error("not a FITQ dense file: " + path);
+    std::vector<char> data(header ? 64U + 128U * std::size_t{head[3]} : size);
+    file.seekg(0);
+    if (!file.read(data.data(), static_cast<std::streamsize>(data.size())))
+        throw std::runtime_error("cannot read " + path);
+    return data;
+}
+} // namespace
+
+r9700::linear::FitqDenseFile::FitqDenseFile(std::string path) : path_(std::move(path)) {
+    const auto data = read_fitq_dense(path_, true);
+    try {
+        for (std::size_t at = 64; at < data.size(); at += 128) {
+            std::uint32_t n[4];
+            std::memcpy(n, data.data() + at + 72, sizeof n);
+            if (data[at + 71] != 0 || (n[0] != 2048U && n[0] != 4096U) || n[1] != 128U * n[3] ||
+                (n[2] != 36U && n[2] != 40U && n[2] != 44U && n[2] != 48U))
+                throw std::runtime_error("unsupported matrix in " + path_);
+            const auto [entry, inserted] = matrices_.try_emplace(data.data() + at);
+            if (!inserted) throw std::runtime_error("repeated matrix in " + path_);
+            auto& m        = entry->second;
+            m.scratch      = &scratch_;
+            m.rows         = static_cast<std::int32_t>(n[1]);
+            m.columns      = static_cast<std::int32_t>(n[0]);
+            void* reserved = mmap(nullptr, std::size_t{n[1]} * (n[0] + sizeof(float)), PROT_NONE,
+                                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+            if (reserved == MAP_FAILED)
+                throw std::runtime_error("cannot reserve addresses for " + path_);
+            m.address = reserved;
+        }
+    } catch (...) {
+        release();
+        throw;
+    }
+}
+
+r9700::linear::FitqDenseFile::~FitqDenseFile() { release(); }
+
+void r9700::linear::FitqDenseFile::release() noexcept {
+    for (const auto& [name, m] : matrices_)
+        if (m.address != nullptr)
+            (void)munmap(const_cast<void*>(m.address),
+                         static_cast<std::size_t>(m.rows) * (m.columns + sizeof(float)));
+    matrices_.clear();
+}
+
+const r9700::linear::FitqDenseMatrix*
+r9700::linear::FitqDenseFile::find(const std::string& name) const {
+    const auto it = matrices_.find(name);
+    return it == matrices_.end() ? nullptr : &it->second;
+}
+
+void r9700::linear::FitqDenseFile::upload() {
+    auto data = read_fitq_dense(path_, false);
+    DeviceBuffer storage(data.size());
+    const auto device = reinterpret_cast<std::uint64_t>(storage.data());
+    for (std::size_t i = 0; i < matrices_.size(); ++i) {
+        const char* head = data.data() + 64 + 128 * i;
+        std::uint32_t n[4];
+        std::uint64_t at[2];
+        std::memcpy(n, head + 72, sizeof n);
+        std::memcpy(at, head + 88, sizeof at);
+        if (at[0] + n[0] / 8U > data.size() || at[1] + 32ULL * n[3] > data.size())
+            throw std::runtime_error("inconsistent offsets in " + path_);
+        for (std::uint32_t b = 0; b < n[3]; ++b) {
+            char* block = data.data() + at[1] + 32 * static_cast<std::size_t>(b);
+            std::uint64_t pointers[3];
+            std::uint32_t place[2];
+            std::memcpy(pointers, block, sizeof pointers);
+            std::memcpy(place, block + 24, sizeof place);
+            if (pointers[0] + 4ULL * ((n[0] / 16U - 1U) * std::uint64_t{place[0]} + 8U * n[2]) >
+                    data.size() ||
+                pointers[1] + 512U > data.size() ||
+                (pointers[2] != 0U && pointers[2] + 16U > data.size()) || place[1] != 128U * b)
+                throw std::runtime_error("inconsistent block in " + path_);
+            for (auto& pointer : pointers)
+                if (pointer != 0U) pointer += device;
+            std::memcpy(block, pointers, sizeof pointers);
+        }
+        matrices_.at(head).packed = {reinterpret_cast<const FitqBlock*>(device + at[1]),
+                                     reinterpret_cast<const unsigned*>(device + at[0]),
+                                     n[0],
+                                     n[1],
+                                     n[2],
+                                     0U};
+    }
+    storage.copy_from_host(data.data(), data.size());
+    storage_ = std::move(storage);
+}
+
+namespace {
+struct FitqScratchLayout {
+    std::size_t scales, codes, weights;
+};
+
+FitqScratchLayout fitq_scratch_layout(unsigned tokens) {
+    return {std::size_t{tokens} * 32U * sizeof(float2), std::size_t{tokens} * 4096U,
+            tokens >= kFitqExpandFrom ? std::size_t{12288} * 2048U : 0U};
+}
+} // namespace
+
+std::size_t r9700::linear::FitqDenseFile::scratch_bytes(unsigned tokens) {
+    const auto n = fitq_scratch_layout(tokens);
+    return n.scales + n.codes + n.weights;
+}
+
+void r9700::linear::FitqDenseFile::bind_scratch(DeviceSpan storage, unsigned tokens) {
+    scratch_ = {};
+    if (storage.data == nullptr) return;
+    if (storage.bytes < scratch_bytes(tokens))
+        throw std::invalid_argument("FITQ projection: scratch is too small");
+    const auto n = fitq_scratch_layout(tokens);
+    auto* at     = static_cast<char*>(storage.data);
+    scratch_     = {reinterpret_cast<std::int8_t*>(at + n.scales), reinterpret_cast<float2*>(at),
+                    n.weights != 0U ? reinterpret_cast<std::uint8_t*>(at + n.scales + n.codes)
+                                    : nullptr,
+                    tokens};
+}
+
 void r9700::linear::validate_fp8_a16_projection(const Tensor& x, const Weight& w,
                                                 std::span<const Tensor> outputs) {
     (void)bind_fp8(x, w, outputs);
@@ -884,6 +1032,8 @@ std::size_t a8_projection_workspace_bytes(std::int32_t tokens, std::int32_t colu
 
 void a8_projection(const Tensor& x, const Weight& w, std::span<const Tensor> outputs,
                    DeviceSpan scratch, hipStream_t stream) {
+    if (w.fitq_dense != nullptr)
+        return project_fp8(x, w, outputs, stream); // 8-bit activations of its own
     const auto p     = bind_fp8(x, w, outputs);
     const auto bytes = a8_projection_workspace_bytes(x.ne[1], w.k);
     if (outputs[0].dtype != DType::BF16 || scratch.bytes < bytes)
