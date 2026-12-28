@@ -1,10 +1,11 @@
-# FITQ 2.0 routed experts for Qwen4-35B-A3B (experimental)
+# FITQ 2.0 weights for Qwen4-35B-A3B (experimental)
 
 An opt-in replacement of the routed NVFP4 expert records by the trellis-coded experts of a FITQ 2.0 checkpoint
 (format: `FORMAT.md` of github.com/Morrowmake/fitq, container version 2). The published checkpoint
 `Morrowmake/Qwen4-35B-A3B-FITQ2-3.75bpw` stores the routed experts at 3.61 bits per weight on average (codes fq2p5 to fq5,
-chosen per matrix) against 4.5 for the NVFP4 records. Everything else still comes from the `.ninfer` artifact: dense layers, the shared expert, the MTP
-layer (its experts too, unless `PREFIX.mtp.*` exist, see below), the output head.
+chosen per matrix) against 4.5 for the NVFP4 records. With `PREFIX.dense` the attention and GDN projections and the output head are FITQ too, with
+`PREFIX.mtp.*` the experts of the MTP layer. The rest comes from the `.ninfer` artifact: the shared experts, the hyper-connections, the MTP layer's
+own projections, and any matrix that the checkpoint does not pack.
 
 Result so far (one R9700 at 210 W, MTP drafts, build of 2026-12-25):
 
@@ -30,6 +31,7 @@ One-stream decode varies by a few percent between runs of the default sampler; r
 ```sh
 python3 tools/convert/qwen4_35b_a3b/fitq2_experts.py side CHECKPOINT_DIR PREFIX.side
 python3 tools/convert/qwen4_35b_a3b/fitq2_experts.py records CHECKPOINT_DIR PREFIX.records
+python3 -m tools.convert.qwen4_35b_a3b.fitq2_dense CHECKPOINT_DIR PREFIX.dense   # optional, needs numpy
 ```
 
 It needs `fitq_manifest.json` and the shards that hold the routed experts. Supported: `packed` tensors
@@ -62,6 +64,12 @@ There is no flag yet. The variable also enlarges the expert workspace. Without i
 - `PREFIX.mtp.records` and `PREFIX.mtp.side`, optional: the MTP layer's 256 experts. One code for all gate_up matrices and one for all down
   matrices, so the records lie back to back without slots; the side file is one layer block without header or overflow streams. When they exist,
   the artifact's NVFP4 MTP records are only validated, not uploaded. At 3 bits they take 291 MiB of VRAM instead of 432.
+
+- `PREFIX.dense`, optional: the packed attention and GDN projections and the output head (`tools/convert/qwen4_35b_a3b/fitq2_dense.py`, layout at
+  its top). The artifact's FP8 rows of these matrices are then not uploaded. A `Weight` keeps the FP8 descriptor with a reserved, unmapped address
+  and points at the packed matrix (`src/ops/r9700/linear/fitq_dense.h`). The loaded model owns the packed weights, the runtime owns the scratch
+  of the projections; both go with their owner. For the published checkpoint: 70 matrices, 1,156 MiB instead of 1,607, plus
+  about 60 MiB of scratch at 8K prefill chunks. The output head must be fq6 for `--draft-head`.
 
 ## Memory
 
@@ -101,7 +109,7 @@ exact FP64 weights they cost 1.0 to 1.1% relative error of a route's contributio
   command (it needs numpy and the format's reference decoder): the emulated 8-bit path must agree to about 1e-4 (a few
   rounding flips), the exact weights to about 1%. Covered: all eight codes, experts with overflow streams, jobs of 16, 32 and 64.
 - In the engine: the NLL comparison above (`POST /v1/score`, which runs the prefill path), a greedy reply, the decode sweep.
-- The 16 engine tests cover the default path only. Their parity panels hold NVFP4 expectations.
+- The 16 engine tests cover the default path only (the dense layers were checked against FP8 rows of the same values and by NLL). Their parity panels hold NVFP4 expectations.
 
 ## Limits
 

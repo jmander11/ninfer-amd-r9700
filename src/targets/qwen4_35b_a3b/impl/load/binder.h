@@ -1,6 +1,7 @@
 #pragma once
 
 #include "artifact/materializer.h"
+#include "ops/r9700/linear/fitq_dense.h"
 #include "targets/qwen4/impl/load/expert_record_source.h"
 #include "targets/qwen4/impl/model_view.h"
 
@@ -8,6 +9,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -63,6 +65,7 @@ private:
     qwen4::ExpertRecordRange experts_;
     DeviceBuffer fitq_side_; // FITQ 2.0 side file, when NINFER_FITQ_EXPERTS names one
     DeviceBuffer fitq_mtp_side_, fitq_mtp_records_; // the MTP layer's, when PREFIX.mtp.* exist
+    std::unique_ptr<ops::r9700::linear::FitqDenseFile> fitq_dense_; // when PREFIX.dense exists
     std::vector<std::filesystem::path> weight_files_;
     qwen4::ModelView view_{};
     qwen4::NgramHashConstants ngram_{};

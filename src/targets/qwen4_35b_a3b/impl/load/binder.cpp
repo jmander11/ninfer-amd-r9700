@@ -4,6 +4,7 @@
 #include "artifact/materializer.h"
 #include "artifact/reader.h"
 #include "artifact/typed_binding.h"
+#include "ops/r9700/linear/fitq_dense.h"
 #include "targets/qwen3/impl/frontend/digest.h"
 #include "targets/qwen3/impl/frontend/tokenizer.h"
 #include "targets/qwen4/impl/load/dflash_companion.h"
@@ -19,6 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -59,16 +61,43 @@ std::uint32_t read_u32_le(std::span<const std::byte> bytes, std::size_t offset,
 // One FP8 row-scaled projection or the BF16 embedding.
 struct MatrixPlan {
     ObjectHandle object;
-    NumericFormat format = NumericFormat::BF16;
-    std::int32_t rows    = 0;
-    std::int32_t columns = 0;
+    NumericFormat format                              = NumericFormat::BF16;
+    std::int32_t rows                                 = 0;
+    std::int32_t columns                              = 0;
+    const ops::r9700::linear::FitqDenseMatrix* packed = nullptr; // of the FITQ dense file
+};
+
+// The FITQ file prefix from the environment, empty when unset.
+std::string fitq_experts() {
+    const char* prefix = std::getenv("NINFER_FITQ_EXPERTS");
+    return prefix == nullptr ? std::string() : std::string(prefix);
+}
+
+// Whether PREFIX.dense stands for some of the artifact's FP8 matrices.
+bool fitq_dense() {
+    return !fitq_experts().empty() && std::filesystem::exists(fitq_experts() + ".dense");
+}
+
+// The artifact's binder and the matrices that come from elsewhere.
+struct WeightBinder : artifact::Binder {
+    WeightBinder(const artifact::Reader& reader, const ops::r9700::linear::FitqDenseFile* dense)
+        : Binder(reader), fitq(dense) {}
+
+    const ops::r9700::linear::FitqDenseFile* fitq; // may be null
 };
 
 // An FP8 row-scaled projection resident on the device.
 using Placement = artifact::TensorPlacement;
 
-MatrixPlan bind_fp8(artifact::Binder& binder, const std::string& name, std::int32_t rows,
+MatrixPlan bind_fp8(WeightBinder& binder, const std::string& name, std::int32_t rows,
                     std::int32_t columns, Placement placement = Placement::Device) {
+    if (const auto* packed = binder.fitq != nullptr ? binder.fitq->find(name) : nullptr) {
+        if (packed->rows != rows || packed->columns != columns)
+            throw artifact::ArtifactError(name + ": the FITQ dense file has another shape");
+        return {artifact::bind_tensor(binder, name, kFp8, {u64(rows), u64(columns)},
+                                      Placement::ValidateOnly),
+                kFp8, rows, columns, packed};
+    }
     const auto handle =
         artifact::bind_tensor(binder, name, kFp8, {u64(rows), u64(columns)}, placement);
     const auto geometry = artifact::row_scaled_geometry(kFp8, std::array{u64(rows), u64(columns)});
@@ -94,6 +123,30 @@ MatrixPlan bind_fp8(artifact::Binder& binder, const std::string& name, std::int3
 
 Weight materialize_matrix(const artifact::MaterializedArtifact& materialized,
                           const MatrixPlan& plan) {
+    if (plan.packed != nullptr) {
+        const std::size_t codes = static_cast<std::size_t>(plan.rows) * plan.columns;
+        Weight out{};
+        out.payload         = plan.packed->address;
+        out.payload_bytes   = codes + plan.rows * sizeof(float);
+        out.qtype           = QType::F8E4M3_ROW_F32S;
+        out.layout          = QuantLayout::RowScaled;
+        out.fitq_dense      = plan.packed;
+        out.qdata           = plan.packed->address;
+        out.qdata_bytes     = codes;
+        out.scales          = static_cast<const std::byte*>(plan.packed->address) + codes;
+        out.scale_bytes     = plan.rows * sizeof(float);
+        out.n               = plan.rows;
+        out.k               = plan.columns;
+        out.scale_dtype     = DType::FP32;
+        out.scale_ne[0]     = plan.rows;
+        out.scale_nb[0]     = sizeof(float);
+        out.ndim            = 2;
+        out.shape[0]        = plan.rows;
+        out.shape[1]        = plan.columns;
+        out.padded_shape[0] = plan.rows;
+        out.padded_shape[1] = plan.columns;
+        return out;
+    }
     return artifact::materialized_weight(materialized, plan.object, plan.format, plan.rows,
                                          plan.columns);
 }
@@ -149,7 +202,7 @@ enum class HyperConnectionKind : std::uint8_t {
     FinalRead,
 };
 
-HyperConnectionPlan bind_hyper_connection(artifact::Binder& binder, const std::string& prefix,
+HyperConnectionPlan bind_hyper_connection(WeightBinder& binder, const std::string& prefix,
                                           HyperConnectionKind kind,
                                           Placement placement = Placement::Device) {
     const bool has_write = kind == HyperConnectionKind::BlockRead;
@@ -384,7 +437,7 @@ PlePlan bind_ple(artifact::Binder& binder, const std::string& ple) {
     };
 }
 
-QsaPlan bind_qsa(artifact::Binder& binder, const std::string& a,
+QsaPlan bind_qsa(WeightBinder& binder, const std::string& a,
                  Placement placement = Placement::Device) {
     const auto bf16 = [&](const char* name, std::initializer_list<std::int32_t> shape) {
         return bind_blob(binder, a + name, NumericFormat::BF16, shape, placement);
@@ -403,7 +456,7 @@ QsaPlan bind_qsa(artifact::Binder& binder, const std::string& a,
     };
 }
 
-GdnPlan bind_gdn(artifact::Binder& binder, const std::string& g) {
+GdnPlan bind_gdn(WeightBinder& binder, const std::string& g) {
     return GdnPlan{
         .query_key_value_z =
             bind_fp8(binder, g + "/query_key_value_z", kGdnProjectionRows, kHidden),
@@ -453,7 +506,7 @@ void validate_frontend(const artifact::Binder& binder, const qwen3::FrontendReso
 }
 
 // The MoE hyper-connection, control projection and shared expert of one block.
-void bind_moe(artifact::Binder& binder, const std::string& prefix, LayerPlan& layer_plan,
+void bind_moe(WeightBinder& binder, const std::string& prefix, LayerPlan& layer_plan,
               Placement placement = Placement::Device) {
     layer_plan.moe_connection = bind_hyper_connection(binder, prefix + "/moe_hyper_connection",
                                                       HyperConnectionKind::BlockRead, placement);
@@ -469,20 +522,13 @@ void bind_moe(artifact::Binder& binder, const std::string& prefix, LayerPlan& la
         bind_fp8(binder, moe + "/shared_down", kHidden, kMoe.intermediate, placement);
 }
 
-// Experimental: PREFIX.records and PREFIX.side made by the FITQ 2.0 expert converter replace the
-// artifact's routed records. The MTP layer keeps its own unless PREFIX.mtp.records exists.
-std::string fitq_experts() {
-    const char* prefix = std::getenv("NINFER_FITQ_EXPERTS");
-    return prefix == nullptr ? std::string{} : std::string(prefix);
-}
-
 bool fitq_mtp() {
     const std::string prefix = fitq_experts();
     return !prefix.empty() && std::filesystem::exists(prefix + ".mtp.records");
 }
 
 // The optional `mtp/` companion: all or nothing, keyed by its first object.
-std::optional<MtpPlan> bind_mtp(artifact::Binder& binder, Placement placement) {
+std::optional<MtpPlan> bind_mtp(WeightBinder& binder, Placement placement) {
     if (!binder.contains("mtp/hidden_norm")) { return std::nullopt; }
     MtpPlan plan;
     plan.hidden_norm = bind_blob(binder, "mtp/hidden_norm", NumericFormat::BF16,
@@ -511,7 +557,7 @@ std::optional<MtpPlan> bind_mtp(artifact::Binder& binder, Placement placement) {
     return plan;
 }
 
-ModelPlan bind_model(artifact::Binder& binder, bool enable_dflash, bool enable_mtp) {
+ModelPlan bind_model(WeightBinder& binder, bool enable_dflash, bool enable_mtp) {
     ModelPlan plan;
     plan.frontend = qwen3::bind_frontend_resources(binder);
     validate_frontend(binder, plan.frontend);
@@ -596,7 +642,11 @@ LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
                                       identity.weights_id + ", not " + std::string(kModelId) + "/" +
                                       std::string(kWeightsId));
     }
-    artifact::Binder binder(reader);
+    if (fitq_dense()) {
+        fitq_dense_ =
+            std::make_unique<ops::r9700::linear::FitqDenseFile>(fitq_experts() + ".dense");
+    }
+    WeightBinder binder(reader, fitq_dense_.get());
     const ModelPlan plan = bind_model(binder, enable_dflash, enable_mtp);
     ngram_               = plan.ngram;
     const auto& records  = std::get<artifact::TensorDescriptor>(binder.descriptor(plan.records));
@@ -755,11 +805,16 @@ LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
             bank.fitq_base            = bank.fitq_side;
         }
     }
+    if (fitq_dense_) {
+        fitq_dense_->upload();
+        weight_files_.emplace_back(fitq_experts() + ".dense");
+        view_.fitq_dense = fitq_dense_.get();
+    }
 }
 
 std::size_t LoadedModel::device_weight_bytes() const noexcept {
     return dense_.stats().device_capacity_bytes + fitq_side_.size() + fitq_mtp_side_.size() +
-           fitq_mtp_records_.size();
+           fitq_mtp_records_.size() + (fitq_dense_ ? fitq_dense_->device_bytes() : 0);
 }
 
 } // namespace ninfer::targets::qwen4_35b_a3b

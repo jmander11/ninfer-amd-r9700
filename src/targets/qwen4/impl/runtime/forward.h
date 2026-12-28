@@ -109,6 +109,9 @@ public:
     void abandon_speculation();
     [[nodiscard]] std::size_t dflash_state_bytes() const;
     [[nodiscard]] std::size_t dflash_workspace_bytes() const;
+
+    [[nodiscard]] std::size_t fitq_scratch_bytes() const noexcept { return fitq_scratch_.size(); }
+
     // Memory report only: the speculation regions counted in the runtime figure, and the
     // device buffers that are not.
     void memory_parts(std::vector<LayoutPart>& runtime, std::vector<LayoutPart>& uncounted) const;
@@ -206,6 +209,7 @@ private:
     PinnedHostBuffer decode_ingress_, decode_ple_rows_;
     PleRowUploads uploads_;
     DeviceBuffer hc_chain_;
+    DeviceBuffer fitq_scratch_; // for the model's FITQ dense matrices, lent to them
     std::unique_ptr<DeviceBuffer> mtp_expert_table_;
     std::unique_ptr<ExpertRouteProfile> route_profile_;
     std::vector<std::unique_ptr<QsaAppendGraph>> decode_graphs_;

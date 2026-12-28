@@ -8,7 +8,9 @@
 
 #include <hip/hip_runtime_api.h>
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -23,6 +25,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -391,10 +394,48 @@ void check_partial_companions() {
     }
 }
 
+// With NINFER_FITQ_EXPERTS set: a model gives back all its VRAM, a second one fits in its place,
+// and the reported weight bytes are the ones allocated.
+void check_reload(ninfer::DeviceContext& device, const char* path) {
+    constexpr std::size_t kTolerance = 16U << 20; // allocation rounding
+    const ninfer::artifact::Reader reader(path);
+    const auto settled = [&](std::size_t floor) {
+        for (int i = 0; i < 200 && device.available_vram() < floor; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        return device.available_vram();
+    };
+    // The first load also makes the HIP runtime's own allocations, which stay for the process.
+    { const leaf::LoadedModel warm(reader, device, nullptr, false, true); }
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    const auto before = device.available_vram();
+    for (int pass = 0; pass < 2; ++pass) {
+        std::size_t reported = 0, used = 0;
+        {
+            const leaf::LoadedModel model(reader, device, nullptr, false, true);
+            reported = model.device_weight_bytes();
+            used     = before - device.available_vram();
+            check(model.view().fitq_dense != nullptr && model.view().head.fitq_dense != nullptr &&
+                      model.weight_files().size() == 5,
+                  "the dense, expert and MTP sidecars are in use");
+        }
+        const auto after = settled(before - kTolerance);
+        std::cout << "load " << pass << ": reported " << (reported >> 20) << " MiB, used "
+                  << (used >> 20) << " MiB, not returned "
+                  << ((before - std::min(before, after)) >> 20) << " MiB\n";
+        check(used >= reported && used - reported < kTolerance, "reported weight bytes");
+        check(after + kTolerance >= before, "the weights are released with the model");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 3 && std::string_view(argv[1]) == "--reload") {
+            ninfer::DeviceContext device(0);
+            check_reload(device, argv[2]);
+            return failures == 0 ? 0 : 1;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--host-only") {
             check_partial_companions();
             if (failures == 0) { std::cout << "qwen4 partial-companion rejection: pass\n"; }

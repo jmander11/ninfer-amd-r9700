@@ -15,6 +15,10 @@
 #include <array>
 #include <optional>
 
+namespace ninfer::ops::r9700::linear {
+class FitqDenseFile;
+}
+
 namespace ninfer::targets::qwen4 {
 
 // One Gated DeltaNet mixer.
@@ -142,6 +146,8 @@ struct ModelView {
     ops::HyperConnectionWeights final_connection;
     std::optional<DflashWeights> dflash;
     std::optional<MtpWeights> mtp;
+    // The packed matrices some Weights point into, or null. The runtime lends it scratch.
+    ops::r9700::linear::FitqDenseFile* fitq_dense = nullptr;
 };
 
 } // namespace ninfer::targets::qwen4

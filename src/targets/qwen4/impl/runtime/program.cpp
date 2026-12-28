@@ -189,7 +189,8 @@ Program::Program(DeviceContext& device, const ModelView& model, const ExpertReco
     memory_.headroom_bytes = o.headroom_bytes;
     memory_.state_bytes    = state_layout.bytes + memory_.startup.dflash_state_bytes +
                              checkpoints_.size() + checkpoint_staging_.size();
-    memory_.forward_bytes  = forward_layout.bytes + memory_.startup.dflash_workspace_bytes;
+    memory_.forward_bytes  = forward_layout.bytes + memory_.startup.dflash_workspace_bytes +
+                             forward_.fitq_scratch_bytes();
     const auto lane_pages  = pages_for_tokens(o.context_tokens);
     const auto min_pages   = std::max(lane_pages, static_cast<std::uint32_t>(o.lanes));
     const auto max_pages   = lane_pages * o.lanes;

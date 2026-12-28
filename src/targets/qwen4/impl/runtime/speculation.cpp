@@ -130,6 +130,7 @@ void Forward::memory_parts(std::vector<LayoutPart>& runtime,
     };
     buffer("HC chain counters", hc_chain_.size());
     if (mtp_expert_table_) buffer("MTP expert table", mtp_expert_table_->size());
+    if (fitq_scratch_.size()) runtime.push_back({"FITQ dense scratch", fitq_scratch_.size()});
     if (!spec_) return;
     for (const auto& part : spec_->layout.parts) {
         if (part.label != "DFlash GDN replay records") {

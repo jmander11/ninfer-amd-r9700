@@ -14,6 +14,7 @@
 #include "ninfer/ops/moe_route.h"
 #include "ninfer/ops/sigmoid_mul.h"
 #include "ninfer/ops/token_logprobs.h"
+#include "ops/r9700/linear/fitq_dense.h"
 #include "targets/qwen4/impl/runtime/resident_experts.h"
 #include "targets/qwen4/impl/runtime/speculation.h"
 #include "targets/qwen4/impl/runtime/stream_safety.h"
@@ -45,6 +46,11 @@ Forward::Forward(const ModelView& model, const ResidentExperts& experts, State& 
       decode_ingress_(state.lanes_ * 3 * sizeof(std::int32_t)),
       decode_ple_rows_(state.lanes_ * kNgramTokenBytes), uploads_(max_chunk),
       hc_chain_(ops::kHyperConnectionChainBytes) {
+    if (model_.fitq_dense != nullptr) {
+        const auto tokens = static_cast<unsigned>(std::max(max_chunk_, 128));
+        fitq_scratch_     = DeviceBuffer(ops::r9700::linear::FitqDenseFile::scratch_bytes(tokens));
+        model_.fitq_dense->bind_scratch({fitq_scratch_.data(), fitq_scratch_.size()}, tokens);
+    }
     check_hip(hipMemsetAsync(hc_chain_.data(), 0, hc_chain_.size(), stream_),
               "clear Qwen4 hyper-connection counters");
     if (draft_tokens) {
@@ -130,7 +136,10 @@ void Forward::retain_mtp_hidden(const Tensor& residual_column, int lane) {
               "retain Qwen4 MTP hidden");
 }
 
-Forward::~Forward() noexcept { drain_or_abort(stream_); }
+Forward::~Forward() noexcept {
+    drain_or_abort(stream_);
+    if (model_.fitq_dense != nullptr) model_.fitq_dense->bind_scratch({}, 0);
+}
 
 Forward::Chunk Forward::chunk(int width, int rows, int prefill_lane) const {
     const int t = width * rows;
