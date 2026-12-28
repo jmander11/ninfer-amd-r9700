@@ -59,9 +59,11 @@ bool parse_qwen4_startup_flag(Qwen4Options& options, std::string_view flag, int&
     } else if (flag == "--kv-idle-headroom") {
         options.idle_kv_headroom_tokens = parse_startup_u32(value, flag);
     } else if (flag == "--draft-head") {
-        if (value != "full" && value != "q4")
-            throw std::invalid_argument("--draft-head must be full or q4");
-        options.draft_head = value == "q4" ? DraftHead::Q4 : DraftHead::Full;
+        if (value != "full" && value != "q4" && value != "q2")
+            throw std::invalid_argument("--draft-head must be full, q4 or q2");
+        options.draft_head = value == "q4"   ? DraftHead::Q4
+                             : value == "q2" ? DraftHead::Q2
+                                             : DraftHead::Full;
     } else if (flag == "--prefix-checkpoint-memory") {
         if (value != "device" && value != "host")
             throw std::invalid_argument("--prefix-checkpoint-memory must be device or host");

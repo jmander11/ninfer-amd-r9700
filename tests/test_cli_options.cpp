@@ -148,7 +148,8 @@ int qwen4_startup_matrix() {
                         mtp.speculative.draft_tokens == 3 && !mtp.speculative.adaptive_draft &&
                         mtp_k5.speculative.draft_tokens == 5 &&
                         mtp_k5.qwen4.draft_head == DraftHead::Q4 &&
-                        cli(true, {"--draft-head", "q4"}).qwen4.draft_head == DraftHead::Q4,
+                        cli(true, {"--draft-head", "q4"}).qwen4.draft_head == DraftHead::Q4 &&
+                        cli(true, {"--draft-head", "q2"}).qwen4.draft_head == DraftHead::Q2,
                     "Qwen4 MTP did not resolve to fixed K");
     return errors;
 }

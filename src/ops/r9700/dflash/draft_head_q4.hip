@@ -68,7 +68,7 @@ __device__ __forceinline__ T wave_reduce(T v, Op op) {
 // One workgroup a row, a thread per eight columns (half h of tile q in group g). A half takes
 // four bytes, byte b holding column b in its low and column b+4 in its high four bits.
 __global__ __launch_bounds__(256) void build(const std::uint8_t* fp8, const float* row_scale,
-                                             std::uint8_t* codes, float* scales) {
+                                             std::uint8_t* codes, float* scales, int bits) {
     const std::size_t row = blockIdx.x;
     const int t           = static_cast<int>(threadIdx.x);
     __shared__ float peaks[8];
@@ -86,18 +86,55 @@ __global__ __launch_bounds__(256) void build(const std::uint8_t* fp8, const floa
     peak = 0.0F;
 #pragma unroll
     for (int w = 0; w < 8; ++w) peak = fmaxf(peak, peaks[w]);
-    const float step = peak > 0.0F ? peak / 7.0F : 1.0F;
-    unsigned packed  = 0;
+    float step = peak > 0.0F ? peak / 7.0F : 1.0F;
+    // 4 bits: 15 levels up to the row's peak. 2 bits: -3, -1, 1 and 3 steps, the step with the
+    // smallest squared error over the row.
+    const auto level = [&](float x, float st) {
+        if (bits == 4) return fminf(7.0F, fmaxf(-7.0F, rintf(x / st)));
+        return fminf(3.0F, fmaxf(-3.0F, 2.0F * floorf(0.5F * x / st) + 1.0F));
+    };
+    if (bits == 2 && peak > 0.0F) {
+        float best = INFINITY, chosen = step;
+        for (int c = 0; c < 48; ++c) {
+            const float st = peak * (1.0F - static_cast<float>(c) / 50.0F) / 3.0F;
+            float err      = 0.0F;
+            for (int e = 0; e < 8; ++e) {
+                const float d = v[e] - st * level(v[e], st);
+                err += d * d;
+            }
+            err = wave_reduce(err, [](float a, float b) { return a + b; });
+            __syncthreads();
+            if (t % kWave == 0) peaks[t / kWave] = err;
+            __syncthreads();
+            err = 0.0F;
+            for (int w = 0; w < 8; ++w) err += peaks[w];
+            if (err < best) best = err, chosen = st;
+        }
+        step = chosen;
+    }
+    unsigned packed = 0;
 #pragma unroll
     for (int e = 0; e < 8; ++e) {
-        const int q = static_cast<int>(fminf(7.0F, fmaxf(-7.0F, rintf(v[e] / step)))) + 8;
-        packed |= static_cast<unsigned>(q) << (e < 4 ? 8 * e : 8 * (e - 4) + 4);
+        const int l = static_cast<int>(level(v[e], step));
+        const int q = bits == 2 ? (l + 3) / 2 : l + 8;
+        if (bits == 2)
+            packed |= static_cast<unsigned>(q) << (e < 4 ? 8 * e : 8 * (e - 4) + 2);
+        else
+            packed |= static_cast<unsigned>(q) << (e < 4 ? 8 * e : 8 * (e - 4) + 4);
     }
     // Tile-major: the sixteen rows of a tile interleave, so that a wave (lane = h*16 + row)
     // reads 512 consecutive bytes a group.
     const int g = t / 8, q = t / 2 % 4, h = t % 2;
-    *reinterpret_cast<unsigned*>(codes + (row / 16) * (16 * kRowBytes) + g * 512 +
-                                 (h * 16 + row % 16) * 16 + q * 4) = packed;
+    if (bits == 2) {
+        // Two groups share a word: the even one in the low, the odd one in the high half bytes.
+        const unsigned odd = __shfl_xor(packed, 8, kWave);
+        if (g % 2 == 0)
+            *reinterpret_cast<unsigned*>(codes + (row / 16) * (16 * kK / 4) + g / 2 * 512 +
+                                         (h * 16 + row % 16) * 16 + q * 4) = packed | odd << 4U;
+    } else {
+        *reinterpret_cast<unsigned*>(codes + (row / 16) * (16 * kRowBytes) + g * 512 +
+                                     (h * 16 + row % 16) * 16 + q * 4) = packed;
+    }
     if (t == 0) scales[row] = row_scale[row] * step;
 }
 
@@ -145,7 +182,7 @@ __global__ __launch_bounds__(256) void quantize(const std::uint16_t* hidden, int
 // A wave multiplies sixteen rows by sixteen columns: codes are unsigned (code + 8), so the
 // column's sum of hidden codes times eight is taken off at the end. Columns holds the staged
 // hidden states: 8 keeps four workgroups resident on a compute unit, 16 two.
-template <int Columns>
+template <int Columns, int Bits>
 __global__ __launch_bounds__(256) void approximate(const std::uint8_t* codes, const float* scales,
                                                    const Scratch* in, int rows, int tokens,
                                                    std::uint16_t* logits) {
@@ -162,32 +199,39 @@ __global__ __launch_bounds__(256) void approximate(const std::uint8_t* codes, co
     for (int tile = 0; tile < kBlockRows / (8 * 16); ++tile) {
         const int r0 = static_cast<int>(blockIdx.x) * kBlockRows + (tile * 8 + wave) * 16;
         if (r0 >= rows) break;
-        const auto* row = codes + static_cast<std::size_t>(r0) * kRowBytes + lane * 16;
+        const auto* row = codes + static_cast<std::size_t>(r0) * (kK * Bits / 8) + lane * 16;
         I8 acc{};
+        constexpr int kShare = 4 / Bits; // groups in one 16-byte load
 #pragma unroll 2
-        for (int g = 0; g < kK / 64; ++g) {
-            const U4 w = *reinterpret_cast<const U4*>(row + g * 512);
-            U4 b0{}, b1{};
-            if (live) {
-                b0 = *reinterpret_cast<const U4*>(column + g * 64);
-                b1 = *reinterpret_cast<const U4*>(column + g * 64 + 16);
-            }
+        for (int load = 0; load < kK / 64 / kShare; ++load) {
+            const U4 w = *reinterpret_cast<const U4*>(row + load * 512);
 #pragma unroll
-            for (int q = 0; q < 4; ++q) {
-                const U2 a{w[q] & 0x0f0f0f0fU, (w[q] >> 4U) & 0x0f0f0f0fU};
-                const U2 b =
-                    q < 2 ? U2{b0[2 * q], b0[2 * q + 1]} : U2{b1[2 * q - 4], b1[2 * q - 3]};
-                acc =
-                    __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a, true, b, acc, false);
+            for (int p = 0; p < kShare; ++p) {
+                const int g = load * kShare + p;
+                U4 b0{}, b1{};
+                if (live) {
+                    b0 = *reinterpret_cast<const U4*>(column + g * 64);
+                    b1 = *reinterpret_cast<const U4*>(column + g * 64 + 16);
+                }
+                constexpr unsigned mask = Bits == 4 ? 0x0f0f0f0fU : 0x03030303U;
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const U2 a{(w[q] >> (4 * p)) & mask, (w[q] >> (4 * p + Bits)) & mask};
+                    const U2 b =
+                        q < 2 ? U2{b0[2 * q], b0[2 * q + 1]} : U2{b1[2 * q - 4], b1[2 * q - 3]};
+                    acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a, true, b, acc,
+                                                                           false);
+                }
             }
         }
         if (axis < tokens) {
             const float s         = in->scale[axis];
-            const int bias        = 8 * in->sum[axis];
+            const int bias        = (Bits == 4 ? 8 : 3) * in->sum[axis];
             unsigned long long lo = 0, hi = 0;
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
-                const float v = scales[r0 + half * 8 + e] * s * static_cast<float>(acc[e] - bias);
+                const float v = scales[r0 + half * 8 + e] * s *
+                                static_cast<float>((Bits == 4 ? acc[e] : 2 * acc[e]) - bias);
                 const auto x  = static_cast<unsigned long long>(to_bf16(v));
                 if (e < 4)
                     lo |= x << (16 * e);
@@ -322,6 +366,12 @@ __global__ __launch_bounds__(kRescoreThreads) void rescore(
     }
 }
 
+// Code bytes of a row: 4-bit or 2-bit codes.
+std::size_t row_bytes(int bits) {
+    if (bits != 4 && bits != 2) throw std::invalid_argument("draft_head_q4: bits must be 4 or 2");
+    return static_cast<std::size_t>(kK) * bits / 8;
+}
+
 void require_head(const Weight& head) {
     if (head.qtype != QType::F8E4M3_ROW_F32S || head.k != kK || head.n < 16 || head.n % 16 != 0 ||
         head.qdata == nullptr || head.scales == nullptr)
@@ -330,39 +380,41 @@ void require_head(const Weight& head) {
 
 } // namespace
 
-std::size_t draft_head_q4_storage_bytes(const Weight& head) {
+std::size_t draft_head_q4_storage_bytes(const Weight& head, int bits) {
     require_head(head);
-    return static_cast<std::size_t>(head.n) * (kRowBytes + sizeof(float));
+    return static_cast<std::size_t>(head.n) * (row_bytes(bits) + sizeof(float));
 }
 
 std::size_t draft_head_q4_scratch_bytes() { return sizeof(Scratch); }
 
-void draft_head_q4_build(const Weight& head, DeviceSpan storage, hipStream_t stream) {
-    if (storage.data == nullptr || storage.bytes < draft_head_q4_storage_bytes(head))
+void draft_head_q4_build(const Weight& head, DeviceSpan storage, int bits, hipStream_t stream) {
+    if (storage.data == nullptr || storage.bytes < draft_head_q4_storage_bytes(head, bits))
         throw std::invalid_argument("draft_head_q4: storage is too small");
-    auto* codes  = static_cast<std::uint8_t*>(storage.data);
-    auto* scales = reinterpret_cast<float*>(codes + static_cast<std::size_t>(head.n) * kRowBytes);
+    auto* codes = static_cast<std::uint8_t*>(storage.data);
+    auto* scales =
+        reinterpret_cast<float*>(codes + static_cast<std::size_t>(head.n) * row_bytes(bits));
     hipLaunchKernelGGL(build, dim3(head.n), dim3(256), 0, stream,
                        static_cast<const std::uint8_t*>(head.qdata),
-                       static_cast<const float*>(head.scales), codes, scales);
+                       static_cast<const float*>(head.scales), codes, scales, bits);
     HIP_CHECK(hipGetLastError());
 }
 
-void draft_head_q4(const Tensor& hidden, const Weight& head, DeviceSpan storage, int eligible_rows,
-                   float margin, Tensor& logits, DeviceSpan scratch, hipStream_t stream) {
+void draft_head_q4(const Tensor& hidden, const Weight& head, DeviceSpan storage, int bits,
+                   int eligible_rows, float margin, Tensor& logits, DeviceSpan scratch,
+                   hipStream_t stream) {
     Tensor none;
-    draft_head_q4_argmax(hidden, head, storage, eligible_rows, margin, logits, none, scratch,
+    draft_head_q4_argmax(hidden, head, storage, bits, eligible_rows, margin, logits, none, scratch,
                          stream);
 }
 
-void draft_head_q4_argmax(const Tensor& hidden, const Weight& head, DeviceSpan storage,
+void draft_head_q4_argmax(const Tensor& hidden, const Weight& head, DeviceSpan storage, int bits,
                           int eligible_rows, float margin, Tensor& logits, Tensor& ids,
                           DeviceSpan scratch, hipStream_t stream) {
-    draft_head_q4_sample(hidden, head, storage, eligible_rows, margin, logits, ids, nullptr, {}, 0,
-                         nullptr, nullptr, 0, scratch, stream);
+    draft_head_q4_sample(hidden, head, storage, bits, eligible_rows, margin, logits, ids, nullptr,
+                         {}, 0, nullptr, nullptr, 0, scratch, stream);
 }
 
-void draft_head_q4_sample(const Tensor& hidden, const Weight& head, DeviceSpan storage,
+void draft_head_q4_sample(const Tensor& hidden, const Weight& head, DeviceSpan storage, int bits,
                           int eligible_rows, float margin, Tensor& logits, Tensor& ids,
                           const SamplingConfig* configs, const Tensor& positions, int hop,
                           std::int32_t* selector_ids, float* selector_q, int selector_stride,
@@ -378,25 +430,27 @@ void draft_head_q4_sample(const Tensor& hidden, const Weight& head, DeviceSpan s
     if (hidden.dtype != DType::BF16 || hidden.ne[0] != kK || tokens < 1 || tokens > kMaxT ||
         logits.dtype != DType::BF16 || logits.ne[0] != head.n || logits.ne[1] != tokens ||
         eligible_rows < 1 || eligible_rows > head.n || !(margin >= 0.0F) ||
-        storage.data == nullptr || storage.bytes < draft_head_q4_storage_bytes(head) ||
+        storage.data == nullptr || storage.bytes < draft_head_q4_storage_bytes(head, bits) ||
         scratch.data == nullptr || scratch.bytes < sizeof(Scratch) || stream == nullptr ||
         (ids.data != nullptr && (ids.dtype != DType::I32 || ids.bytes() != tokens * sizeof(int))))
         throw std::invalid_argument("draft_head_q4: invalid operands");
     const auto* codes = static_cast<const std::uint8_t*>(storage.data);
     const auto* scales =
-        reinterpret_cast<const float*>(codes + static_cast<std::size_t>(head.n) * kRowBytes);
+        reinterpret_cast<const float*>(codes + static_cast<std::size_t>(head.n) * row_bytes(bits));
     auto* staged  = static_cast<Scratch*>(scratch.data);
     const auto* x = static_cast<const std::uint16_t*>(hidden.data);
     auto* out     = static_cast<std::uint16_t*>(logits.data);
     hipLaunchKernelGGL(quantize, dim3(kMaxT), dim3(256), 0, stream, x, tokens, staged);
     HIP_CHECK(hipGetLastError());
     const dim3 grid((head.n + kBlockRows - 1) / kBlockRows);
-    if (tokens <= 8)
-        hipLaunchKernelGGL((approximate<8>), grid, dim3(256), 0, stream, codes, scales, staged,
-                           head.n, tokens, out);
+    const auto launch = [&]<int Columns, int Bits>() {
+        hipLaunchKernelGGL((approximate<Columns, Bits>), grid, dim3(256), 0, stream, codes, scales,
+                           staged, head.n, tokens, out);
+    };
+    if (bits == 2)
+        tokens <= 8 ? launch.template operator()<8, 2>() : launch.template operator()<16, 2>();
     else
-        hipLaunchKernelGGL((approximate<16>), grid, dim3(256), 0, stream, codes, scales, staged,
-                           head.n, tokens, out);
+        tokens <= 8 ? launch.template operator()<8, 4>() : launch.template operator()<16, 4>();
     HIP_CHECK(hipGetLastError());
     hipLaunchKernelGGL(
         rescore, dim3(tokens), dim3(kRescoreThreads), 0, stream,

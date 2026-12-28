@@ -16,8 +16,8 @@ struct ProgramOptions {
     ops::QsaSelectBudget select_budget           = kQsaDefaultSelectBudget;
     ops::MoeActivationProfile prefill_activation = ops::MoeActivationProfile::A8;
     bool dense_prefill_a8 =
-        false; // lossy FP8 inputs of the mixers' FP8 projections in wide prefill
-    bool draft_head_q4    = false; // 4-bit proposal head with exact re-scoring (drafts only)
+        false;                 // lossy FP8 inputs of the mixers' FP8 projections in wide prefill
+    int draft_head_bits   = 0; // 4 or 2: low-bit proposal head with exact re-scoring (drafts only)
     bool block_score_bf16 = false; // lossy BF16 block-score products in wide prefill panels
     // GDN recurrent state stored BF16 instead of FP32 (lossy): the pool and every continuation
     // image hold 16-bit elements, rounded to nearest even where a kernel stores the state.

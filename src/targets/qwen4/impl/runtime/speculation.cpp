@@ -139,22 +139,23 @@ void Forward::memory_parts(std::vector<LayoutPart>& runtime,
         // The bank is one region; report what it holds instead of the region.
         for (const auto& record : spec_->layout.record_parts) runtime.push_back(record);
     }
-    buffer("4-bit draft head (MTP)", spec_->mtp_head.size());
-    buffer("4-bit draft head scratch (MTP)", spec_->mtp_head_scratch.size());
+    buffer("low-bit draft head (MTP)", spec_->mtp_head.size());
+    buffer("low-bit draft head scratch (MTP)", spec_->mtp_head_scratch.size());
     if (!spec_->drafter) return;
     runtime.push_back({"DFlash context ring", spec_->drafter->state_bytes()});
     runtime.push_back({"DFlash drafter workspace", spec_->drafter->workspace_bytes()});
-    buffer("4-bit draft head (DFlash)", spec_->drafter->draft_head_.size());
-    buffer("4-bit draft head scratch (DFlash)", spec_->drafter->draft_head_scratch_.size());
+    buffer("low-bit draft head (DFlash)", spec_->drafter->draft_head_.size());
+    buffer("low-bit draft head scratch (DFlash)", spec_->drafter->draft_head_scratch_.size());
 }
 
-void Forward::enable_q4_draft_head() {
-    if (spec_ && spec_->drafter) spec_->drafter->enable_q4_head();
+void Forward::enable_low_bit_draft_head(int bits) {
+    draft_head_bits_ = bits;
+    if (spec_ && spec_->drafter) spec_->drafter->enable_low_bit_head(bits);
     if (spec_ && spec_->mtp && spec_->max_width > 1) {
-        const auto bytes        = ops::draft_head_q4_storage_bytes(model_.head);
+        const auto bytes        = ops::draft_head_q4_storage_bytes(model_.head, bits);
         spec_->mtp_head         = DeviceBuffer(bytes);
         spec_->mtp_head_scratch = DeviceBuffer(ops::draft_head_q4_scratch_bytes());
-        ops::draft_head_q4_build(model_.head, {spec_->mtp_head.data(), bytes}, stream_);
+        ops::draft_head_q4_build(model_.head, {spec_->mtp_head.data(), bytes}, bits, stream_);
     }
 }
 
@@ -351,12 +352,15 @@ void Forward::enqueue_mtp_drafts(const Tensor& anchors, const Tensor& frontiers,
         Tensor no_write;
         ops::hyper_connection_read(residual, m.final_connection, x, no_write, work_, stream_);
         if (s.mtp_head.data()) {
-            // The 4-bit head re-scores the leading rows exactly; the draft is drawn from them at
+            // The low-bit head re-scores the leading rows exactly; the draft is drawn from them at
             // the request's temperature and the proposal is recorded for acceptance.
             constexpr float margin = 6.0F;
             ops::draft_head_q4_sample(
-                x, model_.head, {s.mtp_head.data(), ops::draft_head_q4_storage_bytes(model_.head)},
-                kTokenDomain, margin, logits, step_ids, s.configs(), frontiers, step,
+                x, model_.head,
+                {s.mtp_head.data(),
+                 ops::draft_head_q4_storage_bytes(model_.head, draft_head_bits_)},
+                draft_head_bits_, kTokenDomain, margin, logits, step_ids, s.configs(), frontiers,
+                step,
                 static_cast<std::int32_t*>(selector_ids.data) + step * Speculation::Candidates,
                 static_cast<float*>(selector_q.data) + step * Speculation::Candidates,
                 k * Speculation::Candidates,

@@ -721,7 +721,9 @@ std::string format_server_start_json(
             options.qwen4.expert_prefill_activation == ExpertPrefillActivation::A8 ? "a8" : "a16";
         engine["dense_prefill_activation"] =
             options.qwen4.dense_prefill_activation == ExpertPrefillActivation::A8 ? "a8" : "a16";
-        engine["draft_head"] = options.qwen4.draft_head == DraftHead::Q4 ? "q4" : "full";
+        engine["draft_head"] = options.qwen4.draft_head == DraftHead::Q4   ? "q4"
+                               : options.qwen4.draft_head == DraftHead::Q2 ? "q2"
+                                                                           : "full";
         engine["prefix_checkpoint_memory"] =
             options.qwen4.prefix_checkpoint_memory == PrefixCheckpointMemory::Device ? "device"
                                                                                      : "host";

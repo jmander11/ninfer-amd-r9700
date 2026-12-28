@@ -133,9 +133,9 @@ projections in prefill chunks of 1,024 or more tokens.
 `--prefill-block-score fp32|bf16` defaults to `fp32`; `bf16` rounds the queries and block keys of
 the block-score products in prefill panels wider than eight tokens, which is faster and may swap
 blocks near the selection cutoff. Decode and verification always score in FP32.
-`--draft-head full|q4` defaults to `full`; `q4` lets DFlash or MTP propose from a 4-bit copy of the
-output head and re-score the leading candidates exactly, in rounds of at most 16 draft columns
-(DFlash) or 16 requests (MTP). It takes 255 MiB more VRAM for each backend's head and changes
+`--draft-head full|q4|q2` defaults to `full`; `q4` and `q2` let DFlash or MTP propose from a 4-bit or
+2-bit copy of the output head and re-score the leading candidates exactly, in rounds of at most 16
+draft columns (DFlash) or 16 requests (MTP). The copy takes 243 or 122 MiB more VRAM and changes
 drafts only: verification and sampling still use the head.
 `--prefix-checkpoint-memory host|device` defaults to `host`: the two prefix checkpoint images of
 each request slot (the non-paged state at the rewrite boundary and at the reused prefix, about

@@ -102,11 +102,12 @@ Dflash::Dflash(const ModelView& model, int lanes, int context, int chunk, int wi
     HIP_CHECK(hipMemsetAsync(ring_storage_.base(), 0, ring_storage_.capacity(), stream_));
 }
 
-void Dflash::enable_q4_head() {
-    const auto bytes    = ops::draft_head_q4_storage_bytes(model_.head);
+void Dflash::enable_low_bit_head(int bits) {
+    const auto bytes    = ops::draft_head_q4_storage_bytes(model_.head, bits);
+    draft_head_bits_    = bits;
     draft_head_         = DeviceBuffer(bytes);
     draft_head_scratch_ = DeviceBuffer(ops::draft_head_q4_scratch_bytes());
-    ops::draft_head_q4_build(model_.head, {draft_head_.data(), bytes}, stream_);
+    ops::draft_head_q4_build(model_.head, {draft_head_.data(), bytes}, bits, stream_);
 }
 
 void Dflash::append(const Tensor& features, const Tensor& positions, const Tensor& counts,
@@ -179,13 +180,13 @@ void Dflash::propose(const Tensor& anchors, const Tensor& frontiers, const Tenso
     }
     if (draft_head_.data() && k * batch <= 16) {
         // Rows more than six below a column's largest logit hold under 0.3% of the candidates'
-        // softmax mass each; they keep their 4-bit value.
+        // softmax mass each; they keep their approximate value.
         constexpr float margin = 6.0F;
-        ops::draft_head_q4(s.hidden, model_.head,
-                           {draft_head_.data(), ops::draft_head_q4_storage_bytes(model_.head)},
-                           kTokenDomain, margin, s.logits,
-                           {draft_head_scratch_.data(), ops::draft_head_q4_scratch_bytes()},
-                           stream_);
+        ops::draft_head_q4(
+            s.hidden, model_.head,
+            {draft_head_.data(), ops::draft_head_q4_storage_bytes(model_.head, draft_head_bits_)},
+            draft_head_bits_, kTokenDomain, margin, s.logits,
+            {draft_head_scratch_.data(), ops::draft_head_q4_scratch_bytes()}, stream_);
     } else {
         ops::linear(s.hidden, model_.head, s.logits, stream_);
     }

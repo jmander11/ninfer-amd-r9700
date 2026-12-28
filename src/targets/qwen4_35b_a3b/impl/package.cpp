@@ -30,7 +30,9 @@ qwen4::ProgramOptions program_options(const EngineOptions& o) {
                                  : ops::MoeActivationProfile::A16;
     p.dense_prefill_a8     = o.qwen4.dense_prefill_activation == ExpertPrefillActivation::A8;
     p.block_score_bf16     = o.qwen4.prefill_block_score == BlockScorePrecision::BF16;
-    p.draft_head_q4        = o.qwen4.draft_head == DraftHead::Q4;
+    p.draft_head_bits      = o.qwen4.draft_head == DraftHead::Q4   ? 4
+                             : o.qwen4.draft_head == DraftHead::Q2 ? 2
+                                                                   : 0;
     p.headroom_bytes       = o.kv_capacity.automatic_headroom_bytes;
     p.expert_route_profile = o.qwen4.expert_route_profile;
     p.retain_prefixes      = true;
@@ -122,8 +124,9 @@ void Package::validate_options(const EngineOptions& o) {
             "Qwen4 supports --spec none or full-head DFlash with fixed K in [0,7] "
             "or adaptive ceiling in [1,7]");
     }
-    if (o.qwen4.draft_head == DraftHead::Q4 && !dflash && !mtp)
-        throw std::invalid_argument("Qwen4 --draft-head q4 requires --spec dflash or --spec mtp");
+    if (o.qwen4.draft_head.value_or(DraftHead::Full) != DraftHead::Full && !dflash && !mtp)
+        throw std::invalid_argument(
+            "Qwen4 --draft-head q4|q2 requires --spec dflash or --spec mtp");
     if (spec.dflash_p_less_draft_temperature &&
         (!std::isfinite(*spec.dflash_p_less_draft_temperature) ||
          *spec.dflash_p_less_draft_temperature < 0 || *spec.dflash_p_less_draft_temperature > 2)) {
