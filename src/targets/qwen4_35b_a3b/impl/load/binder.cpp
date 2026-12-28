@@ -83,6 +83,14 @@ struct WeightBinder : artifact::Binder {
     WeightBinder(const artifact::Reader& reader, const ops::r9700::linear::FitqDenseFile* dense)
         : Binder(reader), fitq(dense) {}
 
+    // An object that a FITQ file replaces is checked when present, but an artifact may omit it.
+    ObjectHandle replaced(const std::string& name, NumericFormat format,
+                          std::initializer_list<std::uint64_t> shape) {
+        return contains(name) ? artifact::bind_tensor(*this, name, format, shape,
+                                                      artifact::TensorPlacement::ValidateOnly)
+                              : ObjectHandle{};
+    }
+
     const ops::r9700::linear::FitqDenseFile* fitq; // may be null
 };
 
@@ -94,9 +102,8 @@ MatrixPlan bind_fp8(WeightBinder& binder, const std::string& name, std::int32_t 
     if (const auto* packed = binder.fitq != nullptr ? binder.fitq->find(name) : nullptr) {
         if (packed->rows != rows || packed->columns != columns)
             throw artifact::ArtifactError(name + ": the FITQ dense file has another shape");
-        return {artifact::bind_tensor(binder, name, kFp8, {u64(rows), u64(columns)},
-                                      Placement::ValidateOnly),
-                kFp8, rows, columns, packed};
+        return {binder.replaced(name, kFp8, {u64(rows), u64(columns)}), kFp8, rows, columns,
+                packed};
     }
     const auto handle =
         artifact::bind_tensor(binder, name, kFp8, {u64(rows), u64(columns)}, placement);
@@ -394,7 +401,7 @@ void check_matrix_scales(std::span<const std::byte> words, std::int32_t experts,
     }
 }
 
-void bind_routed_experts(artifact::Binder& binder, ModelPlan& plan) {
+void bind_routed_experts(WeightBinder& binder, ModelPlan& plan) {
     const ObjectHandle scales = binder.require_tensor(
         kMatrixScales, NumericFormat::FP32, artifact::StorageLayout::ContiguousLeV1,
         std::array<std::uint64_t, 3>{u64(kLayers), u64(kMoeExperts), u64(kExpertMatrices)});
@@ -405,10 +412,13 @@ void bind_routed_experts(artifact::Binder& binder, ModelPlan& plan) {
                                   .format = NumericFormat::FP32};
 
     // S2b will stream these bytes from the file to their final placement, not the dense arena.
+    const std::initializer_list<std::uint64_t> shape{u64(kRoutedExpertsTotal), u64(kHidden),
+                                                     u64(kMoe.intermediate)};
     plan.records =
-        artifact::bind_tensor(binder, kRecords, NumericFormat::E2M1G16_E4M3FN,
-                              {u64(kRoutedExpertsTotal), u64(kHidden), u64(kMoe.intermediate)},
-                              artifact::TensorPlacement::ValidateOnly);
+        fitq_experts().empty()
+            ? artifact::bind_tensor(binder, kRecords, NumericFormat::E2M1G16_E4M3FN, shape,
+                                    artifact::TensorPlacement::ValidateOnly)
+            : binder.replaced(std::string(kRecords), NumericFormat::E2M1G16_E4M3FN, shape);
 }
 
 // The BF16 token embedding stays in device-mapped pinned host memory: each token reads one 4 KiB
@@ -549,9 +559,12 @@ std::optional<MtpPlan> bind_mtp(WeightBinder& binder, Placement placement) {
         artifact::bind_tensor(binder, kMtpMatrixScales, NumericFormat::FP32,
                               {1, u64(kMoeExperts), u64(kExpertMatrices)}, placement);
     check_matrix_scales(binder.payload(scales).data, kMoeExperts, kMtpMatrixScales);
-    plan.records = artifact::bind_tensor(binder, kMtpRecords, NumericFormat::E2M1G16_E4M3FN,
-                                         {u64(kMoeExperts), u64(kHidden), u64(kMoe.intermediate)},
-                                         fitq_mtp() ? Placement::ValidateOnly : placement);
+    const std::initializer_list<std::uint64_t> shape{u64(kMoeExperts), u64(kHidden),
+                                                     u64(kMoe.intermediate)};
+    plan.records =
+        fitq_mtp() ? binder.replaced(std::string(kMtpRecords), NumericFormat::E2M1G16_E4M3FN, shape)
+                   : artifact::bind_tensor(binder, kMtpRecords, NumericFormat::E2M1G16_E4M3FN,
+                                           shape, placement);
     plan.matrix_scales = BlobPlan{
         .object = scales, .shape = {kExpertMatrices, kMoeExperts}, .format = NumericFormat::FP32};
     return plan;
@@ -649,26 +662,25 @@ LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
     WeightBinder binder(reader, fitq_dense_.get());
     const ModelPlan plan = bind_model(binder, enable_dflash, enable_mtp);
     ngram_               = plan.ngram;
-    const auto& records  = std::get<artifact::TensorDescriptor>(binder.descriptor(plan.records));
-    const auto geometry  = artifact::expert_tiles_geometry(records.shape);
-    if (geometry.record_bytes != u64(kMoe.record_bytes())) {
-        throw artifact::ArtifactError("routed-expert layout disagrees with the MoE record stride");
-    }
-    experts_.absolute_offset =
-        fitq_experts().empty() ? reader.payload_offset() + records.offset : 0;
-    experts_.bytes               = records.bytes;
-    experts_.record_count        = records.shape[0];
-    experts_.record_bytes        = geometry.record_bytes;
-    std::size_t mtp_record_bytes = 0;
-    if (enable_mtp && plan.mtp) {
-        const auto& mtp_records =
-            std::get<artifact::TensorDescriptor>(binder.descriptor(plan.mtp->records));
-        if (artifact::expert_tiles_geometry(mtp_records.shape).record_bytes !=
-            geometry.record_bytes) {
-            throw artifact::ArtifactError("MTP routed-expert layout disagrees with the trunk's");
+    // Bound with these shapes, so the artifact's records have the stride of the MoE kernels.
+    const auto bank_bytes = [](std::int32_t experts) {
+        const std::array shape{u64(experts), u64(kHidden), u64(kMoe.intermediate)};
+        const auto geometry = artifact::expert_tiles_geometry(shape);
+        if (geometry.record_bytes != u64(kMoe.record_bytes())) {
+            throw artifact::ArtifactError(
+                "routed-expert layout disagrees with the MoE record stride");
         }
-        mtp_record_bytes = mtp_records.bytes;
+        return u64(experts) * geometry.record_bytes;
+    };
+    experts_.bytes        = bank_bytes(kRoutedExpertsTotal);
+    experts_.record_count = u64(kRoutedExpertsTotal);
+    experts_.record_bytes = u64(kMoe.record_bytes());
+    if (fitq_experts().empty()) {
+        experts_.absolute_offset =
+            reader.payload_offset() +
+            std::get<artifact::TensorDescriptor>(binder.descriptor(plan.records)).offset;
     }
+    const std::size_t mtp_record_bytes = bank_bytes(kMoeExperts);
     dense_    = artifact::materialize(reader, binder.finish(), device, progress);
     frontend_ = qwen3::take_frontend_resources(dense_, plan.frontend);
 
@@ -715,9 +727,6 @@ LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
                    DType::FP32, {kExpertMatrices, kMoeExperts}));
     }
     if (const std::string prefix = fitq_experts(); !prefix.empty()) {
-        if (std::filesystem::file_size(prefix + ".records") != experts_.bytes) {
-            throw artifact::ArtifactError("FITQ expert records have the wrong size");
-        }
         const auto side = read_fitq_side(prefix + ".side");
         weight_files_   = {prefix + ".records", prefix + ".side"};
         fitq_side_      = DeviceBuffer(side.size());
@@ -757,6 +766,10 @@ LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
                 base + kFitqSideHeader + layer * kFitqSideLayerBytes;
             view_.layers.at(layer).experts.fitq_base = base;
         }
+        // Whole slots, or else packed: the record source checks the sum of the used bytes.
+        const auto file_bytes = std::filesystem::file_size(prefix + ".records");
+        experts_.packed       = file_bytes != experts_.bytes;
+        experts_.bytes        = file_bytes;
     }
     if (enable_mtp) {
         if (!plan.mtp) {

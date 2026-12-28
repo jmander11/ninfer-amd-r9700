@@ -32,7 +32,11 @@ One-stream decode varies by a few percent between runs of the default sampler; r
 python3 tools/convert/qwen4_35b_a3b/fitq2_experts.py side CHECKPOINT_DIR PREFIX.side
 python3 tools/convert/qwen4_35b_a3b/fitq2_experts.py records CHECKPOINT_DIR PREFIX.records
 python3 -m tools.convert.qwen4_35b_a3b.fitq2_dense CHECKPOINT_DIR PREFIX.dense   # optional, needs numpy
+python3 -m tools.convert.qwen4_35b_a3b.fitq2_base MODEL.ninfer PREFIX SMALL.ninfer   # optional
 ```
+
+`fitq2_base` writes the model file without the objects that the FITQ files replace and without the DFlash drafter: 1.8 GB instead of 22.5. It
+runs only together with the FITQ files.
 
 It needs `fitq_manifest.json` and the shards that hold the routed experts. Supported: `packed` tensors
 `model.language_model.layers.N.mlp.experts.E.{gate_up,down}` with `tile_order: input_major`, codes fq1p75, fq2, fq2p5, fq3, fq3p5, fq4,
@@ -52,10 +56,10 @@ There is no flag yet. The variable also enlarges the expert workspace. Without i
 
 ## Files
 
-- `PREFIX.records`: 10,240 records of 1,769,472 bytes, the stride of the NVFP4 records, so the file ranges, the mapped tail
-  and the address table are unchanged. A record holds the gate_up streams, then the down streams, as stored in the checkpoint: tile
+- `PREFIX.records`: 10,240 records back to back; the side file gives their sizes. A file with every record in a slot of 1,769,472 bytes, the
+  stride of the NVFP4 records, works too. A record holds the gate_up streams, then the down streams, as stored in the checkpoint: tile
   `(kt, rt)` of `W` 32-bit words at `(kt * rows / 16 + rt) * W`. Fifteen experts of the published checkpoint (fq5, or fq4p5
-  with fq5) do not fit; their down streams go to the side file.
+  with fq5) do not fit into a slot; their down streams go to the side file.
 - `PREFIX.side`: a 256-byte header, 40 layer blocks of 3,268,864 bytes and the overflow streams. A layer block holds, per expert,
   32 bytes (codes, units, where the down streams are), the FP32 row scales of both matrices, their output sign bits and the
   down input sign bits, plus the layer's gate_up input signs. The exact layout is at the top of the converter and of
@@ -73,12 +77,12 @@ There is no flag yet. The variable also enlarges the expert workspace. Without i
 
 ## Memory
 
-The file keeps fixed slots; VRAM does not. The binder derives from the side file how many leading bytes of each record the
+The mapped host tail keeps fixed slots; VRAM and the file do not. The binder derives from the side file how many leading bytes of each record the
 kernels read (gate_up streams, plus the down streams unless they are in the side file) and passes them as
 `ExpertRecordRange::used_bytes`. The resident bank then holds each record's used bytes back to back (sizes are multiples of
 256 bytes), 13.5 GiB instead of 16.9 for the published checkpoint, and the placement planner counts those sizes: a record
-moved to the mapped host tail frees its used bytes and keeps a whole slot in host memory, so the tail's layout and the
-direct-I/O path are the ones of NVFP4 records. Without `used_bytes` (every other source) nothing changes.
+moved to the mapped host tail frees its used bytes and keeps a whole slot in host memory, so the tail's layout is the one of NVFP4
+records. The reader threads spread the records of a packed file into slots after each direct-I/O read. Without `used_bytes` (every other source) nothing changes.
 
 Checked: the same NLL (1.1473) with all experts resident and with an explicit 1.3M-token KV pool that leaves 3.68 GiB of
 experts in the mapped tail; the decode sweep is unchanged (230 / 816 / 982 / 1,091 tok/s; one-stream and 8-stream numbers vary a few percent

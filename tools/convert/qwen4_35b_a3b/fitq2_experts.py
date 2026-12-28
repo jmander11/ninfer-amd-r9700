@@ -217,7 +217,10 @@ def write_records(model, out, artifact=None, offset=0):
         for layer in range(LAYERS):
             fitq = has_layer(model, layer)
             if fitq:
-                f.writelines(record_bytes(model, layer, expert)[0] for expert in range(EXPERTS))
+                for expert in range(EXPERTS):  # no padding: the side file gives the sizes
+                    gname, dname, _, _ = model.expert(layer, expert)
+                    g, d = model.part(gname, "streams"), model.part(dname, "streams")
+                    f.write(g if len(g) + len(d) > RECORD else g + d)
             else:
                 assert fd is not None, f"layer {layer} is missing and no artifact was given"
                 for expert in range(EXPERTS):

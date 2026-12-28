@@ -27,6 +27,9 @@ struct ExpertRecordRange {
     // Optional: the leading bytes of each record that are read at run time (256-byte multiples,
     // at most record_bytes). Resident copies keep only those. Empty: whole records.
     std::vector<std::uint32_t> used_bytes;
+    // The file holds only the used bytes, one record after the other, instead of record_bytes
+    // slots.
+    bool packed = false;
 };
 
 class ExpertRecordSource {
@@ -37,7 +40,8 @@ public:
 
     // Reads whole-record chunks via parallel O_DIRECT reads into bounded, aligned ordinary RAM.
     // The sink runs in file order on the calling thread. Its span is borrowed only for the call;
-    // asynchronous transfers must use separate fenced staging. Workers are joined on failure.
+    // asynchronous transfers must use separate fenced staging. Packed records arrive in full slots;
+    // the bytes after the used ones are undefined. Workers are joined on failure.
     using Sink = std::function<void(std::size_t first_record, std::span<const std::byte>)>;
     void stream(const Sink& sink) const;
 

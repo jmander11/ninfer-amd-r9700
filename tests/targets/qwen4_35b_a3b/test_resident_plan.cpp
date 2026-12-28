@@ -186,12 +186,63 @@ void test_record_source() {
         "truncated record range was accepted");
 }
 
+// Packed records of different sizes arrive in full slots, whatever the alignment of a chunk.
+void test_packed_record_source() {
+    namespace fixture    = ninfer::test::artifact_fixture;
+    constexpr auto count = q::kExpertRecordsPerRead * 5 + 3;
+    std::vector<std::uint32_t> used(count);
+    std::uint64_t total = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        used[i] = static_cast<std::uint32_t>(i % 7 == 0 ? q::kExpertRecordBytes
+                                                        : 256U * (1U + (i * 37U) % 900U));
+        total += used[i];
+    }
+    const fixture::TemporaryArtifact file{std::filesystem::temp_directory_path() /
+                                          ("ninfer-packed-" + std::to_string(::getpid()))};
+    const auto value = [](std::size_t record, std::size_t at) {
+        return static_cast<char>(record * 31U + at / 256U * 7U + 1U);
+    };
+    {
+        std::ofstream out(file.path, std::ios::binary);
+        std::vector<char> bytes;
+        for (std::size_t i = 0; i < count; ++i) {
+            bytes.resize(used[i]);
+            for (std::size_t at = 0; at < bytes.size(); ++at) { bytes[at] = value(i, at); }
+            out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        }
+        expect(static_cast<bool>(out), "could not write the packed records");
+    }
+    q::ExpertRecordRange range{ninfer::artifact::Reader::open_direct_file(file.path),
+                               0,
+                               total,
+                               count,
+                               q::kExpertRecordBytes,
+                               used,
+                               true};
+    std::size_t seen = 0;
+    q::ExpertRecordSource(range).stream([&](std::size_t first, std::span<const std::byte> slots) {
+        expect(first == seen && slots.size() % q::kExpertRecordBytes == 0, "wrong packed chunk");
+        for (std::size_t slot = 0; slot < slots.size(); slot += q::kExpertRecordBytes, ++seen) {
+            for (const std::size_t at :
+                 {std::size_t{0}, std::size_t{used[seen] / 2}, std::size_t{used[seen] - 1}}) {
+                expect(slots[slot + at] == static_cast<std::byte>(value(seen, at)),
+                       "wrong packed record bytes");
+            }
+        }
+    });
+    expect(seen == count, "incomplete packed pass");
+    range.bytes -= 256;
+    expect_error<ninfer::artifact::ArtifactError>([&] { (void)q::ExpertRecordSource(range); },
+                                                  "packed size mismatch was accepted");
+}
+
 } // namespace
 
 int main() {
     try {
         test_plan();
         test_record_source();
+        test_packed_record_source();
         std::cout << "Qwen4 resident planner and retained direct-I/O range passed\n";
         return 0;
     } catch (const std::exception& error) {
