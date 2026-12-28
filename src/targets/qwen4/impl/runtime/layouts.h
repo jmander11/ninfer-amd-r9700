@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/linear_attention_state.h"
+#include "ninfer/ops/hyper_connection.h"
 #include "ninfer/ops/moe_experts.h"
 #include "ninfer/ops/ple.h"
 #include "targets/qwen4/impl/runtime/qsa_state.h"
@@ -10,12 +11,14 @@ namespace ninfer::targets::qwen4 {
 struct StateLayout {
     LinearAttentionStatePoolLayout gdn;
     TensorRegion ple_history, tail_logits;
+    // The residual streams at each lane's last committed position; empty without MTP.
+    TensorRegion mtp_hidden;
     std::size_t bytes;
 };
 
-[[nodiscard]] StateLayout plan_state(int lanes, int ple_slots = 1);
+[[nodiscard]] StateLayout plan_state(int lanes, int ple_slots = 1, bool mtp = false);
 [[nodiscard]] std::size_t qsa_pool_bytes(int context, KvCacheFormat codec, int lanes,
-                                         std::uint32_t pages);
+                                         std::uint32_t pages, int layers = kQsaLayers);
 
 inline constexpr int kScoreLogitColumns = 32;
 
@@ -24,12 +27,14 @@ struct ForwardLayout {
     TensorRegion residual, input, output, write_scale, logits, score_targets, score_logprobs,
         score_top_id, score_top_logprob, score_enabled, ple_rows, qsa_slots, qsa_positions,
         represented_k, state_slots;
+    TensorRegion mtp_k, mtp_v, mtp_index_k; // the MTP layer's append panel, when enabled
     std::size_t bytes;
 };
 
 [[nodiscard]] ForwardLayout plan_forward(int max_chunk, ops::MoeActivationProfile profile,
                                          int qsa_context, ops::QsaSelectBudget budget, int lanes,
-                                         int verify_width = 1, bool dense_a8 = false);
+                                         int verify_width = 1, bool dense_a8 = false,
+                                         bool mtp = false);
 [[nodiscard]] int qsa_prefill_envelope(int visible, int context, ops::QsaSelectBudget budget);
 
 // Shared by the arena dry run and by enqueue. Only one phase's scratch is live at a time;
@@ -76,6 +81,34 @@ QsaScratch allocate_qsa(Arena& arena, int t, ops::QsaSelectBudget budget) {
             arena.alloc(DType::BF16, {kQsaQueryDim, t}),
             arena.alloc(DType::I32, {ops::qsa_selected_capacity(budget), t}),
             arena.alloc(DType::I32, {t})};
+}
+
+// Wide prefill writes the MTP layer's K/V in groups of this many columns.
+inline constexpr int kMtpHistoryColumns = 1024;
+
+struct MtpStemScratch {
+    Tensor embedding, normed_embedding, projected_embedding, normed_hidden;
+};
+
+template <class Arena>
+MtpStemScratch allocate_mtp_stem(Arena& arena, int t) {
+    return {arena.alloc(DType::BF16, {kHidden, t}), arena.alloc(DType::BF16, {kHidden, t}),
+            arena.alloc(DType::BF16, {kHidden, t}),
+            arena.alloc(DType::BF16, {kHidden, ops::kHyperConnectionStreams, t})};
+}
+
+// One group of the history pass: the stem's residual, its mixer read and the projections.
+struct MtpHistoryScratch {
+    Tensor residual, input, write_scale, q, gate;
+};
+
+template <class Arena>
+MtpHistoryScratch allocate_mtp_history(Arena& arena, int t) {
+    return {arena.alloc(DType::BF16, {kHidden, ops::kHyperConnectionStreams, t}),
+            arena.alloc(DType::BF16, {kHidden, t}),
+            arena.alloc(DType::FP32, {ops::kHyperConnectionStreams, t}),
+            arena.alloc(DType::BF16, {kQsaQueryDim, t}),
+            arena.alloc(DType::BF16, {kQsaQueryDim, t})};
 }
 
 struct MoeScratch {

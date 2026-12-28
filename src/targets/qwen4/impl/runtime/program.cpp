@@ -50,11 +50,11 @@ int chunk_limit(const ProgramOptions& o) {
 
 std::uint32_t fit_pages(const ProgramOptions& o, std::size_t budget) {
     const auto one = pages_for_tokens(o.context_tokens);
-    if (qsa_pool_bytes(o.context_tokens, o.codec, o.lanes, one) > budget) return 0;
+    if (qsa_pool_bytes(o.context_tokens, o.codec, o.lanes, one, o.qsa_layers()) > budget) return 0;
     auto lo = one, hi = one * o.lanes + 1;
     while (hi - lo > 1) {
         const auto mid = lo + (hi - lo) / 2;
-        if (qsa_pool_bytes(o.context_tokens, o.codec, o.lanes, mid) <= budget)
+        if (qsa_pool_bytes(o.context_tokens, o.codec, o.lanes, mid, o.qsa_layers()) <= budget)
             lo = mid;
         else
             hi = mid;
@@ -92,7 +92,7 @@ StartupMemoryPlan plan_startup(const ProgramOptions& o, std::size_t continuation
     }
     if (o.disk_capacity) {
         LayoutBuilder layout;
-        const auto qsa              = plan_qsa_cache(layout, o.codec, kPagedKVPageSize, 1, 1);
+        const auto qsa = plan_qsa_cache(layout, o.codec, kPagedKVPageSize, 1, 1, o.qsa_layers());
         const auto page_bytes       = qsa.storage.payload_bytes();
         constexpr std::size_t slots = 2 * 16; // two pages per reader, as in 27B
         p.disk_staging_bytes = round_allocation(slots * page_bytes) + kAllocationUnit +
@@ -121,10 +121,11 @@ Program::Program(DeviceContext& device, const ModelView& model, const ExpertReco
                  const std::filesystem::path& ngram_path, ProgramOptions options,
                  const artifact::LoadProgress* progress)
     : Program(device, model, records, expert_prior, ngram, ngram_path, options, progress,
-              plan_state(options.lanes, options.draft_tokens ? verify_width(options) + 1 : 1),
+              plan_state(options.lanes, options.draft_tokens ? verify_width(options) + 1 : 1,
+                         options.mtp),
               plan_forward(chunk_limit(options), options.prefill_activation, options.context_tokens,
                            options.select_budget, options.lanes, verify_width(options),
-                           options.dense_prefill_a8)) {}
+                           options.dense_prefill_a8, options.mtp)) {}
 
 Program::Program(DeviceContext& device, const ModelView& model, const ExpertRecordSource& records,
                  std::span<const std::uint32_t> expert_prior, const NgramHashConstants& ngram,
@@ -141,7 +142,7 @@ Program::Program(DeviceContext& device, const ModelView& model, const ExpertReco
                forward_layout, o.draft_tokens, !o.speculation_log.empty(), !o.draft_temperature,
                o.adaptive_draft),
       continuation_(state_.gdn_.conv_host_image_bytes(), state_.gdn_.recurrent_host_image_bytes(),
-                    o.draft_tokens.value_or(0) > 0),
+                    o.draft_tokens.value_or(0) > 0 && !o.mtp, o.mtp),
       continuation_binding_(next_continuation_binding()),
       checkpoints_(o.retain_prefixes ? DeviceBuffer(2 * o.lanes * continuation_.bytes)
                                      : DeviceBuffer{}),
@@ -176,11 +177,11 @@ Program::Program(DeviceContext& device, const ModelView& model, const ExpertReco
     const auto min_pages  = std::max(lane_pages, static_cast<std::uint32_t>(o.lanes));
     const auto max_pages  = lane_pages * o.lanes;
     const auto pool_bytes = [&](std::uint32_t pages) {
-        return qsa_pool_bytes(o.context_tokens, o.codec, o.lanes, pages);
+        return qsa_pool_bytes(o.context_tokens, o.codec, o.lanes, pages, o.qsa_layers());
     };
     const auto capture = [&](std::uint32_t pages) {
         const StartupPhase phase("qwen4-decode-graph-upload");
-        state_.attach_pool(o.codec, pages);
+        state_.attach_pool(o.codec, pages, o.qsa_layers());
         memory_.free_before_graphs = device.available_vram();
         try {
             forward_.capture_decode_graphs();

@@ -39,7 +39,7 @@ int main() {
     EngineOptions q;
     const auto validate   = [&] { qwen4_35b_a3b::Package::validate_options(q); };
     q.speculative.backend = SpeculativeBackend::Mtp;
-    reject(validate, "full-head DFlash");
+    reject(validate, "fixed K in [1,5]");
     q.speculative     = {};
     q.kv_cache_format = KvCacheFormat::Fp8KInt4V;
     reject(validate, "--kv-cache");
@@ -51,7 +51,7 @@ int main() {
     q.kv_cache_format   = KvCacheFormat::TqK4V3;
     q.max_concurrency   = 12;
     validate();
-    q.max_concurrency = 13;
+    q.max_concurrency = 17;
     reject(validate, "concurrency");
     q.max_concurrency = 12;
     q.prefill_chunk   = 16385;

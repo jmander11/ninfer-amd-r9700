@@ -3,7 +3,13 @@
 #include "core/device.h"
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/embedding.h"
+#include "ninfer/ops/attn_input_proj.h"
+#include "ninfer/ops/bf16_projection.h"
+#include "ninfer/ops/draft_head_q4.h"
 #include "ninfer/ops/gdn_replay.h"
+#include "ninfer/ops/linear.h"
+#include "ninfer/ops/moe_route.h"
+#include "ninfer/ops/sigmoid_mul.h"
 #include "ninfer/ops/token_logprobs.h"
 #include "targets/qwen4/impl/runtime/expert_route_profile.h"
 #include "targets/qwen4/impl/runtime/stream_safety.h"
@@ -23,7 +29,7 @@ GdnReplayRecordLayout plan_records(LayoutBuilder& l, int width, int lanes) {
 }
 } // namespace
 
-Forward::Speculation::Layout::Layout(int lanes, int width, int chunk) {
+Forward::Speculation::Layout::Layout(int lanes, int width, int chunk, bool mtp) {
     LayoutBuilder l;
     const auto tensor = [&](DType type, std::initializer_list<std::int32_t> dims,
                             const char* name) { return l.add_tensor(type, dims, 256, name); };
@@ -36,7 +42,20 @@ Forward::Speculation::Layout::Layout(int lanes, int width, int chunk) {
                                                                                     k, 1, lanes)
                    : std::size_t{0});
     work = l.add(scratch, 256, "DFlash acceptance workspace");
-    if (k) {
+    if (k && mtp) {
+        mtp_slots     = tensor(DType::I32, {lanes, k}, "MTP draft slots");
+        mtp_positions = tensor(DType::I32, {3 * lanes, k}, "MTP draft positions");
+        mtp_step_ids  = tensor(DType::I32, {lanes}, "MTP step IDs");
+        mtp_represented_k =
+            tensor(DType::BF16, {kQsaHeadDim, kQsaKvHeads, lanes}, "MTP draft represented K");
+        mtp_carry   = tensor(DType::BF16, {kHidden, ops::kHyperConnectionStreams, 2 * lanes},
+                             "MTP draft residuals");
+        mtp_lanes   = l.add(static_cast<std::size_t>(k) * lanes * sizeof(ops::QsaAppendLane), 256,
+                            "MTP draft lane controls");
+        mtp_results = l.add(static_cast<std::size_t>(k) * lanes * sizeof(ops::QsaAppendResult), 256,
+                            "MTP draft results");
+    }
+    if (k && !mtp) {
         taps =
             tensor(DType::BF16, {kDflashFeatures, std::max(t, prefill)}, "DFlash next-mixer reads");
         saved_taps = tensor(DType::BF16, {kDflashFeatures, width, lanes}, "committed DFlash taps");
@@ -49,8 +68,8 @@ Forward::Speculation::Layout::Layout(int lanes, int width, int chunk) {
     masks      = tensor(DType::I32, {Words, width, lanes}, "DFlash hypothesis masks");
     lengths    = tensor(DType::I32, {lanes}, "DFlash acceptance lengths");
     anchors    = tensor(DType::I32, {lanes}, "DFlash acceptance anchors");
-    if (k) {
-        draft_ids    = tensor(DType::I32, {k * lanes}, "DFlash draft IDs");
+    if (k) draft_ids = tensor(DType::I32, {k * lanes}, "draft IDs");
+    if (k) { // MTP records a proposal only when it draws from the 4-bit head
         selector_ids = tensor(DType::I32, {Candidates, k * lanes}, "DFlash proposal support");
         selector_q   = tensor(DType::FP32, {Candidates, k * lanes}, "DFlash proposal probability");
     }
@@ -63,21 +82,22 @@ Forward::Speculation::Layout::Layout(int lanes, int width, int chunk) {
 Forward::Speculation::Speculation(const ModelView& model, int lanes, int context, int chunk, int w,
                                   hipStream_t stream, bool proposal_q, bool calibration,
                                   bool adaptive_draft)
-    : max_width(w), calibrate(calibration), adaptive(adaptive_draft), layout(lanes, w, chunk),
-      backing(layout.bytes), work(layout.work.bind(storage())), host_in(sizeof(Ingress)),
-      host_out(sizeof(Egress)), host_drafts(lanes * w * sizeof(int)),
-      host_ple(lanes * w * kNgramTokenBytes), host_masks(layout.masks.region.bytes),
-      host_selection(lanes * sizeof(ops::SamplingConfig)),
+    : mtp(model.mtp.has_value()), max_width(w), calibrate(calibration && !mtp),
+      adaptive(adaptive_draft), layout(lanes, w, chunk, mtp), backing(layout.bytes),
+      work(layout.work.bind(storage())), host_in(sizeof(Ingress)), host_out(sizeof(Egress)),
+      host_drafts(lanes * w * sizeof(int)), host_ple(lanes * w * kNgramTokenBytes),
+      host_masks(layout.masks.region.bytes), host_selection(lanes * sizeof(ops::SamplingConfig)),
       prefill_positions((std::min(chunk, kDflashWindow) + 1) * sizeof(int)) {
-    if (!model.dflash) throw std::invalid_argument("Qwen4 DFlash requires the complete companion");
+    if (!mtp && !model.dflash)
+        throw std::invalid_argument("Qwen4 DFlash requires the complete companion");
     for (int width = 1; width <= w; ++width) {
         if (width != 1 && width != w && !adaptive) continue;
         LayoutBuilder bank;
         records[width - 1].emplace(layout.records.bind(storage()),
                                    plan_records(bank, width, lanes));
     }
-    if (w > 1) drafter.emplace(model, lanes, context, chunk, w, stream);
-    if (proposal_q && w > 1) host_q.emplace(layout.selector_q.region.bytes);
+    if (w > 1 && !mtp) drafter.emplace(model, lanes, context, chunk, w, stream);
+    if (proposal_q && w > 1 && !mtp) host_q.emplace(layout.selector_q.region.bytes);
     std::construct_at(static_cast<Ingress*>(host_in.data()));
     std::construct_at(static_cast<Egress*>(host_out.data()));
     std::uninitialized_value_construct_n(static_cast<ops::SamplingConfig*>(host_selection.data()),
@@ -103,6 +123,12 @@ std::size_t Forward::dflash_workspace_bytes() const {
 
 void Forward::enable_q4_draft_head() {
     if (spec_ && spec_->drafter) spec_->drafter->enable_q4_head();
+    if (spec_ && spec_->mtp && spec_->max_width > 1) {
+        const auto bytes        = ops::draft_head_q4_storage_bytes(model_.head);
+        spec_->mtp_head         = DeviceBuffer(bytes);
+        spec_->mtp_head_scratch = DeviceBuffer(ops::draft_head_q4_scratch_bytes());
+        ops::draft_head_q4_build(model_.head, {spec_->mtp_head.data(), bytes}, stream_);
+    }
 }
 
 void Forward::capture_tap(int layer, const Chunk& c) {
@@ -176,11 +202,20 @@ void Forward::enqueue_proposal(int w, int b) {
     auto verify          = s.layout.verify_ids.bind(s.storage()).slice(0, 0, w * b).view({w, b});
     if (k) {
         auto drafts = s.layout.draft_ids.bind(s.storage()).slice(0, 0, k * b).view({k, b});
-        auto ids =
-            s.layout.selector_ids.bind(s.storage()).slice(1, 0, k * b).view({S::Candidates, k, b});
-        auto q =
-            s.layout.selector_q.bind(s.storage()).slice(1, 0, k * b).view({S::Candidates, k, b});
-        s.drafter->propose(anchors, frontiers, valid, lanes, s.configs(), drafts, ids, q);
+        Tensor ids, q; // proposal support; one-hot (absent) for MTP drafts from the full head
+        if (s.records_proposal()) {
+            ids = s.layout.selector_ids.bind(s.storage())
+                      .slice(1, 0, k * b)
+                      .view({S::Candidates, k, b});
+            q   = s.layout.selector_q.bind(s.storage())
+                      .slice(1, 0, k * b)
+                      .view({S::Candidates, k, b});
+        }
+        if (s.mtp) {
+            enqueue_mtp_drafts(anchors, frontiers, drafts, ids, q);
+        } else {
+            s.drafter->propose(anchors, frontiers, valid, lanes, s.configs(), drafts, ids, q);
+        }
         ops::speculative_prepare_verify_ids(
             anchors, drafts, s.in(offsetof(S::Ingress, extents), {b}), verify, stream_);
         check_hip(hipMemcpyAsync(s.host_drafts.data(), verify.data, verify.bytes(),
@@ -203,6 +238,113 @@ void Forward::enqueue_proposal(int w, int b) {
     enqueue_layers(c, 0, kPleLayer, {}, nullptr, {}, state_.context_, 0, nullptr);
 }
 
+void Forward::enqueue_mtp_drafts(const Tensor& anchors, const Tensor& frontiers, Tensor& drafts,
+                                 Tensor& selector_ids, Tensor& selector_q) {
+    auto& s       = *spec_;
+    const auto& m = *model_.mtp;
+    const int k = drafts.ne[0], b = drafts.ne[1];
+    const auto& cache = *state_.qsa_;
+    const auto& layer = cache.provisional_layer(kMtpQsaLayer);
+    const auto region = [&](const TensorRegion& r) { return r.bind(s.storage()); };
+    auto slots        = Tensor(region(s.layout.mtp_slots).data, DType::I32, {b, k});
+    auto positions    = Tensor(region(s.layout.mtp_positions).data, DType::I32, {3 * b, k});
+    auto* lanes       = static_cast<ops::QsaAppendLane*>(s.layout.mtp_lanes.bind(s.storage()).data);
+    auto* results = static_cast<ops::QsaAppendResult*>(s.layout.mtp_results.bind(s.storage()).data);
+    auto step_ids = region(s.layout.mtp_step_ids).slice(0, 0, b);
+    const auto represented =
+        region(s.layout.mtp_represented_k).slice(2, 0, b).view({kQsaHeadDim, kQsaKvHeads, 1, b});
+    const auto carry = region(s.layout.mtp_carry);
+    // The verifying round's lane controls are already staged at this fixed address.
+    const auto* round =
+        static_cast<const ops::QsaAppendLane*>(layout_.append_lane.bind(storage()).data);
+    ops::qwen4_mtp_draft_panels(round, b, k, slots, positions, lanes, stream_);
+    const auto lane_slots = state_slots(b);
+    auto x                = layout_.input.bind(storage()).slice(1, 0, b);
+    auto out              = layout_.output.bind(storage()).slice(1, 0, b);
+    auto scale            = layout_.write_scale.bind(storage()).slice(1, 0, b);
+    auto logits           = layout_.logits.bind(storage()).slice(1, 0, b);
+    const int context     = state_.context_;
+    for (int step = 0; step < k; ++step) {
+        auto scope = work_.scope();
+        const ops::QsaAppendPanel panel{
+            .slots = Tensor(static_cast<std::int32_t*>(slots.data) + step * b, DType::I32, {1, b}),
+            .positions = Tensor(static_cast<std::int32_t*>(positions.data) + step * 3 * b,
+                                DType::I32, {1, 3, b}),
+            .lanes     = lanes + step * b,
+            .results   = results + step * b};
+        auto residual = carry.slice(2, (step % 2) * b, b);
+        if (step == 0) {
+            mtp_stem(anchors, model_.embedding, {}, state_.mtp_hidden_, &lane_slots, 1, 0,
+                     residual);
+        } else {
+            mtp_stem(step_ids, model_.embedding, {}, carry.slice(2, ((step - 1) % 2) * b, b),
+                     nullptr, 1, 0, residual);
+        }
+        ops::hyper_connection_read(residual, m.layer.mixer_connection, x, scale, work_, stream_);
+        auto q = allocate_qsa(work_, b, select_budget_);
+        ops::attn_input_proj(x, m.attention.query_key_gate_value, q.q, q.gate, q.k, q.v, stream_);
+        ops::bf16_projection(x, m.attention.index_key, q.index_k, stream_);
+        const auto kv_shape = {kQsaHeadDim, kQsaKvHeads, 1, b};
+        ops::qsa_prepare_append(panel, cache.pool(), stream_);
+        ops::qsa_state_append(q.k.view(kv_shape), q.v.view(kv_shape),
+                              q.index_k.view({kQsaIndexHeadDim, 1, b}), m.attention.key_norm,
+                              m.attention.index_key_norm, panel, layer, represented, stream_);
+        ops::bf16_projection(x, m.attention.index_query, q.index_q, stream_);
+        const auto ids    = q.selected_ids.view({ops::qsa_selected_capacity(select_budget_), 1, b});
+        const auto counts = q.selected_count.view({1, b});
+        {
+            auto select      = work_.scope();
+            const auto bytes = ops::qsa_index_select_workspace_bytes(1, b, context, select_budget_);
+            const auto scratch = bytes != 0 ? work_.alloc_bytes(bytes) : DeviceSpan{};
+            ops::qsa_index_select(
+                q.index_q.view({kQsaIndexHeadDim, ops::kQsaIndexQueryHeads, 1, b}),
+                m.attention.index_query_norm, panel, layer, select_budget_, context, ids, counts,
+                scratch, stream_);
+        }
+        {
+            auto attention     = work_.scope();
+            const auto scratch = work_.alloc_bytes(
+                ops::qsa_selected_attention_workspace_bytes(1, b, context, select_budget_));
+            const auto shape = {kQsaHeadDim, Geometry::qsa_query_heads, 1, b};
+            ops::qsa_selected_attention(q.q.view(shape), m.attention.query_norm, panel, layer,
+                                        select_budget_, context, ids, counts,
+                                        q.attention.view(shape), scratch, stream_);
+        }
+        ops::sigmoid_mul(q.gate, q.attention, stream_);
+        ops::linear(q.attention, m.attention.output, out, stream_);
+        ops::hyper_connection_inject_read(residual, out, m.layer.moe_connection, x, scale,
+                                          {hc_chain_.data(), hc_chain_.size()}, work_, stream_);
+        auto e = allocate_moe(work_, b);
+        ops::bf16_projection(x, m.layer.moe_control, e.control, stream_);
+        ops::moe_route(e.control, e.expert_ids, e.route_weights, e.shared_scale, {}, 1, stream_);
+        ops::moe_experts(x, e.expert_ids, e.route_weights, e.shared_scale, m.layer.experts,
+                         ops::MoeActivationProfile::A16, out, work_, stream_);
+        ops::hyper_connection_inject(residual, out, scale, residual, stream_);
+        // The MTP's own final read stands in for the trunk's before the shared head.
+        Tensor no_write;
+        ops::hyper_connection_read(residual, m.final_connection, x, no_write, work_, stream_);
+        if (s.mtp_head.data()) {
+            // The 4-bit head re-scores the leading rows exactly; the draft is drawn from them at
+            // the request's temperature and the proposal is recorded for acceptance.
+            constexpr float margin = 6.0F;
+            ops::draft_head_q4_sample(
+                x, model_.head, {s.mtp_head.data(), ops::draft_head_q4_storage_bytes(model_.head)},
+                kTokenDomain, margin, logits, step_ids, s.configs(), frontiers, step,
+                static_cast<std::int32_t*>(selector_ids.data) + step * Speculation::Candidates,
+                static_cast<float*>(selector_q.data) + step * Speculation::Candidates,
+                k * Speculation::Candidates,
+                {s.mtp_head_scratch.data(), ops::draft_head_q4_scratch_bytes()}, stream_);
+        } else {
+            ops::linear(x, model_.head, logits, stream_);
+            ops::argmax(logits, step_ids, kTokenDomain, stream_);
+        }
+        check_hip(hipMemcpy2DAsync(static_cast<std::int32_t*>(drafts.data) + step,
+                                   k * sizeof(std::int32_t), step_ids.data, sizeof(std::int32_t),
+                                   sizeof(std::int32_t), b, hipMemcpyDeviceToDevice, stream_),
+                  "capture Qwen4 MTP draft IDs");
+    }
+}
+
 void Forward::enqueue_verify(int w, int b, QsaAppendBatch& append,
                              const ops::QsaAppendPanel& panel) {
     using S     = Speculation;
@@ -217,6 +359,11 @@ void Forward::enqueue_verify(int w, int b, QsaAppendBatch& append,
                              hipMemcpyHostToDevice, stream_),
               "capture DFlash PLE rows");
     enqueue_layers(c, kPleLayer, kLayers, ple_rows, &append, panel, state_.context_, 0, nullptr);
+    if (s.mtp) {
+        const auto slots = state_slots(b);
+        mtp_history(c, s.layout.verify_ids.bind(s.storage()).slice(0, 0, t), model_.embedding,
+                    state_.mtp_hidden_, &slots, append);
+    }
     (void)head(c.residual, 0, t);
 }
 
@@ -237,17 +384,22 @@ void Forward::enqueue_selection(int w, int b) {
         auto target = s.layout.target.bind(s.storage()).slice(0, 0, t);
         ops::argmax(logits, target, kTokenDomain, s.configs(), w, stream_);
         auto anchors = s.layout.anchors.bind(s.storage()).slice(0, 0, b);
-        auto ids =
-            s.layout.selector_ids.bind(s.storage()).slice(1, 0, k * b).view({S::Candidates, k, b});
-        auto q =
-            s.layout.selector_q.bind(s.storage()).slice(1, 0, k * b).view({S::Candidates, k, b});
+        Tensor ids, q; // proposal support; one-hot (absent) for MTP drafts from the full head
+        if (s.records_proposal()) {
+            ids = s.layout.selector_ids.bind(s.storage())
+                      .slice(1, 0, k * b)
+                      .view({S::Candidates, k, b});
+            q   = s.layout.selector_q.bind(s.storage())
+                      .slice(1, 0, k * b)
+                      .view({S::Candidates, k, b});
+        }
         auto calibration = s.out(offsetof(S::Egress, calibration), DType::FP32, {S::Grid, k, b});
         ops::speculative_accept_greedy_drafts(
             target.view({w, b}), packed,
             s.layout.draft_ids.bind(s.storage()).slice(0, 0, k * b).view({k, b}),
             s.in(offsetof(S::Ingress, extents), {b}), lengths, anchors, tokens, counts, accepted,
-            kTokenDomain, s.configs(), s.work, stream_, &ids, &q,
-            s.calibrate ? &calibration : nullptr);
+            kTokenDomain, s.configs(), s.work, stream_, s.records_proposal() ? &ids : nullptr,
+            s.records_proposal() ? &q : nullptr, s.calibrate ? &calibration : nullptr);
         if (s.host_q) {
             check_hip(
                 hipMemcpyAsync(s.host_q->data(), q.data, q.bytes(), hipMemcpyDeviceToHost, stream_),
@@ -618,6 +770,9 @@ void Forward::resolve_speculation(std::span<const std::uint32_t> counts, bool se
             const auto logits = layout_.logits.bind(storage()).slice(1, i * w + count - 1, 1);
             HIP_CHECK(hipMemcpyAsync(state_.tail_logits_.slice(1, lane, 1).data, logits.data,
                                      logits.bytes(), hipMemcpyDeviceToDevice, stream_));
+            if (s.mtp)
+                retain_mtp_hidden(layout_.residual.bind(storage()).slice(2, i * w + count - 1, 1),
+                                  lane);
             if (s.drafter) {
                 const auto src = s.feature_panel(w * b).slice(1, i * w, count);
                 const auto dst = s.layout.saved_taps.bind(s.storage()).slice(2, lane, 1);

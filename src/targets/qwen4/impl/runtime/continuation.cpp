@@ -13,6 +13,8 @@ namespace {
 constexpr std::size_t kTapBytes = kDflashFeatures * sizeof(std::uint16_t);
 constexpr std::size_t kRingBytes =
     kDflashLayers * 2 * kDflashHeadDim * kDflashWindow * kDflashKvHeads * sizeof(std::uint16_t);
+constexpr std::size_t kMtpHiddenBytes =
+    kHidden * ops::kHyperConnectionStreams * sizeof(std::uint16_t);
 } // namespace
 
 std::uint64_t next_continuation_binding() noexcept {
@@ -21,12 +23,13 @@ std::uint64_t next_continuation_binding() noexcept {
 }
 
 ContinuationLayout::ContinuationLayout(std::size_t conv_bytes, std::size_t recurrence_bytes,
-                                       bool ring_active)
+                                       bool ring_active, bool mtp_active)
     : recurrence(conv_bytes), ple(recurrence + recurrence_bytes),
       logits(ple + ops::kPleHistory * kPleChannels * sizeof(std::uint16_t)),
       ring(logits + kVocabRows * sizeof(std::uint16_t)),
       taps(ring + (ring_active ? kRingBytes : 0)),
-      bytes(taps + (ring_active ? kDflashWidth * kTapBytes : 0)) {}
+      mtp_hidden(taps + (ring_active ? kDflashWidth * kTapBytes : 0)),
+      bytes(mtp_hidden + (mtp_active ? kMtpHiddenBytes : 0)), mtp(mtp_active) {}
 
 bool Program::continuation_ready(int lane) const {
     const auto& slot = state_.members_.at(state_.lane_index(lane));
@@ -94,7 +97,11 @@ void Program::pack_continuation(int lane, std::span<std::byte> dst, hipMemcpyKin
     const auto logits = state_.tail_logits_.slice(1, lane, 1);
     HIP_CHECK(hipMemcpyAsync(base + l.ple, ple.data, ple.bytes(), kind, stream));
     HIP_CHECK(hipMemcpyAsync(base + l.logits, logits.data, logits.bytes(), kind, stream));
-    if (draft_ceiling_) {
+    if (l.mtp) {
+        const auto hidden = state_.mtp_hidden_.slice(2, lane, 1);
+        HIP_CHECK(hipMemcpyAsync(base + l.mtp_hidden, hidden.data, hidden.bytes(), kind, stream));
+    }
+    if (draft_ceiling_ && forward_.spec_->drafter) {
         const auto& s = *forward_.spec_;
         s.drafter->ring_.pack_lane(lane, base + l.ring, kind, stream);
         if (header.draft_pending) {
@@ -116,7 +123,11 @@ void Program::unpack_continuation(int lane, const ContinuationHeader& header,
     const auto logits     = state_.tail_logits_.slice(1, lane, 1);
     HIP_CHECK(hipMemcpyAsync(ple.data, base + l.ple, ple.bytes(), kind, stream));
     HIP_CHECK(hipMemcpyAsync(logits.data, base + l.logits, logits.bytes(), kind, stream));
-    if (draft_ceiling_) {
+    if (l.mtp) {
+        const auto hidden = state_.mtp_hidden_.slice(2, lane, 1);
+        HIP_CHECK(hipMemcpyAsync(hidden.data, base + l.mtp_hidden, hidden.bytes(), kind, stream));
+    }
+    if (draft_ceiling_ && forward_.spec_->drafter) {
         auto& s = *forward_.spec_;
         s.drafter->ring_.unpack_lane(base + l.ring, lane, kind, stream);
         if (header.draft_pending) {
@@ -241,7 +252,12 @@ void Program::fork_resident(int to, int from, int reserve_tokens, std::span<cons
         const auto logits = state_.tail_logits_.slice(1, from, 1);
         HIP_CHECK(hipMemcpyAsync(state_.tail_logits_.slice(1, to, 1).data, logits.data,
                                  logits.bytes(), hipMemcpyDeviceToDevice, stream));
-        if (draft_ceiling_) {
+        if (continuation_.mtp) {
+            const auto hidden = state_.mtp_hidden_.slice(2, from, 1);
+            HIP_CHECK(hipMemcpyAsync(state_.mtp_hidden_.slice(2, to, 1).data, hidden.data,
+                                     hidden.bytes(), hipMemcpyDeviceToDevice, stream));
+        }
+        if (draft_ceiling_ && forward_.spec_->drafter) {
             auto& s = *forward_.spec_;
             s.drafter->ring_.copy_lane_from(s.drafter->ring_, from, to, stream);
             if (header.draft_pending) {

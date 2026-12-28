@@ -45,14 +45,16 @@ bool same_workspace(const QsaAppendWorkspace& a, const QsaAppendWorkspace& b) {
 
 QsaCacheLayout plan_qsa_cache(LayoutBuilder& builder, KvCacheFormat codec,
                               std::uint32_t max_context, std::uint32_t physical_pages,
-                              int table_rows) {
+                              int table_rows, int layers) {
     check_context(max_context);
+    if (layers < kQsaLayers || layers > kMaxQsaPoolLayers)
+        throw std::invalid_argument("QSA pool layer count is outside the target geometry");
     const Fp8KInt4VPagedKVSpec core{
         .format                = codec,
         .page_group_count      = physical_pages,
         .logical_page_capacity = pages_for_tokens(max_context),
         .table_rows            = table_rows,
-        .layer_count           = kQsaLayers,
+        .layer_count           = layers,
         .head_dim              = ops::kQsaHeadDim,
         .num_kv_heads          = ops::kQsaKvHeads,
         .value_group           = 16,
@@ -69,12 +71,13 @@ QsaCacheLayout plan_qsa_cache(LayoutBuilder& builder, KvCacheFormat codec,
 QsaCache::QsaCache(DeviceSpan backing, const QsaCacheLayout& layout, hipStream_t stream)
     : pool_(backing, layout.storage), max_context_(layout.max_context), stream_(stream) {
     check_context(max_context_);
-    if (stream_ == nullptr || layout.core.layer_count != kQsaLayers ||
+    const int layers = layout.core.layer_count;
+    if (stream_ == nullptr || layers < kQsaLayers || layers > kMaxQsaPoolLayers ||
         pages_for_tokens(max_context_) != pool_.logical_page_capacity())
         throw std::invalid_argument(
             "QSA cache requires the target geometry and an explicit stream");
-    layers_.reserve(kQsaLayers);
-    for (int l = 0; l < kQsaLayers; ++l)
+    layers_.reserve(static_cast<std::size_t>(layers));
+    for (int l = 0; l < layers; ++l)
         layers_.push_back(ops::bind_qsa_paged_layer(pool_, layout.core, l));
     check_hip(hipEventCreateWithFlags(&results_done_, hipEventDisableTiming | hipEventBlockingSync),
               "create QSA result fence");
@@ -291,7 +294,8 @@ void QsaAppendBatch::upload_ingress() {
 void QsaAppendBatch::append_layer(int layer, const Tensor& k, const Tensor& v,
                                   const Tensor& index_k, const Tensor& k_norm,
                                   const Tensor& index_k_norm) {
-    if (closed_ || failed_ || layer < 0 || layer >= kQsaLayers || (ready_ & (1U << layer)) != 0)
+    if (closed_ || failed_ || layer < 0 || layer >= cache_.layer_count() ||
+        (ready_ & (1U << layer)) != 0)
         throw std::logic_error("QSA append requires a new layer in an open round");
     check_capture();
     check_mappings();
@@ -311,7 +315,7 @@ void QsaAppendBatch::append_layer(int layer, const Tensor& k, const Tensor& v,
 }
 
 QsaPendingLayerRead QsaAppendBatch::pending_read(int layer, std::size_t row) const {
-    if (closed_ || failed_ || copying_ || layer < 0 || layer >= kQsaLayers ||
+    if (closed_ || failed_ || copying_ || layer < 0 || layer >= cache_.layer_count() ||
         (ready_ & (1U << layer)) == 0 || row >= rows_ || !mapping_matches(members_[row]))
         throw std::logic_error("QSA pending layer is unavailable");
     check_capture();
@@ -352,7 +356,7 @@ QsaAppendGraph::QsaAppendGraph(QsaCache& cache, std::span<const QsaAppendRequest
             throw std::logic_error("QSA graph capture did not start");
         body(batch);
         batch.check_capture();
-        if (batch.failed_ || batch.ready_ != QsaAppendBatch::kAllLayers)
+        if (batch.failed_ || batch.ready_ != batch.all_layers())
             throw std::logic_error("QSA graph did not capture a complete append round");
         ops::qsa_complete_append(work.panel, stream);
     } catch (...) {
@@ -399,12 +403,12 @@ void QsaAppendBatch::submit(QsaAppendGraph& graph) {
     failed_  = true;
     check_hip(hipGraphLaunch(graph.executable_, stream_), "launch QSA graph");
     submitted_ = true;
-    ready_     = kAllLayers;
+    ready_     = all_layers();
     failed_    = false;
 }
 
 void QsaAppendBatch::enqueue_results() {
-    if (closed_ || failed_ || capturing_ || copying_ || ready_ != kAllLayers)
+    if (closed_ || failed_ || capturing_ || copying_ || ready_ != all_layers())
         throw std::logic_error("QSA result copy requires a complete submitted append");
     require_uncaptured(stream_);
     check_mappings();

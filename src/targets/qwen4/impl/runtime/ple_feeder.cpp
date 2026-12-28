@@ -17,7 +17,7 @@ std::size_t staging_bytes(std::int32_t max_tokens) {
 
 std::size_t lane_count(std::int32_t lanes) {
     if (lanes < 1 || lanes > kMaxLanes) {
-        throw std::invalid_argument("PleRowFeeder: lanes must be in [1,12]");
+        throw std::invalid_argument("PleRowFeeder: lanes must be in [1,16]");
     }
     return static_cast<std::size_t>(lanes);
 }

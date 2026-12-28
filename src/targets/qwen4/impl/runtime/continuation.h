@@ -24,8 +24,10 @@ static_assert(sizeof(ContinuationHeader) <= ContinuationHeader::kStorageBytes);
 [[nodiscard]] std::uint64_t next_continuation_binding() noexcept;
 
 struct ContinuationLayout {
-    std::size_t recurrence = 0, ple = 0, logits = 0, ring = 0, taps = 0, bytes = 0;
-    ContinuationLayout(std::size_t conv_bytes, std::size_t recurrence_bytes, bool ring_active);
+    std::size_t recurrence = 0, ple = 0, logits = 0, ring = 0, taps = 0, mtp_hidden = 0, bytes = 0;
+    bool mtp = false; // the image ends with the lane's committed MTP hidden state
+    ContinuationLayout(std::size_t conv_bytes, std::size_t recurrence_bytes, bool ring_active,
+                       bool mtp_active = false);
 };
 
 } // namespace ninfer::targets::qwen4

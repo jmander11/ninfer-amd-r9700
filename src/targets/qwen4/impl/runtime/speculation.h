@@ -33,11 +33,14 @@ struct Forward::Speculation {
     };
 
     struct Layout {
-        Layout(int lanes, int width, int chunk);
+        Layout(int lanes, int width, int chunk, bool mtp);
         LayoutRegion in, out, work, records;
         TensorRegion taps, saved_taps, context_taps, prefill_positions, prefill_count;
         TensorRegion verify_ids, target, draft_ids, selector_ids, selector_q, lengths, anchors,
             masks;
+        // MTP draft chain: per-step single-column append panels and the carried residual.
+        TensorRegion mtp_slots, mtp_positions, mtp_step_ids, mtp_represented_k, mtp_carry;
+        LayoutRegion mtp_lanes, mtp_results;
         std::size_t bytes;
     };
 
@@ -49,6 +52,7 @@ struct Forward::Speculation {
 
     Speculation(const ModelView&, int lanes, int context, int chunk, int width, hipStream_t,
                 bool proposal_q, bool calibrate, bool adaptive);
+    const bool mtp; // the checkpoint's MTP layer drafts; no DFlash drafter
     ~Speculation();
 
     [[nodiscard]] DeviceSpan storage() const { return {backing.data(), backing.size()}; }
@@ -80,6 +84,11 @@ struct Forward::Speculation {
     Layout layout;
     DeviceBuffer backing;
     std::optional<Dflash> drafter;
+    DeviceBuffer mtp_head, mtp_head_scratch; // optional 4-bit copy of the head for MTP drafts
+
+    // DFlash always records its proposal; MTP only when it draws from the 4-bit head.
+    [[nodiscard]] bool records_proposal() const { return !mtp || mtp_head.data() != nullptr; }
+
     WorkspaceArena work;
     // Exact-width views alias one allocation: only the pending physical arm owns it.
     std::array<std::optional<GdnReplayRecords>, kDflashWidth> records;

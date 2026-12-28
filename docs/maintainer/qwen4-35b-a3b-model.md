@@ -30,7 +30,7 @@ Qwen4 uses a distinct exact template digest with native turns, segmented literal
 FunctionTags tool framing, not an alias of the 27B template. Omitted thinking effort renders
 native `high`; public `low` and `xhigh` are the only explicit on-efforts. The executor owns
 stops, recovery budgets, preview and publication; the family owns the continuation that makes
-recovery or suffix execution legal. No Vision, MTP, or public checkpoint ladder/capture.
+recovery or suffix execution legal. No Vision or public checkpoint ladder/capture.
 
 ## Text forward
 
@@ -149,3 +149,34 @@ request. Persisted QSA images include both growing core KV and index sidecars; s
 continuation state captures GDN, PLE, logits, and optional DFlash ring/taps. No arbitrary
 longest-common-prefix checkpoint or page-boundary reuse is licensed. See
 [continuation images](paged-kv-cache.md#qwen4-continuation-images).
+
+## MTP draft layer
+
+`--spec mtp` drafts with the checkpoint's MTP head: one QSA attention layer with its own block
+index, its own 256 routed experts and its own final hyper-connection mixer, in front of the shared
+output head. Its input for position `i` is
+
+    x[s] = hidden_projection(rmsnorm(h_i[s]) * (1 + w_h[s])) + embedding_projection(rmsnorm(e_{i+1}) * (1 + w_e))
+
+for each of the four streams `s`, where `h_i` is the trunk's residual after the last layer and
+before the trunk's final mixer, and `e_{i+1}` the embedding of the next token. The output
+predicts token `i+2`. Later draft steps feed the layer's own four-stream output and the embedding
+of the previous draft.
+
+The layer attends over the whole context, so its keys, values and index keys are state. They live
+in the QSA page pool as an eleventh layer: every append batch (prefill chunks, decode,
+verification) ends with a history pass that runs the stem and the key/value projections only.
+The entry made from `h_{i-1}` and token `i` is stored at slot `i`; slot 0 pairs the first token
+with a zero hidden state. Each lane keeps the last committed residual column for the next round.
+
+A round runs K draft steps in the proposal graph. Each step appends one provisional column past
+the lane's frontier; verification then rewrites those slots from the trunk's real hidden states,
+so nothing of a rejected draft survives. The round order is the DFlash one: propose, verify,
+accept, commit.
+
+From the full head a draft is the argmax, and acceptance treats it as a one-hot proposal. With
+`--draft-head q4` the head re-scores its leading rows exactly and hands back the 16 largest: a
+request that samples with top-k/top-p draws each draft from their softmax at its temperature and
+records that distribution, and acceptance uses it as the proposal (`min(1, p/q)`, residual on
+rejection). Either way the target distribution is unchanged. P-less requests keep the argmax: measured, a sampled draft accepts
+no more under the p-less law.

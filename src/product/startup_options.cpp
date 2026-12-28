@@ -122,7 +122,21 @@ void resolve_startup_options(EngineOptions& options, const StartupFlags& flags,
             spec.backend =
                 companion_present ? SpeculativeBackend::DFlash : SpeculativeBackend::None;
         }
-        if (spec.backend == SpeculativeBackend::DFlash) {
+        if (spec.backend == SpeculativeBackend::Mtp) {
+            // Greedy one-hot drafts from the checkpoint's MTP layer; fixed K only.
+            if (!flags.draft_tokens_explicit) { spec.draft_tokens = 3; }
+            if (spec.draft_tokens == 0 || spec.draft_tokens > kMaximumMtpDraftTokens ||
+                spec.adaptive_draft || flags.proposal_head_explicit ||
+                !options.qwen4.speculation_log.empty()) {
+                throw std::invalid_argument(
+                    "Qwen4 --spec mtp takes fixed --draft-tokens in [1,5] and no DFlash options");
+            }
+            if (spec.dflash_p_less_draft_temperature) {
+                throw std::invalid_argument(
+                    "--dflash-p-less-draft-temperature requires --spec dflash: Qwen4 MTP drafts "
+                    "for p-less requests are greedy");
+            }
+        } else if (spec.backend == SpeculativeBackend::DFlash) {
             if (!companion_present) {
                 throw std::invalid_argument(
                     "Qwen4 --spec dflash requires an artifact with a DFlash2 companion");
@@ -139,8 +153,7 @@ void resolve_startup_options(EngineOptions& options, const StartupFlags& flags,
         } else if (spec.backend != SpeculativeBackend::None || flags.draft_tokens_explicit ||
                    flags.adaptive_draft_explicit || flags.proposal_head_explicit ||
                    spec.dflash_p_less_draft_temperature || !options.qwen4.speculation_log.empty()) {
-            throw std::invalid_argument(
-                "Qwen4 draft options require DFlash2; MTP is not supported");
+            throw std::invalid_argument("Qwen4 draft options require --spec dflash or --spec mtp");
         }
         options.mixed_forward = options.mixed_forward.value_or(0);
     } else {

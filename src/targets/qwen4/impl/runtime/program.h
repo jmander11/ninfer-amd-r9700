@@ -25,6 +25,11 @@ struct ProgramOptions {
     std::uint64_t ngram_ram_bytes = 0;
     bool sampler_enabled          = true;
     std::optional<int> draft_tokens; // null: ordinary; zero: transactional DFlash K0
+    // The checkpoint's MTP layer drafts instead of DFlash2 and adds one layer to the QSA pool.
+    bool mtp = false;
+
+    [[nodiscard]] int qsa_layers() const { return mtp ? kMaxQsaPoolLayers : kQsaLayers; }
+
     bool adaptive_draft       = false;
     bool measure_round_device = false; // private timing without a proposal-q readback
     std::optional<float> draft_temperature;

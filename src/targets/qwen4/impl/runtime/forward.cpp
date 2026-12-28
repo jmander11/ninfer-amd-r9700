@@ -56,6 +56,78 @@ Forward::Forward(const ModelView& model, const ResidentExperts& experts, State& 
         model_.layers.at(static_cast<std::size_t>(layer)).experts.expert_table =
             experts.layer_table(layer);
     }
+    if (model_.mtp) {
+        // The MTP experts are dense device weights: their address table never changes.
+        auto& m           = *model_.mtp;
+        const auto base   = reinterpret_cast<std::uintptr_t>(m.expert_records.data);
+        const auto record = m.expert_records.bytes / kMoeExperts;
+        if (base % 256 != 0 || record % 256 != 0 || m.expert_records.bytes % kMoeExperts != 0)
+            throw std::logic_error("Qwen4 MTP expert records are not 256-byte aligned");
+        std::array<std::uint64_t, kMoeExperts> table{};
+        for (std::size_t i = 0; i < table.size(); ++i) table[i] = base + i * record;
+        mtp_expert_table_ = std::make_unique<DeviceBuffer>(sizeof(table));
+        check_hip(hipMemcpy(mtp_expert_table_->data(), table.data(), sizeof(table),
+                            hipMemcpyHostToDevice),
+                  "upload Qwen4 MTP expert table");
+        m.layer.experts.expert_table = Tensor(mtp_expert_table_->data(), DType::I64, {kMoeExperts});
+    }
+}
+
+void Forward::mtp_stem(const Tensor& ids, const Weight& table, const Tensor& residual,
+                       const Tensor& lead, const Tensor* lead_slots, int width, int first,
+                       Tensor& out) {
+    const auto& m = *model_.mtp;
+    const int t   = out.ne[2];
+    auto scope    = work_.scope();
+    auto s        = allocate_mtp_stem(work_, t);
+    ops::embedding(ids, table, s.embedding, stream_);
+    ops::qwen4_mtp_embedding_norm(s.embedding, m.embedding_norm, kRmsEpsilon, s.normed_embedding,
+                                  stream_);
+    ops::linear(s.normed_embedding, m.embedding_projection, s.projected_embedding, stream_);
+    ops::qwen4_mtp_hidden_norm(residual, lead, lead_slots, m.hidden_norm, width, first, kRmsEpsilon,
+                               s.normed_hidden, stream_);
+    // One projection for all four streams.
+    auto streams = out.view({kHidden, ops::kHyperConnectionStreams * t});
+    ops::linear(s.normed_hidden.view({kHidden, ops::kHyperConnectionStreams * t}),
+                m.hidden_projection, streams, stream_);
+    ops::qwen4_mtp_stem_add(out, s.projected_embedding, out, stream_);
+}
+
+void Forward::mtp_history(const Chunk& c, const Tensor& ids, const Weight& table,
+                          const Tensor& lead, const Tensor* lead_slots, QsaAppendBatch& append) {
+    const auto& m = *model_.mtp;
+    const int t   = c.tokens();
+    auto k        = layout_.mtp_k.bind(storage()).slice(1, 0, t);
+    auto v        = layout_.mtp_v.bind(storage()).slice(1, 0, t);
+    auto index_k  = layout_.mtp_index_k.bind(storage()).slice(1, 0, t);
+    // Only K, V and the index key are stored: no attention readout, MoE or head.
+    const int group = t <= kMtpHistoryColumns ? t : kMtpHistoryColumns;
+    for (int first = 0; first < t; first += group) {
+        const int n = std::min(group, t - first);
+        auto scope  = work_.scope();
+        auto s      = allocate_mtp_history(work_, n);
+        mtp_stem(ids.slice(0, first, n), table, c.residual, lead, lead_slots, c.width, first,
+                 s.residual);
+        ops::hyper_connection_read(s.residual, m.layer.mixer_connection, s.input, s.write_scale,
+                                   work_, stream_);
+        auto k_part = k.slice(1, first, n), v_part = v.slice(1, first, n);
+        auto index = index_k.slice(1, first, n);
+        ops::attn_input_proj(s.input, m.attention.query_key_gate_value, s.q, s.gate, k_part, v_part,
+                             stream_);
+        ops::bf16_projection(s.input, m.attention.index_key, index, stream_);
+    }
+    const auto kv_shape = {kQsaHeadDim, kQsaKvHeads, c.width, c.rows};
+    append.append_layer(kMtpQsaLayer, k.view(kv_shape), v.view(kv_shape),
+                        index_k.view({kQsaIndexHeadDim, c.width, c.rows}), m.attention.key_norm,
+                        m.attention.index_key_norm);
+    mark("MTP history");
+}
+
+void Forward::retain_mtp_hidden(const Tensor& residual_column, int lane) {
+    const auto dst = state_.mtp_hidden_.slice(2, lane, 1);
+    check_hip(hipMemcpyAsync(dst.data, residual_column.data, dst.bytes(), hipMemcpyDeviceToDevice,
+                             stream_),
+              "retain Qwen4 MTP hidden");
 }
 
 Forward::~Forward() noexcept { drain_or_abort(stream_); }
@@ -203,6 +275,11 @@ void Forward::run_chunk(int lane, std::span<const std::int32_t> tokens, const Pr
         uploads_.upload(feeder_, 0, ple_rows, stream_);
         static_cast<void>(feeder_.begin_part_forward(0));
         enqueue_layers(c, kPleLayer, kLayers, ple_rows, &append, panel, max_visible, first, trace);
+        if (model_.mtp) {
+            mtp_history(c, staged.slots, staged.table, state_.mtp_hidden_.slice(2, lane, 1),
+                        nullptr, append);
+            retain_mtp_hidden(c.residual.slice(2, t - 1, 1), lane);
+        }
         append.enqueue_results();
         if (!targets.empty()) {
             score_chunk(c.residual, targets, logprobs, first, trace, argmax);
@@ -244,6 +321,10 @@ void Forward::enqueue_decode(int rows, QsaAppendBatch& append, const ops::QsaApp
     mark("embedding+broadcast");
     const auto ple_rows = layout_.ple_rows.bind(storage()).slice(2, 0, rows);
     enqueue_layers(c, 0, kLayers, ple_rows, &append, panel, state_.context_, 0, nullptr);
+    if (model_.mtp) {
+        const auto slots = state_slots(rows);
+        mtp_history(c, ids, model_.embedding, state_.mtp_hidden_, &slots, append);
+    }
     static_cast<void>(head(c.residual, 0, rows));
 }
 
@@ -361,6 +442,8 @@ DecodeResult Forward::decode(std::span<const DecodeRow> rows, DecodeExecution ex
             check_hip(
                 hipMemcpyAsync(dst.data, src.data, src.bytes(), hipMemcpyDeviceToDevice, stream_),
                 "retain decode tail");
+            if (model_.mtp)
+                retain_mtp_hidden(layout_.residual.bind(storage()).slice(2, i, 1), lanes[i]);
         }
         mark("tail copy");
         append->enqueue_results();

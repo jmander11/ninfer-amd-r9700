@@ -57,7 +57,7 @@ int qsa_prefill_envelope(int visible, int context, ops::QsaSelectBudget budget) 
                                  kQsaPrefillEnvelopeStep);
 }
 
-StateLayout plan_state(int lanes, int ple_slots) {
+StateLayout plan_state(int lanes, int ple_slots, bool mtp) {
     if (lanes < 1 || lanes > kMaxLanes) throw std::invalid_argument("Qwen4: invalid lane count");
     LayoutBuilder l;
     StateLayout out;
@@ -71,19 +71,23 @@ StateLayout plan_state(int lanes, int ple_slots) {
     out.ple_history = l.add_tensor(DType::BF16, {ops::kPleHistory, kPleChannels, lanes * ple_slots},
                                    256, "PLE history");
     out.tail_logits = l.add_tensor(DType::BF16, {kVocabRows, lanes}, 256, "retained tail logits");
-    out.bytes       = l.finish(256);
+    if (mtp)
+        out.mtp_hidden = l.add_tensor(DType::BF16, {kHidden, ops::kHyperConnectionStreams, lanes},
+                                      256, "committed MTP hidden");
+    out.bytes = l.finish(256);
     return out;
 }
 
-std::size_t qsa_pool_bytes(int context, KvCacheFormat codec, int lanes, std::uint32_t pages) {
+std::size_t qsa_pool_bytes(int context, KvCacheFormat codec, int lanes, std::uint32_t pages,
+                           int layers) {
     LayoutBuilder layout;
-    static_cast<void>(plan_qsa_cache(layout, codec, context, pages, lanes));
+    static_cast<void>(plan_qsa_cache(layout, codec, context, pages, lanes, layers));
     return layout.finish(256);
 }
 
 ForwardLayout plan_forward(int max_chunk, ops::MoeActivationProfile profile, int qsa_context,
-                           ops::QsaSelectBudget budget, int lanes, int verify_width,
-                           bool dense_a8) {
+                           ops::QsaSelectBudget budget, int lanes, int verify_width, bool dense_a8,
+                           bool mtp) {
     if (max_chunk < 1 || max_chunk > kMaxPrefillChunk) {
         throw std::invalid_argument("Qwen4 prefill: chunk outside [1, 16384]");
     }
@@ -150,6 +154,27 @@ ForwardLayout plan_forward(int max_chunk, ops::MoeActivationProfile profile, int
         static_cast<void>(work.alloc_bytes(ops::moe_experts_workspace_capacity_bytes(
             kMoe, 1, verify_tokens, ops::MoeActivationProfile::A16)));
     }
+    if (mtp) {
+        // History groups, then one draft step over the compact rows.
+        const int group = std::min(t, std::max(kMtpHistoryColumns, verify_tokens));
+        auto scope      = work.scope();
+        static_cast<void>(allocate_mtp_stem(work, group));
+        static_cast<void>(allocate_mtp_history(work, group));
+        static_cast<void>(
+            work.alloc_bytes(ops::hyper_connection_read_workspace_bytes(kHyperConnection, group)));
+    }
+    if (mtp) {
+        auto scope = work.scope();
+        static_cast<void>(allocate_mtp_stem(work, lanes));
+        static_cast<void>(allocate_qsa(work, lanes, budget));
+        static_cast<void>(allocate_moe(work, lanes));
+        static_cast<void>(work.alloc_bytes(
+            std::max({ops::hyper_connection_read_workspace_bytes(kHyperConnection, lanes),
+                      ops::qsa_index_select_workspace_bytes(1, lanes, qsa_context, budget),
+                      ops::qsa_selected_attention_workspace_bytes(1, lanes, qsa_context, budget),
+                      ops::moe_experts_workspace_capacity_bytes(kMoe, 1, lanes,
+                                                                ops::MoeActivationProfile::A16)})));
+    }
     LayoutBuilder l;
     const auto buf = [&](DType type, std::initializer_list<std::int32_t> dims, const char* label) {
         return l.add_tensor(type, dims, 256, label);
@@ -176,7 +201,12 @@ ForwardLayout plan_forward(int max_chunk, ops::MoeActivationProfile profile, int
     out.qsa_slots         = buf(DType::I32, {t}, "QSA slots");
     out.qsa_positions     = buf(DType::I32, {t, 3}, "QSA positions");
     out.represented_k     = buf(DType::BF16, {kQsaHeadDim, kQsaKvHeads, t}, "represented QSA K");
-    out.bytes             = l.finish(256);
+    if (mtp) {
+        out.mtp_k       = buf(DType::BF16, {kQsaKvDim, t}, "MTP key panel");
+        out.mtp_v       = buf(DType::BF16, {kQsaKvDim, t}, "MTP value panel");
+        out.mtp_index_k = buf(DType::BF16, {kQsaIndexHeadDim, t}, "MTP index key panel");
+    }
+    out.bytes = l.finish(256);
     return out;
 }
 

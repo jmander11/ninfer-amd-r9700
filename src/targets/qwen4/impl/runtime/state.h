@@ -20,7 +20,7 @@ private:
     friend class Program;
     friend class Forward;
     friend class ProgramParityAccess;
-    void attach_pool(KvCacheFormat codec, std::uint32_t pages);
+    void attach_pool(KvCacheFormat codec, std::uint32_t pages, int layers = kQsaLayers);
     void detach_pool();
     void open(int lane, int reserve_tokens, bool reset_state = true,
               std::uint32_t minimum_pages = 0);
@@ -35,7 +35,7 @@ private:
     const hipStream_t stream_;
     DeviceBuffer backing_;
     LinearAttentionStatePool gdn_;
-    Tensor ple_history_, tail_logits_;
+    Tensor ple_history_, tail_logits_, mtp_hidden_;
     DeviceBuffer qsa_backing_;
     std::optional<QsaCache> qsa_;
 

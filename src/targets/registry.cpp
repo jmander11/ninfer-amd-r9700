@@ -252,7 +252,8 @@ ConstructedTarget construct_target(const EngineOptions& options, DeviceContext& 
     using qwen4_35b_a3b::Instance;
     auto progress     = artifact_progress(options.load_progress);
     const bool dflash = options.speculative.backend == SpeculativeBackend::DFlash;
-    auto loaded       = std::make_unique<Instance::Loaded>(reader, device, &progress, dflash);
+    const bool mtp    = options.speculative.backend == SpeculativeBackend::Mtp;
+    auto loaded       = std::make_unique<Instance::Loaded>(reader, device, &progress, dflash, mtp);
     if (dflash && !loaded->model.view().dflash) {
         throw std::invalid_argument("Qwen4 --spec dflash requires a complete DFlash2 companion");
     }

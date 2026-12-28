@@ -28,7 +28,7 @@ struct QsaCacheLayout {
 
 [[nodiscard]] QsaCacheLayout plan_qsa_cache(LayoutBuilder& builder, KvCacheFormat codec,
                                             std::uint32_t max_context, std::uint32_t physical_pages,
-                                            int table_rows);
+                                            int table_rows, int layers = kQsaLayers);
 
 class QsaCache;
 class QsaAppendBatch;
@@ -155,6 +155,16 @@ public:
 
     [[nodiscard]] QsaLayerRead published_read(const QsaLane& lane, int layer) const;
 
+    [[nodiscard]] int layer_count() const noexcept { return static_cast<int>(layers_.size()); }
+
+    // For provisional single-layer writes past the frontier of an open round's lanes (the MTP
+    // draft chain). The verifying round rewrites every slot it can publish.
+    [[nodiscard]] const ops::QsaPagedLayer& provisional_layer(int layer) const {
+        return layers_.at(static_cast<std::size_t>(layer));
+    }
+
+    [[nodiscard]] const PagedKVPool& pool() const noexcept { return pool_; }
+
 private:
     friend class Program;
     friend class QsaLane;
@@ -182,8 +192,8 @@ struct QsaAppendWorkspace {
     Tensor represented_k;
 };
 
-// Fixed-B, fixed-W append round. Opens one provisional append per lane, covering all ten
-// layers; the prepared row controls are populated only from checked allocation owners.
+// Fixed-B, fixed-W append round. Opens one provisional append per lane, covering all of the
+// pool's layers; the prepared row controls are populated only from checked allocation owners.
 // Open the round before writing slots and positions so their addresses are validated first.
 class QsaAppendBatch {
 public:
@@ -218,7 +228,8 @@ public:
 
 private:
     friend class QsaAppendGraph;
-    static constexpr unsigned kAllLayers = (1U << kQsaLayers) - 1U;
+
+    [[nodiscard]] unsigned all_layers() const noexcept { return (1U << cache_.layer_count()) - 1U; }
 
     struct Member {
         QsaLane* lane         = nullptr;

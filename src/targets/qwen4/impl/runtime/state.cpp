@@ -11,14 +11,17 @@ State::State(int context, int lanes, hipStream_t stream, const StateLayout& layo
     : context_(context), lanes_(lanes), stream_(stream), backing_(layout.bytes),
       gdn_({backing_.data(), backing_.size()}, layout.gdn),
       ple_history_(layout.ple_history.bind({backing_.data(), backing_.size()})),
-      tail_logits_(layout.tail_logits.bind({backing_.data(), backing_.size()})) {}
+      tail_logits_(layout.tail_logits.bind({backing_.data(), backing_.size()})),
+      mtp_hidden_(layout.mtp_hidden.region.bytes
+                      ? layout.mtp_hidden.bind({backing_.data(), backing_.size()})
+                      : Tensor()) {}
 
 State::~State() noexcept { drain_or_abort(stream_); }
 
-void State::attach_pool(KvCacheFormat codec, std::uint32_t pages) {
+void State::attach_pool(KvCacheFormat codec, std::uint32_t pages, int layers) {
     if (qsa_) throw std::logic_error("Qwen4 QSA pool already attached");
     LayoutBuilder layout;
-    const auto qsa   = plan_qsa_cache(layout, codec, context_, pages, lanes_);
+    const auto qsa   = plan_qsa_cache(layout, codec, context_, pages, lanes_, layers);
     const auto bytes = layout.finish(256);
     void* storage    = nullptr;
     check_hip(hipMalloc(&storage, bytes), "allocate Qwen4 QSA sizing pool");
@@ -51,6 +54,12 @@ void State::open(int lane, int reserve_tokens, bool reset_state, std::uint32_t m
             gdn_.zero_slot(lane, stream_);
             auto history = ple_history_.slice(2, lane * (ple_history_.ne[2] / lanes_), 1);
             check_hip(hipMemsetAsync(history.data, 0, history.bytes(), stream_), "reset PLE lane");
+            if (mtp_hidden_.data) {
+                // Slot zero of the MTP layer pairs the first token with this zero state.
+                auto hidden = mtp_hidden_.slice(2, lane, 1);
+                check_hip(hipMemsetAsync(hidden.data, 0, hidden.bytes(), stream_),
+                          "reset MTP lane");
+            }
         }
     } catch (...) {
         drain_or_abort(stream_);

@@ -133,9 +133,10 @@ projections in prefill chunks of 1,024 or more tokens.
 `--prefill-block-score fp32|bf16` defaults to `fp32`; `bf16` rounds the queries and block keys of
 the block-score products in prefill panels wider than eight tokens, which is faster and may swap
 blocks near the selection cutoff. Decode and verification always score in FP32.
-`--draft-head full|q4` defaults to `full`; `q4` lets DFlash propose from a 4-bit copy of the output
-head and re-score the leading candidates exactly, in rounds of at most 16 draft columns. It takes
-255 MiB more VRAM and changes drafts only: verification and sampling still use the head.
+`--draft-head full|q4` defaults to `full`; `q4` lets DFlash or MTP propose from a 4-bit copy of the
+output head and re-score the leading candidates exactly, in rounds of at most 16 draft columns
+(DFlash) or 16 requests (MTP). It takes 255 MiB more VRAM for each backend's head and changes
+drafts only: verification and sampling still use the head.
 `--prefill-chunk` accepts 1–16,384 tokens and defaults to 2048. The G16 build supports `--kv-cache nvfp4`
 (default) or `tq-k4-v3`, not `fp8-int4`. Qwen4 supports exact resident prefix reuse and the
 optional RAM and persistent SSD completed-prefix caches. The SSD tier requires KV RAM and a
@@ -144,7 +145,7 @@ System anchors and suspended live requests are RAM-only. With RAM enabled, retai
 lanes can expire after `--kv-idle-timeout SECONDS` (default 30, 0 disables) if the pool has
 fewer free whole extents than `--kv-idle-headroom TOKENS` (default 200,000, rounded up).
 Use `--no-prefix-reuse` to disable prefix reads and writes without disabling live RAM suspension.
-The resident lane limit is 1–12. Qwen4 schedules whole prefill chunks without mixed forwards.
+The resident lane limit is 1–16, or 1–12 with DFlash. Qwen4 schedules whole prefill chunks without mixed forwards.
 It does not support Vision, graph-off decode, or public context-checkpoint capture or ladders.
 The Qwen4 template accepts `--reasoning-effort low|xhigh`; omission uses its native `high`
 mode, and `--no-thinking` turns thinking off. Explicit `medium` is unsupported.
@@ -154,8 +155,17 @@ with a base artifact, speculation defaults to off. `--spec none` disables it eve
 `--draft-tokens N` selects fixed K in `0..7` unless `--adaptive-draft` is supplied, in which
 case N (`1..7`) is the ceiling. `--no-adaptive-draft` fixes the otherwise adaptive default at K7.
 Explicit `--spec dflash` requires the companion. K0 proposes nothing but still resolves the
-root transactionally. Qwen4 uses the full draft head; MTP, the optimized proposal head and an
-explicit verify width are unsupported. Direct `EngineOptions` still select the backend explicitly.
+root transactionally. The optimized proposal head of Qwen3.8-27B and an explicit verify width are
+unsupported. Direct `EngineOptions` still select the backend explicitly.
+
+`--spec mtp` drafts with the checkpoint's own MTP layer and needs an artifact with the
+[`mtp/` companion](maintainer/qwen4-35b-a3b-artifact.md#11-optional-mtp-companion). `--draft-tokens N`
+is a fixed K in `1..5` (default 3); requests times K+1 may not exceed 96. Every draft is verified
+by the model, so the output distribution is unchanged. Drafts are the argmax; with `--draft-head
+q4`, requests that sample with top-k/top-p draw them from the head's 16 leading rows at their
+temperature instead, which accepts more (p-less requests keep the argmax). The layer keeps its own
+keys and values for the whole context, which makes the KV cache about a tenth larger per token.
+`auto` never selects MTP.
 
 The CLI reports a histogram of published row-rounds by physical K, starting at K0.
 `--speculation-log FILE` appends versioned Qwen4 DFlash traces. `--expert-route-profile STEM`
@@ -197,8 +207,8 @@ NVIDIA paths and options.
 | `--prefill-chunk N` | text-prefill chunk: Qwen3.8-27B accepts multiples of 128 in [128,8192]; Qwen4 accepts [1,16384] | `2048` |
 | `--max-new N` | requested output-token limit | `128` |
 | `--device N` | HIP device index | `0` |
-| `--spec auto\|none\|mtp\|dflash` | speculative backend; `auto` is Qwen4-only, `mtp` is Qwen3.8-27B-only | `dflash` on Qwen3.8-27B; `auto` on Qwen4 |
-| `--draft-tokens N` | MTP `1..5`, Qwen3.8 DFlash2 `1..7`, Qwen4 DFlash2 `0..7` | `7` with DFlash; required with MTP |
+| `--spec auto\|none\|mtp\|dflash` | speculative backend; `auto` is Qwen4-only; Qwen4 `mtp` needs the `mtp/` companion | `dflash` on Qwen3.8-27B; `auto` on Qwen4 |
+| `--draft-tokens N` | MTP `1..5`, Qwen3.8 DFlash2 `1..7`, Qwen4 DFlash2 `0..7` | `7` with DFlash; required with Qwen3.8-27B MTP; `3` with Qwen4 MTP |
 | `--adaptive-draft` | pick per-round K by expected published tokens per measured round time. Qwen3.8-27B: DFlash `{3..N}` for `N>=5`, MTP `{3,4,5}`. Qwen4: DFlash `0..N` | on with Qwen3.8-27B DFlash or the default Qwen4 DFlash width; off with MTP |
 | `--no-adaptive-draft` | use the fixed `--draft-tokens` length instead of adapting | off |
 | `--dflash-verify-width N` | Qwen3.8-27B only: DFlash2 chain verify width `W=k+1`, `2..8` | auto |
