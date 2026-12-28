@@ -58,10 +58,12 @@ qwen4::ProgramOptions program_options(const EngineOptions& o) {
     return p;
 }
 
-qwen4::DiskArtifactIdentity disk_identity(const artifact::Reader& reader, const EngineOptions& o) {
+qwen4::DiskArtifactIdentity disk_identity(const artifact::Reader& reader, const LoadedModel& model,
+                                          const EngineOptions& o) {
     if (!o.kv_disk_capacity_bytes) return {};
     std::vector<artifact::TensorContentSelection> tensors;
     std::string frontend;
+    const auto files = model.weight_files();
     for (const auto& object : reader.objects()) {
         const auto name = artifact::object_name(object);
         if (std::holds_alternative<artifact::TensorDescriptor>(object)) {
@@ -69,7 +71,9 @@ qwen4::DiskArtifactIdentity disk_identity(const artifact::Reader& reader, const 
                 name.starts_with("dflash/")
                     ? o.speculative.backend == SpeculativeBackend::DFlash
                     : !name.starts_with("mtp/") || o.speculative.backend == SpeculativeBackend::Mtp;
-            if (used) tensors.push_back({name, std::nullopt});
+            // The files hold every routed record, also of the layers that keep the artifact's.
+            const bool replaced = !files.empty() && name == "text/routed_experts/records";
+            if (used && !replaced) tensors.push_back({name, std::nullopt});
         } else if (name.starts_with("frontend/")) {
             const auto bytes = reader.payload(object).data;
             using namespace qwen3::frontend_internal;
@@ -79,8 +83,10 @@ qwen4::DiskArtifactIdentity disk_identity(const artifact::Reader& reader, const 
                         ";";
         }
     }
-    return {reader.identity().model_id, reader.identity().weights_id,
-            reader.tensor_content_identity(tensors), std::move(frontend)};
+    auto weights = reader.tensor_content_identity(tensors);
+    if (!files.empty()) weights += "/" + artifact::Reader::file_content_identity(files);
+    return {reader.identity().model_id, reader.identity().weights_id, std::move(weights),
+            std::move(frontend)};
 }
 } // namespace
 
@@ -196,8 +202,8 @@ Instance::Instance(std::unique_ptr<Loaded> model, DeviceContext& device, const E
       program(std::make_unique<Package::Program>(
           device, loaded->model.view(), qwen4::ExpertRecordSource(loaded->model.expert_records()),
           kExpertRouteCounts, loaded->model.ngram_constants(), o.qwen4.ngram_table,
-          program_options(o), loaded->model.materialization_stats().device_capacity_bytes, progress,
-          disk_identity(reader, o))),
+          program_options(o), loaded->model.device_weight_bytes(), progress,
+          disk_identity(reader, loaded->model, o))),
       capacity(o.max_context),
       kv_capacity_resolution(program->capacity_resolution(o.kv_capacity.mode)) {}
 

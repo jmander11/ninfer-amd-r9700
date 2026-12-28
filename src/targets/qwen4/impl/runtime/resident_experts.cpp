@@ -109,17 +109,26 @@ void preflight_host(const ResidentExpertOptions& options, std::size_t tail_growt
             "Qwen4 expert tail, upload staging and pinned tiers exceed GTT budget");
 }
 
+std::size_t resident_size(std::span<const std::uint32_t> used, std::size_t index) {
+    return used.empty() ? kExpertRecordBytes : used[index];
+}
+
+std::size_t bank_bytes(std::span<const std::uint32_t> used) {
+    return used.empty() ? kExpertBankBytes
+                        : std::accumulate(used.begin(), used.end(), std::size_t{0});
+}
+
 ResidentExpertPlan plan_from_budget(std::size_t budget, ExpertTailPolicy policy,
-                                    std::span<const std::uint32_t> prior) {
+                                    std::span<const std::uint32_t> prior,
+                                    std::span<const std::uint32_t> used) {
     if (prior.size() != kExpertRecordCount) {
         throw std::invalid_argument("Qwen4 expert placement prior must rank every record");
     }
-    const auto resident_count = std::min(budget / kExpertRecordBytes, kExpertRecordCount);
-    const auto tail_count     = kExpertRecordCount - resident_count;
-    ResidentExpertPlan plan{.tail           = {},
-                            .resident_bytes = resident_count * kExpertRecordBytes,
-                            .tail_bytes     = tail_count * kExpertRecordBytes};
-    if (tail_count == 0) { return plan; }
+    if (!used.empty() && used.size() != kExpertRecordCount) {
+        throw std::invalid_argument("Qwen4 expert placement needs the used size of every record");
+    }
+    ResidentExpertPlan plan{.tail = {}, .resident_bytes = bank_bytes(used), .tail_bytes = 0};
+    if (plan.resident_bytes <= budget) { return plan; }
     if (policy == ExpertTailPolicy::RequireAllResident) {
         throw std::runtime_error("Qwen4 expert placement requires the full routed bank in VRAM");
     }
@@ -129,7 +138,11 @@ ResidentExpertPlan plan_from_budget(std::size_t budget, ExpertTailPolicy policy,
     std::ranges::sort(coldest, [&](std::size_t a, std::size_t b) {
         return prior[a] != prior[b] ? prior[a] < prior[b] : a < b;
     });
-    for (std::size_t i = 0; i < tail_count; ++i) { plan.tail.set(coldest[i]); }
+    for (std::size_t i = 0; i < kExpertRecordCount && plan.resident_bytes > budget; ++i) {
+        plan.tail.set(coldest[i]);
+        plan.resident_bytes -= resident_size(used, coldest[i]);
+        plan.tail_bytes += kExpertRecordBytes;
+    }
     return plan;
 }
 
@@ -137,7 +150,8 @@ ResidentExpertPlan plan_from_budget(std::size_t budget, ExpertTailPolicy policy,
 
 ResidentExpertPlan plan_resident_experts(std::size_t free_vram_bytes,
                                          const ResidentExpertOptions& options,
-                                         std::span<const std::uint32_t> prior) {
+                                         std::span<const std::uint32_t> prior,
+                                         std::span<const std::uint32_t> used_bytes) {
     if (options.diagnostic_cap_bytes && options.program_budget_bytes) {
         throw std::invalid_argument("Qwen4 expert placement cannot combine a diagnostic cap and "
                                     "an explicit Program budget");
@@ -146,8 +160,8 @@ ResidentExpertPlan plan_resident_experts(std::size_t free_vram_bytes,
                options.program_budget_bytes.value_or(0));
     const auto available = free_vram_bytes - options.reserved_vram_bytes;
     const auto budget    = options.program_budget_bytes.value_or(
-        std::min(available, options.diagnostic_cap_bytes.value_or(kExpertBankBytes)));
-    return plan_from_budget(budget, options.policy, prior);
+        std::min(available, options.diagnostic_cap_bytes.value_or(bank_bytes(used_bytes))));
+    return plan_from_budget(budget, options.policy, prior, used_bytes);
 }
 
 ResidentExperts::ResidentExperts(DeviceContext& device) : device_(device) {
@@ -198,7 +212,8 @@ ResidentExpertPlan ResidentExperts::place_records(const ExpertRecordSource& sour
                                                   const ResidentExpertOptions& options,
                                                   std::span<const std::uint32_t> prior,
                                                   const artifact::LoadProgress* progress) {
-    auto plan          = plan_resident_experts(device_.available_vram(), options, prior);
+    const auto used    = source.used_bytes();
+    auto plan          = plan_resident_experts(device_.available_vram(), options, prior, used);
     const auto reserve = options.reserved_vram_bytes;
     const bool can_grow_tail =
         options.policy == ExpertTailPolicy::AllowMappedTail && !options.program_budget_bytes;
@@ -211,7 +226,7 @@ ResidentExpertPlan ResidentExperts::place_records(const ExpertRecordSource& sour
         for (auto& slot : staging) { slot.emplace(slot_bytes); }
     }
     const auto reduce_resident = [&](std::size_t budget) {
-        plan = plan_from_budget(budget, options.policy, prior);
+        plan = plan_from_budget(budget, options.policy, prior, used);
         if (plan.resident_bytes == 0) {
             for (auto& slot : staging) { slot.reset(); }
         }
@@ -240,7 +255,8 @@ ResidentExpertPlan ResidentExperts::place_records(const ExpertRecordSource& sour
         if (!slab) {
             if (!can_grow_tail) { check_upload(hipErrorOutOfMemory, "allocate planned VRAM slab"); }
             // The allocator may reject a near-limit request despite the free-byte estimate.
-            reduce_resident(plan.resident_bytes - kExpertRecordBytes);
+            reduce_resident(plan.resident_bytes -
+                            std::min(plan.resident_bytes, kExpertRecordBytes));
             continue;
         }
         const auto after = device_.available_vram();
@@ -295,6 +311,16 @@ ResidentExpertPlan ResidentExperts::place_records(const ExpertRecordSource& sour
                     ++i;
                     continue;
                 }
+                if (pinned == nullptr) { pinned = staging_slot->borrow(); }
+                if (!used.empty()) {
+                    // Packed: only the bytes the kernels read, one record after the other.
+                    addresses[index] = reinterpret_cast<std::uint64_t>(slots + resident_bytes);
+                    std::memcpy(pinned + (resident_bytes - chunk_begin),
+                                records.data() + i * kExpertRecordBytes, used[index]);
+                    resident_bytes += used[index];
+                    ++i;
+                    continue;
+                }
                 const auto start      = i;
                 const auto run_offset = resident_bytes;
                 do {
@@ -302,7 +328,6 @@ ResidentExpertPlan ResidentExperts::place_records(const ExpertRecordSource& sour
                     resident_bytes += kExpertRecordBytes;
                     ++i;
                 } while (i < count && !plan.tail[first + i]);
-                if (pinned == nullptr) { pinned = staging_slot->borrow(); }
                 std::memcpy(pinned + (run_offset - chunk_begin),
                             records.data() + start * kExpertRecordBytes,
                             resident_bytes - run_offset);

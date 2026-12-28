@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <numeric>
 #include <stdexcept>
 #include <thread>
 
@@ -227,7 +228,10 @@ Program::Program(DeviceContext& device, const ModelView& model, const ExpertReco
     } else {
         // All nonpool allocations, including the full expert slab, precede the actual solve.
         // Expert upload slots are transient; do not subtract them from the steady KV budget.
-        if (subtract_floor(device.available_vram(), reserve) < kExpertBankBytes) fail_context();
+        const auto used = records.used_bytes(); // not empty: the resident part of each record
+        const auto bank = used.empty() ? kExpertBankBytes
+                                       : std::accumulate(used.begin(), used.end(), std::size_t{0});
+        if (subtract_floor(device.available_vram(), reserve) < bank) fail_context();
         placement         = experts_.place(records, expert_options, expert_prior, progress);
         std::uint32_t fit = min_pages - 1, over = max_pages + 1;
         auto before_pool    = device.available_vram();

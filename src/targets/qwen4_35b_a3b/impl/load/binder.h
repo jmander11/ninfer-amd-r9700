@@ -7,7 +7,10 @@
 #include <ninfer/targets/qwen3/frontend_resources.h>
 
 #include <cstdint>
+#include <filesystem>
+#include <span>
 #include <string_view>
+#include <vector>
 
 namespace ninfer::targets::qwen4_35b_a3b {
 
@@ -47,9 +50,19 @@ public:
         return dense_.stats();
     }
 
+    // The routed bank is not included.
+    [[nodiscard]] std::size_t device_weight_bytes() const noexcept;
+
+    // Files whose weights are used instead of the artifact's: the routed records come first.
+    [[nodiscard]] std::span<const std::filesystem::path> weight_files() const noexcept {
+        return weight_files_;
+    }
+
 private:
     artifact::MaterializedArtifact dense_;
     qwen4::ExpertRecordRange experts_;
+    DeviceBuffer fitq_side_; // FITQ 2.0 side file, when NINFER_FITQ_EXPERTS names one
+    std::vector<std::filesystem::path> weight_files_;
     qwen4::ModelView view_{};
     qwen4::NgramHashConstants ngram_{};
     qwen3::FrontendResources frontend_;

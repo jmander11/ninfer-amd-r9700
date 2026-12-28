@@ -16,6 +16,8 @@
 #include <string_view>
 #include <vector>
 
+#include <unistd.h>
+
 namespace {
 
 using ninfer::artifact::NumericFormat;
@@ -372,11 +374,36 @@ void test_common_validation() {
     }
 }
 
+void test_file_content_identity() {
+    const auto dir =
+        std::filesystem::temp_directory_path() / ("ninfer-content-" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    const auto write = [&](const char* name, std::string_view bytes) {
+        std::ofstream(dir / name, std::ios::binary) << bytes;
+        return dir / name;
+    };
+    using Files   = std::vector<std::filesystem::path>;
+    const auto id = [](const Files& files) {
+        return ninfer::artifact::Reader::file_content_identity(files);
+    };
+    const auto a = write("a", "header|weights one"), b = write("b", "header|weights two"),
+               copy = write("copy", "header|weights one");
+    const bool ok =
+        id({a}) == id({copy}) && id({a}) != id({b}) && id({a}) != id({a, b}) &&
+        id({a, b}) != id({b, a}) &&
+        id({write("ab", "ab"), write("c", "c")}) != id({write("a1", "a"), write("bc", "bc")});
+    std::filesystem::remove_all(dir);
+    if (!ok) {
+        throw std::runtime_error("file content identity ignores contents, order or bounds");
+    }
+}
+
 } // namespace
 
 int main() {
     try {
         test_registered_sizes();
+        test_file_content_identity();
         test_expert_and_companion_layouts();
         test_normative_fixture();
         test_retained_direct_file();

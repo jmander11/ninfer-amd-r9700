@@ -34,6 +34,7 @@ Artifacts and model implementation:
 - `maintainer/qwen3.8-27b-model.md`: shared Qwen3 family mathematics used by Qwen3.8-27B.
 - `maintainer/r9700-integer-artifact-candidate.md`: provisional/evaluation integer artifacts and final recipe-selection contract.
 - `maintainer/qwen3.8-27b-artifact.md`: production target inventory, conversion, and binding contract.
+- `maintainer/qwen4-fitq2-experts.md`: experimental FITQ 2.0 routed experts for Qwen4 (conversion, layout, kernels, measurements).
 - `maintainer/qwen4-35b-a3b-artifact.md`: registered AMD RTN base and DFlash2 inventories, CPU conversion and Engine binding.
 - `maintainer/qwen4-35b-a3b-ngram-table.md`: external INT8 PLE table, exact offline build and runtime placement.
 - `maintainer/qwen4-35b-a3b-model.md`: Qwen4 Text/companion mathematics, ownership and continuation semantics.
@@ -42,6 +43,7 @@ Artifacts and model implementation:
 
 - `maintainer/local-development.md`: private host paths, GPU coordination and test prerequisites.
 - `maintainer/upstream-sync.md`: upstream baseline and port dispositions.
+- `maintainer/qwen4-kernel-experiments.md`: Qwen4 kernel changes tried on the R9700, failed ones included, with causes.
 - `maintainer/merging-to-master.md`: full AMD promotion gates for experimental-to-master merges.
 - `maintainer/code-quality.md`: static gates and the gfx1201 device checks (memcheck, initcheck, racecheck).
 - `../tools/bench/README.md`: physical matrix commands, DFlash selection, safe embedded-code extraction, and the selected-P2048 trace/PMC/reconciliation/roofline/static-evidence workflow.

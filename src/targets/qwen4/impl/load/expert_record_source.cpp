@@ -91,6 +91,13 @@ ExpertRecordSource::ExpertRecordSource(const ExpertRecordRange& range) : range_(
         range.absolute_offset > std::numeric_limits<std::uint64_t>::max() - range.bytes) {
         throw artifact::ArtifactError("invalid routed-expert record range");
     }
+    if (!range.used_bytes.empty()) {
+        bool valid = range.used_bytes.size() == range.record_count;
+        for (const auto used : range.used_bytes) {
+            valid = valid && used != 0 && used <= kExpertRecordBytes && used % 256 == 0;
+        }
+        if (!valid) { throw artifact::ArtifactError("invalid routed-expert used sizes"); }
+    }
 }
 
 void ExpertRecordSource::stream(const Sink& sink) const {

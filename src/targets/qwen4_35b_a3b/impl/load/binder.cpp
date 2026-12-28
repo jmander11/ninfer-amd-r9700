@@ -14,12 +14,17 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace ninfer::targets::qwen4_35b_a3b {
 namespace {
@@ -530,9 +535,48 @@ ModelPlan bind_model(artifact::Binder& binder, bool enable_dflash, bool enable_m
 
 } // namespace
 
+namespace {
+
+// Experimental: PREFIX.records and PREFIX.side made by the FITQ 2.0 expert converter replace the
+// artifact's routed records (the MTP layer keeps its own).
+std::string fitq_experts() {
+    const char* prefix = std::getenv("NINFER_FITQ_EXPERTS");
+    return prefix == nullptr ? std::string{} : std::string(prefix);
+}
+
+constexpr std::size_t kFitqSideHeader     = 256;
+constexpr std::size_t kFitqSideLayerBytes = 3268864;
+constexpr std::size_t kFitqSideBlob = kFitqSideHeader + std::size_t{kLayers} * kFitqSideLayerBytes;
+
+std::vector<char> read_fitq_side(const std::string& path) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file) { throw artifact::ArtifactError("cannot read " + path); }
+    std::vector<char> data(static_cast<std::size_t>(file.tellg()));
+    file.seekg(0);
+    file.read(data.data(), static_cast<std::streamsize>(data.size()));
+    std::uint32_t words[4]{};
+    std::uint64_t sizes[4]{};
+    if (!file || data.size() < kFitqSideBlob) {
+        throw artifact::ArtifactError("truncated FITQ side file " + path);
+    }
+    std::memcpy(words, data.data() + 8, sizeof words);
+    std::memcpy(sizes, data.data() + 24, sizeof sizes);
+    if (std::memcmp(data.data(), "NIFITQ2S", 8) != 0 || words[0] != 1 || words[1] != u64(kLayers) ||
+        words[2] != u64(kMoeExperts) || sizes[0] != kFitqSideLayerBytes ||
+        sizes[1] != kFitqSideBlob || sizes[2] != data.size() - kFitqSideBlob ||
+        sizes[3] != u64(kMoe.record_bytes())) {
+        throw artifact::ArtifactError("unsupported FITQ side file " + path);
+    }
+    return data;
+}
+
+} // namespace
+
 LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
                          artifact::LoadProgress* progress, bool enable_dflash, bool enable_mtp)
-    : experts_{.file = reader.retain_direct_file()} {
+    : experts_{.file = fitq_experts().empty()
+                           ? reader.retain_direct_file()
+                           : artifact::Reader::open_direct_file(fitq_experts() + ".records")} {
     const artifact::ArtifactIdentity& identity = reader.identity();
     if (identity.model_id != kModelId || identity.weights_id != kWeightsId) {
         throw artifact::ArtifactError("artifact is " + identity.model_id + "/" +
@@ -547,7 +591,8 @@ LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
     if (geometry.record_bytes != u64(kMoe.record_bytes())) {
         throw artifact::ArtifactError("routed-expert layout disagrees with the MoE record stride");
     }
-    experts_.absolute_offset     = reader.payload_offset() + records.offset;
+    experts_.absolute_offset =
+        fitq_experts().empty() ? reader.payload_offset() + records.offset : 0;
     experts_.bytes               = records.bytes;
     experts_.record_count        = records.shape[0];
     experts_.record_bytes        = geometry.record_bytes;
@@ -606,6 +651,51 @@ LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
             Tensor(static_cast<std::byte*>(matrix_scales.data) + layer * kScaleLayerBytes,
                    DType::FP32, {kExpertMatrices, kMoeExperts}));
     }
+    if (const std::string prefix = fitq_experts(); !prefix.empty()) {
+        if (std::filesystem::file_size(prefix + ".records") != experts_.bytes) {
+            throw artifact::ArtifactError("FITQ expert records have the wrong size");
+        }
+        const auto side = read_fitq_side(prefix + ".side");
+        weight_files_   = {prefix + ".records", prefix + ".side"};
+        fitq_side_      = DeviceBuffer(side.size());
+        fitq_side_.copy_from_host(side.data(), side.size());
+        // The streams fill only the start of a record: resident copies keep that part.
+        experts_.used_bytes.assign(experts_.record_count,
+                                   static_cast<std::uint32_t>(experts_.record_bytes));
+        const auto* base = static_cast<const std::uint8_t*>(fitq_side_.data());
+        // A layer outside the mask keeps the artifact's own records (copied into the records file).
+        std::uint64_t mask = 0;
+        std::memcpy(&mask, side.data() + 56, sizeof mask);
+        for (std::size_t layer = 0; layer < view_.layers.size(); ++layer) {
+            if (((mask >> layer) & 1U) == 0U) { continue; }
+            constexpr std::array<std::uint32_t, 6> kWords{20, 24, 28, 32, 36, 40};
+            for (std::size_t expert = 0; expert < u64(kMoeExperts); ++expert) {
+                const auto* head = reinterpret_cast<const std::uint8_t*>(side.data()) +
+                                   kFitqSideHeader + layer * kFitqSideLayerBytes + expert * 32;
+                std::uint32_t down_offset = 0;
+                std::memcpy(&down_offset, head + 12, sizeof down_offset);
+                if (head[0] >= kWords.size() || head[1] >= kWords.size()) {
+                    throw artifact::ArtifactError("unsupported FITQ code in " + prefix + ".side");
+                }
+                // 128 x 64 gate_up tiles, 32 x 128 down tiles, W words each.
+                const std::uint32_t gate_up = 8192U * 4U * kWords.at(head[0]);
+                const std::uint32_t down    = 4096U * 4U * kWords.at(head[1]);
+                const std::uint32_t used    = head[2] != 0 ? gate_up : gate_up + down;
+                // Down streams outside the record lie whole in the side file's blob.
+                if (used > experts_.record_bytes ||
+                    (head[2] == 0 ? down_offset != gate_up
+                                  : down_offset < kFitqSideBlob ||
+                                        std::uint64_t{down_offset} + down > side.size())) {
+                    throw artifact::ArtifactError("inconsistent FITQ record in " + prefix +
+                                                  ".side");
+                }
+                experts_.used_bytes.at(layer * u64(kMoeExperts) + expert) = used;
+            }
+            view_.layers.at(layer).experts.fitq_side =
+                base + kFitqSideHeader + layer * kFitqSideLayerBytes;
+            view_.layers.at(layer).experts.fitq_base = base;
+        }
+    }
     if (enable_mtp) {
         if (!plan.mtp) {
             throw artifact::ArtifactError("the artifact has no mtp/ companion (--spec mtp)");
@@ -622,6 +712,10 @@ LoadedModel::LoadedModel(const artifact::Reader& reader, DeviceContext& device,
             .expert_records   = DeviceSpan{d.device_data(m.records), mtp_record_bytes},
         };
     }
+}
+
+std::size_t LoadedModel::device_weight_bytes() const noexcept {
+    return dense_.stats().device_capacity_bytes + fitq_side_.size();
 }
 
 } // namespace ninfer::targets::qwen4_35b_a3b

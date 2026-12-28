@@ -7,8 +7,10 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <unistd.h>
+#include <vector>
 
 namespace q = ninfer::targets::qwen4;
 using q::ExpertTailPolicy;
@@ -98,6 +100,29 @@ void test_plan() {
     expect_error<std::runtime_error>(
         [&] { (void)q::plan_resident_experts(bank + reserve - 1, required, prior); },
         "require-all mode must reject an otherwise feasible tail");
+
+    // Packed records: a resident record takes its used bytes, a tail record keeps its whole slot.
+    std::vector<std::uint32_t> used(q::kExpertRecordCount, 1U << 20);
+    used[17] = used[9]       = 512U << 10;
+    const std::size_t packed = (q::kExpertRecordCount - 1) * (std::size_t{1} << 20);
+    const auto fits          = q::plan_resident_experts(packed + reserve, required, prior, used);
+    expect(fits.tail.none() && fits.resident_bytes == packed && fits.tail_bytes == 0,
+           "packed records must fit in the sum of their used bytes");
+    const auto short_one = q::plan_resident_experts(packed + reserve - 1, automatic, prior, used);
+    expect(short_one.tail.count() == 1 && short_one.tail[17] &&
+               short_one.resident_bytes == packed - (512U << 10) && short_one.tail_bytes == record,
+           "a packed tail record must free its used bytes and keep a whole mapped slot");
+    const auto short_two =
+        q::plan_resident_experts(packed + reserve - (512U << 10) - 1, automatic, prior, used);
+    expect(short_two.tail.count() == 2 && short_two.tail[9] &&
+               short_two.resident_bytes == packed - (1U << 20),
+           "packed placement must keep moving the coldest records");
+    expect_error<std::invalid_argument>(
+        [&] {
+            (void)q::plan_resident_experts(bank, automatic, prior,
+                                           std::span<const std::uint32_t>(used).first(8));
+        },
+        "packed sizes must cover every record");
     expect_error<std::runtime_error>(
         [&] { (void)q::plan_resident_experts(reserve - 1, automatic, prior); },
         "reservation larger than measured free VRAM must fail, even with tail allowed");
