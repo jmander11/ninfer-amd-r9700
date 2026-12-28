@@ -5,6 +5,7 @@
 #include "ops/r9700/kv/fp8_int4_kv_append.h"
 #include "tools/r9700/qualification_device_guard.h"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -425,7 +426,9 @@ struct Panel {
 
 void host_plan() {
     for (const auto k : {Blocks512, Blocks1024, Blocks2048}) {
-        require(qsa_selected_attention_workspace_bytes(16384, 1, Native, k) == (128U << 20),
+        // The normal budget also keeps the merged block lists of 4096 queries, sixteen a list.
+        const std::size_t lists = k == Blocks512 ? 256U * (16U * 513U * 8U + 4U) : 0U;
+        require(qsa_selected_attention_workspace_bytes(16384, 1, Native, k) == (128U << 20) + lists,
                 "max panel cap");
         for (int b = 1; b <= 12; ++b)
             for (int w = 1; w <= 8; ++w)
@@ -672,6 +675,37 @@ void prefill(hipStream_t s, KvCacheFormat codec) {
     }
 }
 
+// Neighbouring queries of a prefill panel share unpacked blocks. Give every query its own
+// selection, with different sizes, overlaps and incomplete tails, plus an unpublished suffix.
+void shared_blocks(hipStream_t s, KvCacheFormat codec) {
+    Cache c(s, codec, 8192, 1);
+    for (const int first : {3, 5000}) {
+        Panel p(s, c, 1024, 1, 8192, Blocks512); // the narrowest shared panel, partly active
+        p.row(0, 0, first, 70);
+        p.stage();
+        for (int j = 0; j < 70; ++j) {
+            const int prefix = first + j + 1, complete = prefix / 4;
+            const int budget = std::min(512, complete);
+            std::vector<int> blocks(complete);
+            std::iota(blocks.begin(), blocks.end(), 0);
+            // Every third query draws from its own permutation, the others from a common one.
+            const unsigned salt = j % 3 == 0 ? 7919U * (j + 1U) : 1U;
+            std::ranges::sort(blocks, {},
+                              [&](int b) { return hash(static_cast<unsigned>(b) + salt); });
+            blocks.resize(budget);
+            std::ranges::sort(blocks);
+            std::vector<int> chosen;
+            for (int b : blocks)
+                for (int f = 0; f < 4; ++f) chosen.push_back(4 * b + f);
+            for (int id = complete * 4; id < prefix; ++id) chosen.push_back(id);
+            p.supply(j, chosen);
+        }
+        p.attend();
+        for (int j = 0; j < 70; ++j) p.check_oracle(j, p.listed(j));
+        for (int j : {70, 75, 1023}) p.check_empty(j);
+    }
+}
+
 float elapsed(hipStream_t s, int times, const auto& op) {
     hipEvent_t begin, end;
     HIP_CHECK(hipEventCreate(&begin));
@@ -758,6 +792,7 @@ int main(int argc, char** argv) {
                 compact(s, codec);
                 graph_and_errors(s, codec);
                 prefill(s, codec);
+                shared_blocks(s, codec);
                 std::cout
                     << "compact B1..12 W1..8, graph and W16384 prefill at all budgets passed\n";
             }
