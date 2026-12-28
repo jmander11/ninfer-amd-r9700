@@ -86,7 +86,7 @@ struct Columns {
     const QsaAppendLane* lanes;
     QsaAppendResult* results;
     const int* tables;
-    const float* sealed;
+    const hip_bfloat16* sealed; // widening a stored key to FP32 is exact
     int width, logical_pages, table_rows, physical_pages, limit;
 };
 
@@ -106,7 +106,7 @@ __device__ const int* table(Columns c, int row) {
     return c.tables + c.lanes[row].table_row * c.logical_pages;
 }
 
-__device__ const float* key_ptr(Columns c, const int* pages, int block) {
+__device__ const hip_bfloat16* key_ptr(Columns c, const int* pages, int block) {
     return c.sealed + (static_cast<std::size_t>(pages[block / kQsaPageBlocks]) * kQsaPageBlocks +
                        block % kQsaPageBlocks) *
                           kDim;
@@ -211,11 +211,11 @@ __global__ void __launch_bounds__(kThreads)
             query[h][v] = normalized[token * kQuery + h * kDim + v * kWave + lane];
     }
     for (int b = first + wave; b < min(first + kDecodeKeys, end); b += kWaves) {
-        const float* key = key_ptr(c, pages, b);
+        const hip_bfloat16* key = key_ptr(c, pages, b);
         float dots[kHeads]{};
 #pragma unroll
         for (int v = 0; v < 4; ++v) {
-            const float x = key[v * kWave + lane];
+            const float x = static_cast<float>(key[v * kWave + lane]);
 #pragma unroll
             for (int h = 0; h < kHeads; ++h) dots[h] = fmaf(query[h][v], x, dots[h]);
         }
@@ -264,8 +264,9 @@ __global__ void __launch_bounds__(kPanelThreads)
     const int kg = t % banks, first_query = t / banks * own_queries;
     // A wave reads neighbouring keys of one page and the heads of neighbouring queries.
     const int key0 = wave * wave_keys, row0 = wave * wave_rows;
-    const float* key_src = b0 + key0 < last ? key_ptr(c, table(c, 0), b0 + key0) + lane : nullptr;
-    const float* q_src   = normalized + (start + q0) * kQuery + row0 * kDim + lane;
+    const hip_bfloat16* key_src =
+        b0 + key0 < last ? key_ptr(c, table(c, 0), b0 + key0) + lane : nullptr;
+    const float* q_src = normalized + (start + q0) * kQuery + row0 * kDim + lane;
     Float4 dot[own_queries][kHeads][own_groups]{};
 #pragma unroll 1
     for (int f0 = 0; f0 < kDim; f0 += kWave) {
@@ -273,7 +274,7 @@ __global__ void __launch_bounds__(kPanelThreads)
         for (int j = 0; j < wave_keys; ++j) {
             const int key = key0 + j, group = key / 4;
             keys[lane][(group ^ (lane % banks)) * 4 + key % 4] =
-                b0 + key < last ? key_src[j * kDim + f0] : 0.0F;
+                b0 + key < last ? static_cast<float>(key_src[j * kDim + f0]) : 0.0F;
         }
 #pragma unroll
         for (int j = 0; j < wave_rows; ++j) {
@@ -318,10 +319,10 @@ __global__ void __launch_bounds__(kPanelThreads)
             }
 }
 
-// score_panel with 16-bit operands: queries and keys are rounded once to BF16 and multiplied with
-// matrix instructions. Scores differ from the FP32 ones in about the fourth digit, so a block at
-// the edge of the budget can be exchanged for its neighbour in rank. A wave owns four queries'
-// heads and all keys of the tile; a lane holds one key's scores for two queries.
+// score_panel with 16-bit operands: queries are rounded once to BF16 and multiplied with the
+// stored BF16 keys by matrix instructions. Scores differ from the FP32 ones in about the fourth
+// digit, so a block at the edge of the budget can be exchanged for its neighbour in rank. A wave
+// owns four queries' heads and all keys of the tile; a lane holds one key's scores for two queries.
 using Bf16x8 = short __attribute__((ext_vector_type(8)));
 using Fp32x8 = float __attribute__((ext_vector_type(8)));
 
@@ -353,14 +354,16 @@ __global__ void __launch_bounds__(kPanelThreads)
         return static_cast<short>((bits + 0x7fffU + ((bits >> 16U) & 1U)) >> 16U);
     };
     const int key0 = wave * wave_keys, row0 = wave * wave_rows;
-    const float* key_src = b0 + key0 < last ? key_ptr(c, table(c, 0), b0 + key0) + lane : nullptr;
-    const float* q_src   = normalized + (start + q0) * kQuery + row0 * kDim + lane;
+    const hip_bfloat16* key_src =
+        b0 + key0 < last ? key_ptr(c, table(c, 0), b0 + key0) + lane : nullptr;
+    const float* q_src = normalized + (start + q0) * kQuery + row0 * kDim + lane;
     Fp32x8 dot[key_tiles]{};
 #pragma unroll 1
     for (int f0 = 0; f0 < kDim; f0 += slice) {
 #pragma unroll
         for (int j = 0; j < wave_keys; ++j)
-            keys[key0 + j][lane] = b0 + key0 + j < last ? round(key_src[j * kDim + f0]) : short(0);
+            keys[key0 + j][lane] = // the stored bits: rounding the widened value returns them
+                b0 + key0 + j < last ? static_cast<short>(key_src[j * kDim + f0].data) : short(0);
 #pragma unroll
         for (int j = 0; j < wave_rows; ++j)
             queries[row0 + j][lane] =
@@ -685,15 +688,15 @@ void qsa_index_select(const Tensor& index_q, const Tensor& q_norm, const QsaAppe
         for (auto r : inputs) disjoint(writes[i], r);
         for (std::size_t j = 0; j < i; ++j) disjoint(writes[i], writes[j]);
     }
-    check_pool_aliases(*layer.pool_, writes);
-    check_pool_aliases(*layer.pool_, inputs);
+    check_layer_aliases(*layer.pool_, layer.open_block_storage(), writes);
+    check_layer_aliases(*layer.pool_, layer.open_block_storage(), inputs);
 
     const Columns c{static_cast<const int*>(panel.slots.data),
                     static_cast<const int*>(panel.positions.data),
                     panel.lanes,
                     panel.results,
                     static_cast<const int*>(tables.data),
-                    static_cast<const float*>(layer.block_keys().data),
+                    static_cast<const hip_bfloat16*>(layer.block_keys().data),
                     w,
                     tables.ne[0],
                     tables.ne[1],

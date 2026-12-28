@@ -29,7 +29,19 @@ ContinuationLayout::ContinuationLayout(std::size_t conv_bytes, std::size_t recur
       ring(logits + kVocabRows * sizeof(std::uint16_t)),
       taps(ring + (ring_active ? kRingBytes : 0)),
       mtp_hidden(taps + (ring_active ? kDflashWidth * kTapBytes : 0)),
-      bytes(mtp_hidden + (mtp_active ? kMtpHiddenBytes : 0)), mtp(mtp_active) {}
+      open_block(mtp_hidden + (mtp_active ? kMtpHiddenBytes : 0)),
+      bytes(open_block + (ops::kQsaBlockTokens - 1) *
+                             ops::qsa_open_slot_bytes(mtp_active ? kMaxQsaPoolLayers : kQsaLayers)),
+      mtp(mtp_active) {}
+
+DeviceSpan Program::open_block(int lane, std::uint32_t frontier) const {
+    const auto& qsa = state_.members_.at(state_.lane_index(lane)).qsa;
+    const auto bytes =
+        (ops::kQsaBlockTokens - 1) * ops::qsa_open_slot_bytes(state_.qsa_->layer_count());
+    if (!qsa || continuation_.open_block + bytes != continuation_.bytes)
+        throw std::logic_error("Qwen4 continuation does not match its QSA lane");
+    return qsa->open_block(frontier);
+}
 
 bool Program::continuation_ready(int lane) const {
     const auto& slot = state_.members_.at(state_.lane_index(lane));
@@ -101,6 +113,9 @@ void Program::pack_continuation(int lane, std::span<std::byte> dst, hipMemcpyKin
         const auto hidden = state_.mtp_hidden_.slice(2, lane, 1);
         HIP_CHECK(hipMemcpyAsync(base + l.mtp_hidden, hidden.data, hidden.bytes(), kind, stream));
     }
+    const auto open = open_block(lane, header.frontier);
+    if (open.bytes)
+        HIP_CHECK(hipMemcpyAsync(base + l.open_block, open.data, open.bytes, kind, stream));
     if (draft_ceiling_ && forward_.spec_->drafter) {
         const auto& s = *forward_.spec_;
         s.drafter->ring_.pack_lane(lane, base + l.ring, kind, stream);
@@ -127,6 +142,9 @@ void Program::unpack_continuation(int lane, const ContinuationHeader& header,
         const auto hidden = state_.mtp_hidden_.slice(2, lane, 1);
         HIP_CHECK(hipMemcpyAsync(hidden.data, base + l.mtp_hidden, hidden.bytes(), kind, stream));
     }
+    const auto open = open_block(lane, header.frontier);
+    if (open.bytes)
+        HIP_CHECK(hipMemcpyAsync(open.data, base + l.open_block, open.bytes, kind, stream));
     if (draft_ceiling_ && forward_.spec_->drafter) {
         auto& s = *forward_.spec_;
         s.drafter->ring_.unpack_lane(base + l.ring, lane, kind, stream);
@@ -257,6 +275,10 @@ void Program::fork_resident(int to, int from, int reserve_tokens, std::span<cons
             HIP_CHECK(hipMemcpyAsync(state_.mtp_hidden_.slice(2, to, 1).data, hidden.data,
                                      hidden.bytes(), hipMemcpyDeviceToDevice, stream));
         }
+        const auto open = open_block(from, header.frontier);
+        if (open.bytes)
+            HIP_CHECK(hipMemcpyAsync(open_block(to, header.frontier).data, open.data, open.bytes,
+                                     hipMemcpyDeviceToDevice, stream));
         if (draft_ceiling_ && forward_.spec_->drafter) {
             auto& s = *forward_.spec_;
             s.drafter->ring_.copy_lane_from(s.drafter->ring_, from, to, stream);

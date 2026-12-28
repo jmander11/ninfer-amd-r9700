@@ -38,14 +38,16 @@ struct Probe {
     std::uint64_t mapping;
 };
 
+// The pending raw key of a row's last column, from its open-block ring entry.
 __global__ void read_pending(const qsa::QsaAppendLane* lane, const qsa::QsaAppendResult* result,
-                             const std::int32_t* tables, int stride, const std::uint16_t* raw,
-                             Probe* out) {
+                             qsa::QsaOpenBlocks ring, Probe* out) {
     if (result->status != 0 || result->count <= 0) return;
     const int last = static_cast<int>(lane->first_position) + result->count - 1;
     if (static_cast<unsigned>(last / kPage) >= lane->mapped_pages) return;
-    const int page = tables[lane->table_row * stride + last / kPage];
-    *out           = {last, raw[(page * kPage + last % kPage) * kIndex], lane->mapping_generation};
+    const auto* raw =
+        reinterpret_cast<const std::uint16_t*>(ring.data + lane->table_row * ring.row_stride +
+                                               (last % qsa::kQsaOpenSlots) * ring.slot_stride);
+    *out = {last, raw[0], lane->mapping_generation};
 }
 
 void require(bool ok, const char* message) {
@@ -67,6 +69,16 @@ float bf16(std::uint16_t word) {
 std::uint16_t word(float value) {
     const auto bits = std::bit_cast<std::uint32_t>(value);
     return static_cast<std::uint16_t>((bits + 0x7fffU + ((bits >> 16U) & 1U)) >> 16U);
+}
+
+// Nearest BF16, ties to even, taken from the FP64 value itself (not through an FP32 rounding).
+std::uint16_t word(double value) {
+    const auto low =
+        static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(static_cast<float>(value)) >> 16U);
+    const auto high =
+        static_cast<std::uint16_t>(low + 1U); // sign-magnitude: the next larger magnitude
+    const double below = std::abs(value - bf16(low)), above = std::abs(value - bf16(high));
+    return below < above || (below == above && low % 2 == 0) ? low : high;
 }
 
 using Position = std::array<std::int32_t, 3>;
@@ -242,10 +254,12 @@ public:
         // Malformed-view fixtures can name cache storage without exposing it from QsaCache.
         tables_       = layout.storage.block_tables.bind(storage);
         layer0_index_ = layout.storage.planes[4 * kLayers].storage.bind(storage);
-        later_index_  = layout.storage.planes[4 * kLayers + 3].storage.bind(storage);
+        later_index_  = layout.storage.planes[4 * kLayers + 1].storage.bind(storage);
+        ring_         = layout.open_blocks.bind(storage);
+        require(ring_.bytes == kBatch * 16U * kLayers * 268U, "QSA open-block ring size");
         for (int row = 0; row < kBatch; ++row) {
             lanes_[row] = std::make_unique<state::QsaLane>(*cache_, 2);
-            lanes_[row]->bind_row(kBatch - 1 - row);
+            lanes_[row]->bind_row(table_rows_[row] = kBatch - 1 - row);
             lanes_[row]->materialize_pages(1);
         }
         for (auto& lane : lanes_) lane->materialize_pages(2);
@@ -378,13 +392,9 @@ public:
                     for (int r = 0; r < b; ++r) {
                         const auto pending = tx.pending_read(l, r);
                         require(pending.valid_for(stream_), "capture lost pending-read authority");
-                        const auto& tables = pending.layer().block_tables();
-                        hipLaunchKernelGGL(
-                            read_pending, dim3(1), dim3(1), 0, stream_, pending.device_lane(),
-                            pending.device_result(), static_cast<const std::int32_t*>(tables.data),
-                            tables.ne[0],
-                            static_cast<const std::uint16_t*>(pending.layer().index_keys().data),
-                            probes + r);
+                        hipLaunchKernelGGL(read_pending, dim3(1), dim3(1), 0, stream_,
+                                           pending.device_lane(), pending.device_result(),
+                                           pending.layer().open_blocks(), probes + r);
                         HIP_CHECK(hipGetLastError());
                     }
                 }
@@ -578,13 +588,10 @@ public:
         const std::size_t sc      = codec_ == KvCacheFormat::Nvfp4 ? 16 : 2;
         const std::size_t k_bytes = 2 * kPage * 128, v_bytes = 2 * kPage * vc;
         const std::size_t scale_bytes = 2 * kPage * sc;
-        constexpr auto raw_bytes      = kPage * kIndex * sizeof(std::uint16_t);
-        constexpr auto pos_bytes      = kPage * 3 * sizeof(std::int32_t);
-        constexpr auto sealed_bytes   = (kPage / 4) * kIndex * sizeof(float);
+        constexpr auto sealed_bytes   = (kPage / 4) * kIndex * sizeof(std::uint16_t);
         for (int layer = 0; layer < kLayers; ++layer) {
             const auto& ref = oracles_[row][layer];
             std::vector<unsigned char> core(k_bytes + v_bytes + 2 * scale_bytes);
-            std::vector<unsigned char> exact_sidecar(raw_bytes + pos_bytes);
             for (int slot = 0; slot < written; ++slot) {
                 const int logical = page * kPage + slot;
                 const Token& t    = ref.tokens[logical];
@@ -607,13 +614,6 @@ public:
                     std::memcpy(core.data() + k_bytes + (head * kPage + slot) * vc, ev.codes.data(),
                                 vc);
                 }
-                std::memcpy(exact_sidecar.data() + slot * sizeof(Index), t.index.data(),
-                            sizeof(Index));
-                for (int a = 0; a < 3; ++a) {
-                    std::memcpy(exact_sidecar.data() + raw_bytes +
-                                    (a * kPage + slot) * sizeof(std::int32_t),
-                                &t.pos[a], sizeof(std::int32_t));
-                }
             }
             const auto [want, got] =
                 std::mismatch(core.begin(), core.end(), bytes.data() + layer * core.size());
@@ -623,30 +623,58 @@ public:
                           << " got " << +*got << " expected " << +*want << '\n';
                 throw std::runtime_error("packed K/V or scale byte mismatch");
             }
-            const auto* side = bytes.data() + kLayers * core.size() +
-                               layer * (exact_sidecar.size() + sealed_bytes);
-            require(std::equal(exact_sidecar.begin(), exact_sidecar.end(), side),
-                    "raw index or position byte mismatch");
+            const auto* side = bytes.data() + kLayers * core.size() + layer * sealed_bytes;
             for (int block = 0; block < kPage / 4; ++block) {
                 const bool hf = row == 0 && layer == 0 && page == 0 && block == 0 && written >= 4 &&
                                 ref.tokens[0].pos[0] == qsa::kQsaMaximumContext - 4;
                 for (int f = 0; f < kIndex; ++f) {
-                    float actual;
-                    std::memcpy(&actual,
-                                side + exact_sidecar.size() + (block * kIndex + f) * sizeof(float),
-                                sizeof(float));
+                    std::uint16_t stored;
+                    std::memcpy(&stored, side + (block * kIndex + f) * sizeof(stored),
+                                sizeof(stored));
+                    const float actual    = bf16(stored);
                     const double expected = ref.sealed[page * (kPage / 4) + block][f];
+                    // The page holds BF16_rne of an FP32 key within the FP32 tolerance of the
+                    // oracle, so it lies between the roundings of that interval's two ends.
+                    const double slack = 3.e-6 + std::abs(expected) * 2.e-6;
                     if (block >= written / 4)
-                        require(actual == 0.0F, "incomplete block was sealed");
+                        require(stored == 0, "incomplete block was sealed");
                     else
-                        require(std::abs(actual - expected) <= 3.e-6 + std::abs(expected) * 2.e-6,
-                                "sealed key differs from FP64 norm/RoPE oracle");
+                        require(bf16(word(expected - slack)) <= actual &&
+                                    actual <= bf16(word(expected + slack)),
+                                "sealed key differs from the BF16-rounded FP64 norm/RoPE oracle");
                     if (hf)
                         require(std::abs(actual - bf16(kHfSealed[f])) <= (f < 64 ? 0.085F : 0.009F),
                                 "sealed key differs from HF BF16 at position 1,048,572");
                 }
             }
         }
+    }
+
+    // The ring keeps the exact raw key and positions of slots [first, end) on every layer.
+    void compare_ring(int row, int first, int end) {
+        constexpr std::size_t entry = sizeof(Index) + sizeof(Position);
+        require(end - first <= qsa::kQsaOpenSlots, "ring window exceeds its slots");
+        const int table_row = table_rows_[row];
+        std::vector<unsigned char> ring(16 * kLayers * entry);
+        HIP_CHECK(hipMemcpyAsync(
+            ring.data(), static_cast<const std::byte*>(ring_.data) + table_row * ring.size(),
+            ring.size(), hipMemcpyDeviceToHost, stream_));
+        HIP_CHECK(hipStreamSynchronize(stream_));
+        for (int slot = first; slot < end; ++slot)
+            for (int layer = 0; layer < kLayers; ++layer) {
+                const Token& t = oracles_[row][layer].tokens[slot];
+                const auto* at = ring.data() + ((slot % 16) * kLayers + layer) * entry;
+                require(std::memcmp(at, t.index.data(), sizeof(Index)) == 0 &&
+                            std::memcmp(at + sizeof(Index), t.pos.data(), sizeof(Position)) == 0,
+                        "ring raw index or position byte mismatch");
+            }
+        // The lane's transport view is the unsealed block at its frontier.
+        const auto frontier = lane(row).frontier();
+        const auto open     = lane(row).open_block(frontier);
+        const auto* base    = static_cast<const std::byte*>(ring_.data) + table_row * ring.size();
+        require(open.bytes == (frontier % 4) * kLayers * entry &&
+                    open.data == base + ((frontier - frontier % 4) % 16) * kLayers * entry,
+                "open block does not name the frontier's ring entries");
     }
 
     void check_overlap() {
@@ -682,7 +710,18 @@ public:
                 [&] { tx.append_layer(0, k, aliases_later, raw, kw, iw); },
                 "first layer accepted V overlapping another layer's sidecar");
         }
+        {
+            state::QsaAppendBatch tx(*cache_, members, ws);
+            const Tensor aliases_ring(ring_.data, DType::BF16, {kCore, 2, 1, 1});
+            rejects<std::invalid_argument>(
+                [&] { tx.append_layer(0, k, aliases_ring, raw, kw, iw); },
+                "first layer accepted V overlapping the open-block ring");
+        }
         auto bad          = ws;
+        bad.panel.results = static_cast<qsa::QsaAppendResult*>(static_cast<void*>(
+            static_cast<std::byte*>(ring_.data) + ring_.bytes - sizeof(qsa::QsaAppendResult)));
+        rejects<std::invalid_argument>([&] { state::QsaAppendBatch tx(*cache_, members, bad); },
+                                       "results accepted overlap with the open-block ring");
         bad.panel.results = static_cast<qsa::QsaAppendResult*>(later_index_.data);
         rejects<std::invalid_argument>([&] { state::QsaAppendBatch tx(*cache_, members, bad); },
                                        "results accepted overlap with a persistent plane");
@@ -719,8 +758,8 @@ public:
         // the new ownership, not an upload from the previous owner.
         lane(0).unbind_row();
         lane(1).unbind_row();
-        lane(0).bind_row(kBatch - 2);
-        lane(1).bind_row(kBatch - 1);
+        lane(0).bind_row(table_rows_[0] = kBatch - 2);
+        lane(1).bind_row(table_rows_[1] = kBatch - 1);
     }
 
     void recycle_entitlement() {
@@ -759,7 +798,7 @@ private:
     }
 
     std::size_t page_bytes() const {
-        return (codec_ == KvCacheFormat::Nvfp4 ? 9720U : 8520U) * kPage;
+        return (codec_ == KvCacheFormat::Nvfp4 ? 6400U : 5200U) * kPage;
     }
 
     KvCacheFormat codec_;
@@ -769,7 +808,9 @@ private:
     PinnedHostBuffer host_lanes_, host_results_;
     std::unique_ptr<state::QsaCache> cache_;
     Tensor tables_, layer0_index_, later_index_;
+    DeviceSpan ring_;
     std::array<std::unique_ptr<state::QsaLane>, kBatch> lanes_;
+    std::array<int, kBatch> table_rows_{};
     std::array<std::uint16_t, kCore> k_weight_{};
     Index i_weight_{};
     std::vector<std::array<OracleLane, kLayers>> oracles_{kBatch};
@@ -782,11 +823,13 @@ void qualify(KvCacheFormat codec, hipStream_t stream) {
     const auto append = [&](int w, int active, std::uint32_t accept, int variant = 0) {
         f.append(1, w, std::array{active}, std::array{accept}, variant, -1, true);
     };
-    append(62, 62, 62);
+    append(62, 62, 62); // a wide panel keeps its newest twelve columns
     f.compare_page(0, 0, 62);
+    f.compare_ring(0, 50, 62);
     append(8, 6, 3); // writes 62..67, accepts through slot 64
     f.compare_page(0, 0, 64);
     f.compare_page(0, 1, 4);
+    f.compare_ring(0, 52, 68);
     const auto prior = f.read(0);
     require(prior.valid_for(stream), "committed layer unavailable after resolve");
     hipStream_t other;
@@ -801,11 +844,16 @@ void qualify(KvCacheFormat codec, hipStream_t stream) {
                               "unbind discarded a committed prefix");
     require(f.read(0).frontier_limit() == 65 && prior.valid_for(stream),
             "rejected trim changed publication");
+    rejects<std::logic_error>([&] { f.lane(0).truncate(49); },
+                              "truncate kept an open block that left the ring");
+    require(f.read(0).frontier_limit() == 65 && prior.valid_for(stream),
+            "rejected truncate changed publication");
     f.lane(0).truncate(61); // discard across the page and inside the last block of page 0
     require(!prior.valid_for(stream), "pre-truncate layer read is still authorized");
     f.recycle_entitlement();
-    append(8, 3, 3, 1); // rewrite 61..63 and re-seal
+    append(8, 3, 3, 1); // rewrite 61..63 and re-seal with slot 60 from the ring
     f.compare_page(0, 0, 64);
+    f.compare_ring(0, 60, 64);
     const auto before = f.image(0, 1);
     append(8, 0, 0);
     require(f.image(0, 1) == before && f.lane(0).frontier() == 64, "padding wrote or published");
@@ -815,6 +863,8 @@ void qualify(KvCacheFormat codec, hipStream_t stream) {
     f.append(2, 4, std::array{2, 4}, std::array{2U, 4U}, 3, -1, true, true);
     f.compare_page(0, 1, 4);
     f.compare_page(1, 0, 4);
+    f.compare_ring(0, 64, 68);
+    f.compare_ring(1, 0, 4);
     // Selection runs over pending bytes, but even a successfully replayed selector
     // must publish nothing when the round accepts no speculative columns.
     f.append(2, 4, std::array{1, 4}, std::array{0U, 0U}, 4, -1, false, true);
@@ -872,9 +922,11 @@ void timing(KvCacheFormat codec, hipStream_t stream) {
                                                      .logical_page_capacity = 1,
                                                      .table_rows            = 1,
                                                      .planes = qsa::qsa_paged_plane_specs(spec)});
+    const auto ring   = builder.add(qsa::qsa_open_block_bytes(1, 1), 256, "open-block ring");
     DeviceBuffer storage(builder.finish());
     PagedKVPool pool({storage.data(), storage.size()}, layout);
-    const auto layer = qsa::bind_qsa_paged_layer(pool, spec, 0);
+    const auto layer =
+        qsa::bind_qsa_paged_layer(pool, spec, 0, ring.bind({storage.data(), storage.size()}));
     HIP_CHECK(hipMemsetAsync(layer.block_tables().data, 0, layer.block_tables().bytes(), stream));
     hipEvent_t start, stop;
     HIP_CHECK(hipEventCreate(&start));
@@ -938,11 +990,12 @@ void timing(KvCacheFormat codec, hipStream_t stream) {
 }
 
 void qualify_native_plan() {
-    for (const auto [codec, expected] : {std::pair{KvCacheFormat::Nvfp4, 10'192'158'720ULL},
-                                         std::pair{KvCacheFormat::TqK4V3, 8'933'867'520ULL}}) {
+    for (const auto [codec, expected] : {std::pair{KvCacheFormat::Nvfp4, 6'710'886'400ULL},
+                                         std::pair{KvCacheFormat::TqK4V3, 5'452'595'200ULL}}) {
         LayoutBuilder builder;
         const auto plan = state::plan_qsa_cache(builder, codec, 1'048'576, 16'384, kBatch);
-        require(plan.storage.payload_bytes() == expected && builder.finish() > expected,
+        require(plan.storage.payload_bytes() == expected && builder.finish() > expected &&
+                    plan.open_blocks.bytes == kBatch * 16U * kLayers * 268U,
                 "native QSA context payload (excluding table/alignment) mismatch");
     }
 }

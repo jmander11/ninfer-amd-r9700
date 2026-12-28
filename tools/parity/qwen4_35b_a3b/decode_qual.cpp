@@ -74,6 +74,13 @@ public:
         const int ple = program.forward_.spec_ ? program.feeder_.committed_conv_slot(lane) : lane;
         copy(s.ple_history_.slice(2, ple, 1));
         copy(s.tail(lane));
+        // Raw index keys and positions of the unsealed block; unused slots stay zero.
+        const auto open = s.active(lane).open_block(frontier);
+        if (open.bytes > open_bytes) throw std::logic_error("bad fixture QSA layer count");
+        std::memset(out, 0, open_bytes);
+        if (open.bytes)
+            HIP_CHECK(hipMemcpyAsync(out, open.data, open.bytes, hipMemcpyDeviceToHost, s.stream_));
+        out += open_bytes;
         const auto pages = pages_for_tokens(frontier);
         std::memset(out + pages * page_bytes, 0, (2 - pages) * page_bytes);
         for (unsigned i = 0; i < pages; ++i)
@@ -86,10 +93,11 @@ public:
         const auto layout = plan_qsa_cache(builder, KvCacheFormat::Nvfp4, kPagedKVPageSize, 1, 1);
         unsigned index    = 0;
         for (const auto& plane : layout.storage.planes) {
-            const auto& p        = plane.spec;
-            const auto elem      = dtype_size(p.dtype);
-            const auto row       = elem * p.leading_extent;
-            const unsigned count = index >= 4 * kQsaLayers && (index - 4 * kQsaLayers) % 3 == 2
+            const auto& p   = plane.spec;
+            const auto elem = dtype_size(p.dtype);
+            const auto row  = elem * p.leading_extent;
+            // The sealed-key planes follow the core planes: only complete blocks are committed.
+            const unsigned count = index >= 4 * kQsaLayers
                                        ? committed / ops::kQsaBlockTokens * ops::kQsaBlockTokens
                                        : committed;
             for (int h = 0; h < p.head_extent; ++h) {
@@ -192,11 +200,14 @@ public:
         f.profile_ = profile;
     }
 
-    static constexpr std::size_t page_bytes = 9720 * kPagedKVPageSize;
+    static constexpr std::size_t page_bytes = 6400 * kPagedKVPageSize;
+    static constexpr std::size_t open_bytes =
+        (ops::kQsaBlockTokens - 1) * ops::qsa_open_slot_bytes(kQsaLayers);
     static constexpr std::size_t bytes =
         kGdnLayers * (kGdnConvChannels * (kGdnConvKernel - 1) * sizeof(std::uint16_t) +
                       kGdnHeadDim * kGdnHeadDim * kGdnValueHeads * sizeof(float)) +
-        (ops::kPleHistory * kPleChannels + kTokenDomain) * sizeof(std::uint16_t) + 2 * page_bytes;
+        (ops::kPleHistory * kPleChannels + kTokenDomain) * sizeof(std::uint16_t) + open_bytes +
+        2 * page_bytes;
 };
 } // namespace ninfer::targets::qwen4
 

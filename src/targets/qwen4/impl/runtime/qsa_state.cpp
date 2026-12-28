@@ -60,16 +60,18 @@ QsaCacheLayout plan_qsa_cache(LayoutBuilder& builder, KvCacheFormat codec,
         .value_group           = 16,
         .plane_layouts = {TokenFastestHeadMajor, FeatureFastestPageMajor, FeatureFastestPageMajor},
     };
-    return {core,
-            plan_paged_kv_pool(builder, {.page_group_count      = core.page_group_count,
-                                         .logical_page_capacity = core.logical_page_capacity,
-                                         .table_rows            = table_rows,
-                                         .planes = ops::qsa_paged_plane_specs(core)}),
-            max_context};
+    auto storage = plan_paged_kv_pool(builder, {.page_group_count      = core.page_group_count,
+                                                .logical_page_capacity = core.logical_page_capacity,
+                                                .table_rows            = table_rows,
+                                                .planes = ops::qsa_paged_plane_specs(core)});
+    const auto open_blocks =
+        builder.add(ops::qsa_open_block_bytes(layers, table_rows), 256, "QSA open-block ring");
+    return {core, std::move(storage), open_blocks, max_context};
 }
 
 QsaCache::QsaCache(DeviceSpan backing, const QsaCacheLayout& layout, hipStream_t stream)
-    : pool_(backing, layout.storage), max_context_(layout.max_context), stream_(stream) {
+    : pool_(backing, layout.storage), open_blocks_(layout.open_blocks.bind(backing)),
+      max_context_(layout.max_context), stream_(stream) {
     check_context(max_context_);
     const int layers = layout.core.layer_count;
     if (stream_ == nullptr || layers < kQsaLayers || layers > kMaxQsaPoolLayers ||
@@ -78,7 +80,7 @@ QsaCache::QsaCache(DeviceSpan backing, const QsaCacheLayout& layout, hipStream_t
             "QSA cache requires the target geometry and an explicit stream");
     layers_.reserve(static_cast<std::size_t>(layers));
     for (int l = 0; l < layers; ++l)
-        layers_.push_back(ops::bind_qsa_paged_layer(pool_, layout.core, l));
+        layers_.push_back(ops::bind_qsa_paged_layer(pool_, layout.core, l, open_blocks_));
     check_hip(hipEventCreateWithFlags(&results_done_, hipEventDisableTiming | hipEventBlockingSync),
               "create QSA result fence");
 }
@@ -166,9 +168,50 @@ void QsaLane::pack_mapped_page_to_host(std::uint32_t page, std::span<std::byte> 
                                        cache_->stream());
 }
 
+namespace {
+
+constexpr std::uint32_t kBlock = ops::kQsaBlockTokens;
+static_assert(ops::kQsaOpenSlots % kBlock == 0 &&
+              ops::kQsaOpenColumns + kBlock - 1 <= ops::kQsaOpenSlots &&
+              ops::kQsaMaximumVerifyWidth <= ops::kQsaOpenColumns);
+
+} // namespace
+
+bool QsaLane::open_block_kept(std::uint32_t frontier) const noexcept {
+    return frontier % kBlock == 0 || frontier - frontier % kBlock >= ring_floor_;
+}
+
+void QsaLane::open_round() noexcept {
+    // Draft steps and a narrow panel overwrite at most the slots sixteen below their own.
+    const std::uint32_t end = frontier_ + ops::kQsaMaximumVerifyWidth;
+    ring_floor_             = std::min(ring_floor_, frontier_);
+    if (end > ops::kQsaOpenSlots) ring_floor_ = std::max(ring_floor_, end - ops::kQsaOpenSlots);
+}
+
+void QsaLane::resolve_round(std::uint32_t count, std::uint32_t accept) noexcept {
+    const std::uint32_t end = frontier_ + count;
+    if (count > ops::kQsaOpenColumns) {
+        ring_floor_ = end - ops::kQsaOpenColumns; // a wide panel stores only its newest columns
+    } else if (end > ops::kQsaOpenSlots) {
+        ring_floor_ = std::max(ring_floor_, end - ops::kQsaOpenSlots);
+    }
+    frontier_ += accept;
+    if (!open_block_kept(frontier_)) healthy_ = false;
+}
+
+DeviceSpan QsaLane::open_block(std::uint32_t frontier) const {
+    const int row = allocation_.bound_row();
+    if (row < 0) throw std::logic_error("QSA open block requires a bound lane");
+    const auto slot  = ops::qsa_open_slot_bytes(cache_->layer_count());
+    const auto first = (frontier - frontier % kBlock) % ops::kQsaOpenSlots;
+    return {static_cast<std::byte*>(cache_->open_blocks_.data) +
+                (static_cast<std::size_t>(row) * ops::kQsaOpenSlots + first) * slot,
+            (frontier % kBlock) * slot};
+}
+
 void QsaLane::truncate(std::uint32_t retained) {
     require_settled();
-    if (retained > frontier_)
+    if (retained > frontier_ || !open_block_kept(retained))
         throw std::logic_error("QSA cannot truncate to the requested settled prefix");
     if (retained == frontier_) return;
     check_generation(generation_);
@@ -183,7 +226,8 @@ void QsaLane::install_frontier(std::uint32_t frontier) {
         throw std::logic_error("QSA continuation exceeds its destination mapping");
     check_generation(generation_);
     ++generation_;
-    frontier_ = frontier;
+    frontier_   = frontier;
+    ring_floor_ = frontier - frontier % kBlock;
 }
 
 QsaLayerRead::QsaLayerRead(const ops::QsaPagedLayer& layer, const QsaLane& lane)
@@ -225,7 +269,8 @@ QsaAppendBatch::QsaAppendBatch(QsaCache& cache, std::span<const QsaAppendRequest
         work.panel.slots.ne[1] != static_cast<int>(rows_) || work.host_lanes.size() < rows_ ||
         work.host_results.size() < rows_)
         throw std::invalid_argument("QSA transaction workspace does not match its packed batch");
-    ops::qsa_validate_append_workspace(work.panel, work.represented_k, cache.pool_, stream_);
+    ops::qsa_validate_append_workspace(work.panel, work.represented_k, cache.pool_,
+                                       cache.open_blocks_, stream_);
     for (std::size_t i = 0; i < rows_; ++i) {
         const auto [lane, count] = requests[i];
         if (lane == nullptr || lane->cache_ != &cache || !lane->healthy_ || lane->busy_ ||
@@ -250,6 +295,7 @@ QsaAppendBatch::QsaAppendBatch(QsaCache& cache, std::span<const QsaAppendRequest
         auto& lane = *members_[i].lane;
         ++lane.generation_;
         lane.busy_ = true;
+        lane.open_round();
     }
 }
 
@@ -448,7 +494,7 @@ void QsaAppendBatch::finish(std::span<const std::uint32_t> accept) {
             accept[i] > static_cast<std::uint32_t>(count)) {
             m.lane->healthy_ = false;
         } else {
-            m.lane->frontier_ += accept[i];
+            m.lane->resolve_round(static_cast<std::uint32_t>(count), accept[i]);
         }
     }
     close(false);

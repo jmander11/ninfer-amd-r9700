@@ -22,6 +22,7 @@ using enum QsaSelectBudget;
 constexpr int kDim = 128, kHeads = 4, kPage = 64;
 constexpr int kNative = 1'048'576;
 using Key             = std::array<float, kDim>;
+using StoredKey       = std::array<std::uint16_t, kDim>; // a sealed key as the page holds it
 using Query           = std::array<std::uint16_t, kDim * kHeads>;
 using Weight          = std::array<std::uint16_t, kDim>;
 
@@ -87,7 +88,10 @@ Fp8KInt4VPagedKVSpec spec(int context, int rows) {
 
 struct Storage {
     PagedKVPoolLayout layout;
+    LayoutRegion ring;
     DeviceBuffer data;
+
+    [[nodiscard]] DeviceSpan open_blocks() const { return ring.bind({data.data(), data.size()}); }
 
     explicit Storage(const Fp8KInt4VPagedKVSpec& shape) {
         LayoutBuilder b;
@@ -95,12 +99,16 @@ struct Storage {
                                         .logical_page_capacity = shape.logical_page_capacity,
                                         .table_rows            = shape.table_rows,
                                         .planes                = qsa_paged_plane_specs(shape)});
+        ring   = b.add(qsa_open_block_bytes(shape.layer_count, shape.table_rows), 256,
+                       "open-block ring");
         data   = DeviceBuffer(b.finish());
     }
 };
 
-// Seed the represented (FP32) sealed-key boundary without running the unrelated
-// core append for up to 1M slots. S7a qualifies the producer; the append qualifier
+// Seed the stored BF16 sealed-key boundary without running the unrelated
+// core append for up to 1M slots. `logical` holds the stored values widened to FP32: an
+// upload rounds a fixture key to BF16 and keeps the rounded value for the oracle. S7a
+// qualifies the producer; the append qualifier
 // exercises the actual append->select transaction and graph integration.
 struct Cache {
     const Fp8KInt4VPagedKVSpec shape;
@@ -115,7 +123,8 @@ struct Cache {
     Cache(int context, int rows, bool exact_ties)
         : shape(spec(context, rows)), storage(shape),
           pool({storage.data.data(), storage.data.size()}, storage.layout),
-          layer(bind_qsa_paged_layer(pool, shape, 0)), tables(shape.page_group_count),
+          layer(bind_qsa_paged_layer(pool, shape, 0, storage.open_blocks())),
+          tables(shape.page_group_count),
           logical(static_cast<std::size_t>(shape.page_group_count) * 16),
           pages(static_cast<int>(shape.logical_page_capacity)), ties(exact_ties) {
         unsigned rng = 0xc3815890;
@@ -138,19 +147,28 @@ struct Cache {
         upload_tables();
     }
 
-    void upload_keys() const {
-        auto physical = logical;
+    static StoredKey store(Key& key) {
+        StoredKey stored;
+        for (int f = 0; f < kDim; ++f) key[f] = bf16(stored[f] = word(key[f]));
+        return stored;
+    }
+
+    void upload_keys() {
+        std::vector<StoredKey> physical(logical.size());
         for (std::size_t p = 0; p < tables.size(); ++p)
-            std::copy_n(logical.data() + p * 16, 16, physical.data() + tables[p] * 16);
+            for (int j = 0; j < 16; ++j) physical[tables[p] * 16 + j] = store(logical[p * 16 + j]);
+        require(layer.block_keys().bytes() == physical.size() * sizeof(StoredKey),
+                "sealed plane is not BF16 [128,16]");
         HIP_CHECK(hipMemcpy(layer.block_keys().data, physical.data(), layer.block_keys().bytes(),
                             hipMemcpyHostToDevice));
     }
 
     void overwrite_key(int r, int block, const Key& key) {
-        logical[r * pages * 16 + block] = key;
-        const int page                  = tables[r * pages + block / 16];
-        auto* dst = static_cast<Key*>(layer.block_keys().data) + page * 16 + block % 16;
-        HIP_CHECK(hipMemcpy(dst, key.data(), sizeof(Key), hipMemcpyHostToDevice));
+        auto& kept = logical[r * pages * 16 + block] = key;
+        const auto stored                            = store(kept);
+        const int page                               = tables[r * pages + block / 16];
+        auto* dst = static_cast<StoredKey*>(layer.block_keys().data) + page * 16 + block % 16;
+        HIP_CHECK(hipMemcpy(dst, stored.data(), sizeof(StoredKey), hipMemcpyHostToDevice));
     }
 
     void upload_tables() const {
@@ -325,8 +343,9 @@ struct Panel {
                 }
                 // Bound the dot using sum(abs(products)), not abs(dot). Propagate
                 // uncertainty through each ReLU before bounding the head sum.
-                // BF16 operands: each factor is rounded to 8 significant bits (relative
-                // error at most 2^-9), so a product is off by less than 2^-7.9 of itself.
+                // BF16 operands: the query is rounded to 8 significant bits (relative error
+                // at most 2^-9) and the stored key is exact, so a product is off by at most
+                // 2^-9 of itself. The bound keeps the former two-rounding margin.
                 if (precision == QsaBlockScore::Bf16 && w > kQsaMaximumVerifyWidth)
                     input_error += 0x1p-7 * magnitude;
                 const double error = input_error + dot_gamma * (magnitude + input_error);
@@ -381,7 +400,7 @@ void cancellation_case(hipStream_t stream) {
     Cache cache(visible, 1, false);
     // The first 511 blocks are well-separated. For the final seat the mathematical
     // winner (block 511) has 62 small products between large opposing terms. In
-    // feature order a serial FP32 dot can lose them all. Both inputs are exact FP32.
+    // feature order a serial FP32 dot can lose them all. Both inputs are exact BF16.
     std::ranges::fill(cache.logical, Key{});
     for (int i = 0; i < cutoff - 1; ++i) cache.logical[i][64] = 1.F;
     auto& cancel = cache.logical[cutoff - 1];
@@ -470,7 +489,7 @@ void hf_comparison(hipStream_t stream) {
     HIP_CHECK(hipMemsetAsync(core.data, 0, core.bytes(), stream));
     HIP_CHECK(hipMemsetAsync(core_weight.data, 0, core_weight.bytes(), stream));
 
-    auto physical = cache.logical;
+    std::vector<StoredKey> physical(cache.logical.size());
     for (const auto& fixture : kHfCases) {
         for (int a = 0; a < 3; ++a)
             std::iota(positions.data() + a * n, positions.data() + (a + 1) * n,
@@ -486,10 +505,12 @@ void hf_comparison(hipStream_t stream) {
                                  cache.layer.block_keys().bytes(), hipMemcpyDeviceToHost, stream));
         HIP_CHECK(hipStreamSynchronize(stream));
         require(result.status == 0 && result.count == n, "HF fixture append failed");
-        // The Op oracle consumes the represented FP32 sealed boundary as usual.
+        // The Op oracle consumes the stored BF16 sealed boundary as usual.
         // The separate HF comparison starts instead from the identical BF16 raw inputs.
         for (int p = 0; p < cache.pages; ++p)
-            std::copy_n(physical.data() + cache.tables[p] * 16, 16, cache.logical.data() + p * 16);
+            for (int j = 0; j < 16; ++j)
+                std::ranges::transform(physical[cache.tables[p] * 16 + j],
+                                       cache.logical[p * 16 + j].begin(), bf16);
         for (int w : {1, 9}) {
             Panel p(stream, cache, w, 1, n, Blocks512);
             p.row(0, 0, n - 1, 1);
@@ -628,12 +649,15 @@ void qualify(hipStream_t stream) {
         invalid.pos[(1 * 3 + 1) * 8]     = kNative;
         invalid.host_query[2 * 8 + 1][0] = 0x7fc0;
         invalid.stage();
-        rejects([&] {
-            const Tensor alias(cache.layer.positions().data, DType::I32, {8, 5});
-            qsa_index_select(invalid.query, invalid.weight, invalid.panel, cache.layer,
-                             invalid.budget, invalid.limit, invalid.ids, alias, invalid.scratch,
-                             stream);
-        });
+        for (void* persistent :
+             {cache.layer.block_keys().data, cache.layer.open_block_storage().data}) {
+            rejects([&] {
+                const Tensor alias(persistent, DType::I32, {8, 5});
+                qsa_index_select(invalid.query, invalid.weight, invalid.panel, cache.layer,
+                                 invalid.budget, invalid.limit, invalid.ids, alias, invalid.scratch,
+                                 stream);
+            });
+        }
         invalid.select();
         invalid.status(std::array<unsigned, 5>{
             0, Fp8Int4KvAppendInvalidPosition, Fp8Int4KvAppendNonfiniteInput,

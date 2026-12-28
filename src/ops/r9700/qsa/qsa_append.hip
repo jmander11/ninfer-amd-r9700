@@ -111,18 +111,33 @@ __global__ void complete_append(const QsaAppendLane* lanes, QsaAppendResult* res
     if (r < rows) results[r].completed_round = lanes[r].round_id;
 }
 
-struct Sidecars {
-    hip_bfloat16* raw;
-    std::int32_t* positions;
-    float* sealed;
+// Bound device view of one layer's QsaOpenBlocks.
+struct Ring {
+    std::byte* data;
+    std::size_t slot_stride;
+    std::size_t row_stride;
 };
 
+__device__ std::byte* ring_entry(const Ring& ring, int table_row, int slot) {
+    return ring.data + static_cast<std::size_t>(table_row) * ring.row_stride +
+           static_cast<std::size_t>(slot % kQsaOpenSlots) * ring.slot_stride;
+}
+
+__device__ hip_bfloat16* ring_key(const Ring& ring, int table_row, int slot) {
+    return reinterpret_cast<hip_bfloat16*>(ring_entry(ring, table_row, slot));
+}
+
+__device__ std::int32_t* ring_position(const Ring& ring, int table_row, int slot) {
+    return reinterpret_cast<std::int32_t*>(ring_entry(ring, table_row, slot) +
+                                           kQsaIndexHeadDim * sizeof(hip_bfloat16));
+}
+
 __global__ void prepare_keys(Columns cols, const hip_bfloat16* k, const hip_bfloat16* k_norm,
-                             const hip_bfloat16* index_k, hip_bfloat16* represented_k,
-                             Sidecars state) {
-    const int row = static_cast<int>(blockIdx.y);
-    const int col = static_cast<int>(blockIdx.x) / kQsaKvHeads;
-    if (col >= cols.results[row].count) return;
+                             const hip_bfloat16* index_k, hip_bfloat16* represented_k, Ring ring) {
+    const int row   = static_cast<int>(blockIdx.y);
+    const int col   = static_cast<int>(blockIdx.x) / kQsaKvHeads;
+    const int count = cols.results[row].count;
+    if (col >= count) return;
     const int head    = static_cast<int>(blockIdx.x) % kQsaKvHeads;
     const int f       = static_cast<int>(threadIdx.x);
     const int token   = row * cols.width + col;
@@ -131,19 +146,17 @@ __global__ void prepare_keys(Columns cols, const hip_bfloat16* k, const hip_bflo
     const float gamma = 1.0F + static_cast<float>(k_norm[f]);
     const auto* pos   = position(cols, row, col);
     if (head == 0) {
-        const int slot    = cols.slots[token];
-        const int in_page = slot % kPagedKVPageSize;
-        const auto page =
-            static_cast<std::size_t>(physical_page(cols, cols.lanes[row].table_row, slot));
+        // The newest columns have distinct ring slots. Sealing has already run.
+        const bool keep     = col >= count - kQsaOpenColumns;
+        const int slot      = cols.slots[token];
+        const int table_row = cols.lanes[row].table_row;
         if (f < kQsaIndexHeadDim) {
             const auto index = index_k[token * kQsaIndexHeadDim + f];
-            state.raw[(page * kPagedKVPageSize + in_page) * kQsaIndexHeadDim + f] = index;
+            if (keep) ring_key(ring, table_row, slot)[f] = index;
             if (!isfinite(static_cast<float>(index)))
                 atomicOr(&cols.results[row].status, Fp8Int4KvAppendNonfiniteInput);
         }
-        if (f < kAxes) {
-            state.positions[(page * kAxes + f) * kPagedKVPageSize + in_page] = pos[f * cols.width];
-        }
+        if (keep && f < kAxes) ring_position(ring, table_row, slot)[f] = pos[f * cols.width];
     }
     __shared__ float partial[kQsaHeadDim / kWave];
     __shared__ float normed[2 * kWave];
@@ -172,7 +185,10 @@ __global__ void prepare_keys(Columns cols, const hip_bfloat16* k, const hip_bflo
     }
 }
 
-__global__ void seal_blocks(Columns cols, Sidecars state, const hip_bfloat16* weight) {
+// Runs before prepare_keys of the same append: a slot before the row's first position is
+// read from the ring as the previous appends left it, a later one from this panel.
+__global__ void seal_blocks(Columns cols, const hip_bfloat16* index_k, Ring ring,
+                            hip_bfloat16* sealed_pages, const hip_bfloat16* weight) {
     const int row = static_cast<int>(blockIdx.y);
     const int col =
         static_cast<int>(blockIdx.x) * kSealWaves + static_cast<int>(threadIdx.x) / kWave;
@@ -184,20 +200,25 @@ __global__ void seal_blocks(Columns cols, Sidecars state, const hip_bfloat16* we
     // another wave may already be reporting that error for this row.
     const unsigned status = lane == 0 ? atomicOr(&cols.results[row].status, 0U) : 0U;
     if (__shfl(status, 0, kWave) != 0) return;
-    const auto page =
-        static_cast<std::size_t>(physical_page(cols, cols.lanes[row].table_row, slot));
-    const int in_page = slot % kPagedKVPageSize;
-    const int first   = in_page - (kQsaBlockTokens - 1);
-    const auto* raw   = state.raw + (page * kPagedKVPageSize + first) * kQsaIndexHeadDim;
+    const int table_row = cols.lanes[row].table_row;
+    const auto page     = static_cast<std::size_t>(physical_page(cols, table_row, slot));
+    const int first     = slot % kPagedKVPageSize - (kQsaBlockTokens - 1);
+    const int first_col = col - (kQsaBlockTokens - 1);
+    const hip_bfloat16* raw[kQsaBlockTokens];
+#pragma unroll
+    for (int j = 0; j < kQsaBlockTokens; ++j) {
+        raw[j] = first_col + j >= 0
+                     ? index_k + (row * cols.width + first_col + j) * kQsaIndexHeadDim
+                     : ring_key(ring, table_row, slot - (kQsaBlockTokens - 1) + j);
+    }
     float x[kQsaIndexHeadDim / kWave];
     float norm2 = 0.0F;
 #pragma unroll
     for (int group = 0; group < kQsaIndexHeadDim / kWave; ++group) {
         const int f = lane + group * kWave;
-        float sum   = static_cast<float>(raw[f]);
+        float sum   = static_cast<float>(raw[0][f]);
 #pragma unroll
-        for (int j = 1; j < kQsaBlockTokens; ++j)
-            sum += static_cast<float>(raw[f + j * kQsaIndexHeadDim]);
+        for (int j = 1; j < kQsaBlockTokens; ++j) sum += static_cast<float>(raw[j][f]);
         x[group] = static_cast<float>(hip_bfloat16(sum * 0.25F));
         norm2    = fmaf(x[group], x[group], norm2);
     }
@@ -206,23 +227,33 @@ __global__ void seal_blocks(Columns cols, Sidecars state, const hip_bfloat16* we
 #pragma unroll
     for (int group = 0; group < kQsaIndexHeadDim / kWave; ++group)
         x[group] *= inv * (1.0F + static_cast<float>(weight[lane + group * kWave]));
+    const int axis = lane % kAxes;
+    const std::int32_t first_position =
+        first_col >= 0 ? position(cols, row, first_col)[axis * cols.width]
+                       : ring_position(ring, table_row, slot - (kQsaBlockTokens - 1))[axis];
     float sine, cosine;
-    index_rope_coefficients(
-        state.positions[(page * kAxes + lane % kAxes) * kPagedKVPageSize + first], lane, sine,
-        cosine);
+    index_rope_coefficients(first_position, lane, sine, cosine);
     const float first_half = x[0];
     x[0]                   = first_half * cosine - x[1] * sine;
     x[1]                   = x[1] * cosine + first_half * sine;
+    // The page keeps BF16_rne of the FP32 key. Rounding keeps a nonfinite value nonfinite, so
+    // the test below also covers the FP32 result.
+    hip_bfloat16 stored[kQsaIndexHeadDim / kWave];
+#pragma unroll
+    for (int group = 0; group < kQsaIndexHeadDim / kWave; ++group) {
+        stored[group] = hip_bfloat16(x[group]);
+        x[group]      = static_cast<float>(stored[group]);
+    }
     if (__ballot(!isfinite(norm2) || !isfinite(x[0]) || !isfinite(x[1]) || !isfinite(x[2]) ||
                  !isfinite(x[3])) != 0) {
         if (lane == 0) atomicOr(&cols.results[row].status, Fp8Int4KvAppendNonfiniteInput);
         return;
     }
     auto* sealed =
-        state.sealed + (page * kQsaPageBlocks + first / kQsaBlockTokens) * kQsaIndexHeadDim;
+        sealed_pages + (page * kQsaPageBlocks + first / kQsaBlockTokens) * kQsaIndexHeadDim;
 #pragma unroll
     for (int group = 0; group < kQsaIndexHeadDim / kWave; ++group)
-        sealed[lane + group * kWave] = x[group];
+        sealed[lane + group * kWave] = stored[group];
 }
 
 template <class T>
@@ -259,13 +290,14 @@ void check_panel_aliases(const std::array<ByteRange, 3>& inputs, ByteRange resul
 }
 
 void check_workspace_aliases(const QsaAppendPanel& panel, const Tensor& rep,
-                             const PagedKVPool& pool) {
+                             const PagedKVPool& pool, DeviceSpan open_blocks) {
     const auto inputs      = panel_inputs(panel);
     const auto represented = range(rep), results = result_range(panel);
     check_panel_aliases(inputs, results);
     disjoint(represented, results);
     for (auto r : inputs) disjoint(represented, r);
-    check_pool_aliases(pool, std::array{inputs[0], inputs[1], inputs[2], results, represented});
+    check_layer_aliases(pool, open_blocks,
+                        std::array{inputs[0], inputs[1], inputs[2], results, represented});
 }
 
 void check_rep(const QsaAppendPanel& panel, const Tensor& rep) {
@@ -288,10 +320,11 @@ void qsa_prepare_append(const QsaAppendPanel& panel, const PagedKVPool& pool, hi
 }
 
 void qsa_validate_append_workspace(const QsaAppendPanel& panel, const Tensor& represented_k,
-                                   const PagedKVPool& pool, hipStream_t stream) {
+                                   const PagedKVPool& pool, DeviceSpan open_blocks,
+                                   hipStream_t stream) {
     (void)bind_columns(panel, pool.block_tables(), stream);
     check_rep(panel, represented_k);
-    check_workspace_aliases(panel, represented_k, pool);
+    check_workspace_aliases(panel, represented_k, pool, open_blocks);
 }
 
 void qsa_complete_append(const QsaAppendPanel& panel, hipStream_t stream) {
@@ -326,9 +359,9 @@ void qsa_validate_append_layer(const Tensor& k, const Tensor& v, const Tensor& i
         disjoint(r, results);
         for (auto p : panel_ranges) disjoint(r, p);
     }
-    check_pool_aliases(*layer.pool_,
-                       std::array{panel_ranges[0], panel_ranges[1], panel_ranges[2], rep, results,
-                                  inputs[0], inputs[1], inputs[2], inputs[3], inputs[4]});
+    check_layer_aliases(*layer.pool_, layer.open_block_storage(),
+                        std::array{panel_ranges[0], panel_ranges[1], panel_ranges[2], rep, results,
+                                   inputs[0], inputs[1], inputs[2], inputs[3], inputs[4]});
 }
 
 void qsa_state_append(const Tensor& k, const Tensor& v, const Tensor& index_k, const Tensor& k_norm,
@@ -339,14 +372,14 @@ void qsa_state_append(const Tensor& k, const Tensor& v, const Tensor& index_k, c
     const auto cols = bind_columns(panel, layer.block_tables(), stream);
     const int w = cols.width, b = panel.slots.ne[1];
     constexpr auto dim = kQsaHeadDim, heads = kQsaKvHeads;
-    const auto state   = Sidecars{static_cast<hip_bfloat16*>(layer.index_keys().data),
-                                  static_cast<std::int32_t*>(layer.positions().data),
-                                  static_cast<float*>(layer.block_keys().data)};
+    const auto& open = layer.open_blocks();
+    const Ring ring{open.data, open.slot_stride, open.row_stride};
+    const auto* index  = static_cast<const hip_bfloat16*>(index_k.data);
     const auto& core   = layer.core();
     const auto* values = static_cast<const hip_bfloat16*>(v.data);
     auto* keys         = static_cast<hip_bfloat16*>(represented_k.data);
     std::array<Fp8Int4KvAppendArgs, kQsaMaximumBatch> args{};
-    const auto pages = static_cast<std::size_t>(layer.index_keys().ne[2]);
+    const auto pages = static_cast<std::size_t>(layer.block_keys().ne[2]);
     for (int row = 0; row < b; ++row) {
         const int offset = row * w * heads * dim;
         args[row]        = {
@@ -377,16 +410,16 @@ void qsa_state_append(const Tensor& k, const Tensor& v, const Tensor& index_k, c
             .key_scale_bits    = static_cast<std::uint16_t*>(core.key_scale_pages.data),
         };
     }
-    hipLaunchKernelGGL(prepare_keys, dim3(w * heads, b), dim3(dim), 0, stream, cols,
-                       static_cast<const hip_bfloat16*>(k.data),
-                       static_cast<const hip_bfloat16*>(k_norm.data),
-                       static_cast<const hip_bfloat16*>(index_k.data), keys, state);
-    HIP_CHECK(hipGetLastError());
-    HIP_CHECK(fp8_int4_kv_append(std::span(args.data(), static_cast<std::size_t>(b)), stream));
     hipLaunchKernelGGL(seal_blocks, dim3((w + kSealWaves - 1) / kSealWaves, b),
-                       dim3(kSealWaves * kWave), 0, stream, cols, state,
+                       dim3(kSealWaves * kWave), 0, stream, cols, index, ring,
+                       static_cast<hip_bfloat16*>(layer.block_keys().data),
                        static_cast<const hip_bfloat16*>(index_k_norm.data));
     HIP_CHECK(hipGetLastError());
+    hipLaunchKernelGGL(prepare_keys, dim3(w * heads, b), dim3(dim), 0, stream, cols,
+                       static_cast<const hip_bfloat16*>(k.data),
+                       static_cast<const hip_bfloat16*>(k_norm.data), index, keys, ring);
+    HIP_CHECK(hipGetLastError());
+    HIP_CHECK(fp8_int4_kv_append(std::span(args.data(), static_cast<std::size_t>(b)), stream));
 }
 
 } // namespace ninfer::ops

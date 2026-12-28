@@ -89,7 +89,12 @@ reduced FP32 V output before the gate. The indexer is not quantized or Hadamard-
 
 Only the accepted frontier makes a provisional sealed key visible. An unfinished block may
 share a mapped page with rejected bytes; selection consults the causal complete-block count,
-and overwriting the block's fourth slot re-seals it from the current raw keys. The bounded
+and overwriting the block's fourth slot re-seals it from the current raw keys. Pages store
+only the sealed key in BF16 (64 bytes per token and layer): the FP32 result of sealing rounded
+to nearest even, a deliberate lossy deviation from FP32 scoring inputs, so blocks near the
+selection cutoff may swap. The raw keys and positions of the
+newest slots stay in a small per-lane ring until their block is sealed, and the unsealed
+block's entries travel with every continuation image. The bounded
 selector, typed page reads, separate core/index arithmetic profiles and failure rules are in
 the [QSA page/Op contract](paged-kv-cache.md#qwen4-qsa-append-index-selection-and-selected-attention).
 
@@ -145,8 +150,9 @@ Exact retained reuse requires a matching full committed token frontier or an exa
 rewrite/rollback image. A strict suffix recomputes the tail; an exact hit may sample retained
 tail logits using the new request's policy. A new turn does not inherit request-local picker
 or sampling evidence. Live RAM suspension retains them because it resumes the same logical
-request. Persisted QSA images include both growing core KV and index sidecars; separate fixed
-continuation state captures GDN, PLE, logits, and optional DFlash ring/taps. No arbitrary
+request. Persisted QSA images include both growing core KV and sealed index keys; separate fixed
+continuation state captures GDN, PLE, logits, optional DFlash ring/taps and the raw index keys
+of the unsealed block. No arbitrary
 longest-common-prefix checkpoint or page-boundary reuse is licensed. See
 [continuation images](paged-kv-cache.md#qwen4-continuation-images).
 

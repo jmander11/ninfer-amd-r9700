@@ -8,11 +8,7 @@ namespace {
 
 // The generic pool has a 64-slot axis in every plane. A sealed-key page uses that axis
 // only for storage; the typed view below exposes sixteen 128-feature vectors instead.
-constexpr std::array<PagedKVPlaneSpec, 3> kIndexPlanes{{
-    {DType::BF16, kQsaIndexHeadDim, 1},
-    {DType::I32, 1, 3},
-    {DType::FP32, kQsaIndexHeadDim / kQsaBlockTokens, 1},
-}};
+constexpr PagedKVPlaneSpec kSealedPlane{DType::BF16, kQsaIndexHeadDim / kQsaBlockTokens, 1};
 
 void check_core_spec(const Fp8KInt4VPagedKVSpec& core) {
     using enum Fp8KInt4VPlaneLayout;
@@ -49,34 +45,36 @@ Tensor check_sidecar(const PagedKVPool& pool, std::size_t plane, const PagedKVPl
 std::vector<PagedKVPlaneSpec> qsa_paged_plane_specs(const Fp8KInt4VPagedKVSpec& core) {
     check_core_spec(core);
     auto planes = fp8_k_int4_v_paged_kv_plane_specs(core);
-    planes.reserve(planes.size() +
-                   static_cast<std::size_t>(core.layer_count) * kIndexPlanes.size());
-    for (int layer = 0; layer < core.layer_count; ++layer) {
-        planes.insert(planes.end(), kIndexPlanes.begin(), kIndexPlanes.end());
-    }
+    planes.insert(planes.end(), static_cast<std::size_t>(core.layer_count), kSealedPlane);
     return planes;
 }
 
 QsaPagedLayer bind_qsa_paged_layer(const PagedKVPool& pool, const Fp8KInt4VPagedKVSpec& core,
-                                   int layer) {
+                                   int layer, DeviceSpan open_blocks) {
     check_core_spec(core);
     const auto layers     = static_cast<std::size_t>(core.layer_count);
     const auto core_count = layers * kv_planes_per_layer(core.format);
-    if (pool.plane_count() != core_count + layers * kIndexPlanes.size() ||
+    if (pool.plane_count() != core_count + layers || pool.table_row_count() != core.table_rows ||
         !pool.block_tables().is_contiguous() || pool.block_tables().ne[2] != 1 ||
         pool.block_tables().ne[3] != 1) {
         throw std::invalid_argument("QSA pool does not match its plane or block-table inventory");
     }
+    if (open_blocks.data == nullptr ||
+        reinterpret_cast<std::uintptr_t>(open_blocks.data) % alignof(std::int32_t) != 0 ||
+        open_blocks.bytes != qsa_open_block_bytes(core.layer_count, core.table_rows)) {
+        throw std::invalid_argument("QSA open-block ring does not match its pool geometry");
+    }
     auto typed        = fp8_k_int4_v_paged_kv_layer_subrange(pool, core, 0, layer, 0);
     typed.block_table = {}; // a checked view of the pool, not any specific allocation
-    const auto base   = core_count + static_cast<std::size_t>(layer) * kIndexPlanes.size();
     const int pages   = static_cast<int>(pool.page_group_count());
+    const auto slot   = qsa_open_slot_bytes(core.layer_count);
     return {pool, typed,
-            check_sidecar(pool, base, kIndexPlanes[0])
-                .view({kQsaIndexHeadDim, kPagedKVPageSize, pages}),
-            check_sidecar(pool, base + 1, kIndexPlanes[1]).view({kPagedKVPageSize, 3, pages}),
-            check_sidecar(pool, base + 2, kIndexPlanes[2])
-                .view({kQsaIndexHeadDim, kQsaPageBlocks, pages})};
+            check_sidecar(pool, core_count + static_cast<std::size_t>(layer), kSealedPlane)
+                .view({kQsaIndexHeadDim, kQsaPageBlocks, pages}),
+            QsaOpenBlocks{static_cast<std::byte*>(open_blocks.data) +
+                              static_cast<std::size_t>(layer) * kQsaOpenEntryBytes,
+                          slot, kQsaOpenSlots * slot},
+            open_blocks};
 }
 
 } // namespace ninfer::ops

@@ -167,6 +167,8 @@ private:
                              hipMemcpyKind, hipStream_t);
     void open_image(int lane, int reserve_tokens, std::uint32_t frontier,
                     std::uint32_t mapped_pages);
+    // The lane's QSA ring entries of the unsealed block at `frontier`.
+    [[nodiscard]] DeviceSpan open_block(int lane, std::uint32_t frontier) const;
 
     int chunk_;
     ProgramMemory memory_;
