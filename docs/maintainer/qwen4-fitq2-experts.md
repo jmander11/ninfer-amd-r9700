@@ -4,7 +4,7 @@ An opt-in replacement of the routed NVFP4 expert records by the trellis-coded ex
 (format: `FORMAT.md` of github.com/Morrowmake/fitq, container version 2). The published checkpoint
 `Morrowmake/Qwen4-35B-A3B-FITQ2-3.75bpw` stores the routed experts at 3.61 bits per weight on average (codes fq2p5 to fq5,
 chosen per matrix) against 4.5 for the NVFP4 records. Everything else still comes from the `.ninfer` artifact: dense layers, the shared expert, the MTP
-layer and its experts, the output head.
+layer (its experts too, unless `PREFIX.mtp.*` exist, see below), the output head.
 
 Result so far (one R9700 at 210 W, MTP drafts, build of 2026-12-25):
 
@@ -33,7 +33,7 @@ python3 tools/convert/qwen4_35b_a3b/fitq2_experts.py records CHECKPOINT_DIR PREF
 ```
 
 It needs `fitq_manifest.json` and the shards that hold the routed experts. Supported: `packed` tensors
-`model.language_model.layers.N.mlp.experts.E.{gate_up,down}` with `tile_order: input_major`, codes fq2p5, fq3, fq3p5, fq4,
+`model.language_model.layers.N.mlp.experts.E.{gate_up,down}` with `tile_order: input_major`, codes fq1p75, fq2, fq2p5, fq3, fq3p5, fq4,
 fq4p5 or fq5, `rot_in = rot_out = 128`, the gate_up input signs shared by a layer.
 
 A layer whose shards are missing keeps the artifact's own records: pass the artifact and the absolute offset of
@@ -58,6 +58,10 @@ There is no flag yet. The variable also enlarges the expert workspace. Without i
   32 bytes (codes, units, where the down streams are), the FP32 row scales of both matrices, their output sign bits and the
   down input sign bits, plus the layer's gate_up input signs. The exact layout is at the top of the converter and of
   `src/ops/r9700/moe/moe_fitq.h`. It is loaded into VRAM as one buffer.
+
+- `PREFIX.mtp.records` and `PREFIX.mtp.side`, optional: the MTP layer's 256 experts. One code for all gate_up matrices and one for all down
+  matrices, so the records lie back to back without slots; the side file is one layer block without header or overflow streams. When they exist,
+  the artifact's NVFP4 MTP records are only validated, not uploaded. At 3 bits they take 291 MiB of VRAM instead of 432.
 
 ## Memory
 
@@ -95,7 +99,7 @@ exact FP64 weights they cost 1.0 to 1.1% relative error of a route's contributio
 
 - `tools/r9700/fitq_experts_check.hip` runs the kernels outside the engine against vectors from the converter's `vector`
   command (it needs numpy and the format's reference decoder): the emulated 8-bit path must agree to about 1e-4 (a few
-  rounding flips), the exact weights to about 1%. Covered: all six codes, experts with overflow streams, jobs of 16, 32 and 64.
+  rounding flips), the exact weights to about 1%. Covered: all eight codes, experts with overflow streams, jobs of 16, 32 and 64.
 - In the engine: the NLL comparison above (`POST /v1/score`, which runs the prefill path), a greedy reply, the decode sweep.
 - The 16 engine tests cover the default path only. Their parity panels hold NVFP4 expectations.
 

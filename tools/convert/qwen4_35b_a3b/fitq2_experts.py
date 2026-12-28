@@ -39,6 +39,8 @@ CODES = {
     "fq4": (3, 32),
     "fq4p5": (4, 36),
     "fq5": (5, 40),
+    "fq2": (6, 16),
+    "fq1p75": (7, 14),
 }
 GU_TILES, DN_TILES = (2 * INTER // 16) * (H // 16), (H // 16) * (INTER // 16)
 OFF_SIGN_IN = EXPERTS * 32

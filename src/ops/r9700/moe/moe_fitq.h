@@ -354,6 +354,14 @@ __global__ __launch_bounds__(256) void fitq_experts(Fitq p, Group g, Compact sha
         fitq_rows<32, 10, true, 2, 1, 4, 36, 7296, rows, cols, Panels>(streams + rt * 36, a, scale,
                                                                        lane, sums);
         break;
+    case 6:
+        fitq_rows<32, 8, true, 0, 1, 0, 16, 5760, rows, cols, Panels>(streams + rt * 16, a, scale,
+                                                                      lane, sums);
+        break;
+    case 7:
+        fitq_rows<32, 7, false, 0, 1, 0, 14, 3840, rows, cols, Panels>(streams + rt * 14, a, scale,
+                                                                       lane, sums);
+        break;
     default:
         fitq_rows<32, 8, true, 3, 4, 7, 40, 29312, rows, cols, Panels>(streams + rt * 40, a, scale,
                                                                        lane, sums);
