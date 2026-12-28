@@ -164,10 +164,8 @@ bool EngineProgram::start_resume(std::uint32_t lane, std::uint64_t owner,
                                                view.pages, self.device, saved.mapped_pages);
                 for (std::size_t i = 0; i < images.size(); ++i) {
                     if (images[i].empty()) continue;
-                    HIP_CHECK(hipMemcpyAsync(
-                        self.program.checkpoint_storage(lane, static_cast<int>(i)).data(),
-                        images[i].data(), images[i].size(), hipMemcpyHostToDevice,
-                        self.device.copy_stream));
+                    self.program.write_checkpoint(lane, static_cast<int>(i), images[i],
+                                                  self.device.copy_stream);
                 }
                 if (count_bytes) {
                     HIP_CHECK(hipMemcpyAsync(self.counts(lane).data, view.live_tail.data(),

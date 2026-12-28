@@ -34,6 +34,7 @@ qwen4::ProgramOptions program_options(const EngineOptions& o) {
     p.headroom_bytes       = o.kv_capacity.automatic_headroom_bytes;
     p.expert_route_profile = o.qwen4.expert_route_profile;
     p.retain_prefixes      = true;
+    p.host_checkpoints     = o.qwen4.prefix_checkpoint_memory != PrefixCheckpointMemory::Device;
     p.reserve_kv_ram_bytes = o.kv_ram_capacity_bytes;
     p.system_prompt_limit  = o.kv_ram_system_prompts;
     p.disk_capacity        = o.kv_disk_capacity_bytes;

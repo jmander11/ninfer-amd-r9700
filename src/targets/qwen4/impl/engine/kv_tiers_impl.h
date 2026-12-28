@@ -49,7 +49,8 @@ EngineProgram::Impl::DirectResult EngineProgram::Impl::spill_direct(std::uint32_
                 program.pack_continuation(lane, image, hipMemcpyDeviceToDevice, device.stream);
                 source.state[i] = image;
             } else {
-                source.state[i] = program.checkpoint_storage(lane, i == 2 ? 1 : 0);
+                source.state[i]      = program.checkpoint_storage(lane, i == 2 ? 1 : 0);
+                source.host_state[i] = program.checkpoints_on_host();
             }
         }
         if (!disk->begin_device_spill(source)) return DirectResult::Pending;
@@ -148,9 +149,7 @@ void EngineProgram::restore_disk_entry(std::uint32_t lane, std::uint64_t id,
         self.program.unpack_disk_image(lane, head, bytes, stream);
         if (rewrite) {
             const auto payload = saved.subspan(ContinuationHeader::kStorageBytes);
-            HIP_CHECK(hipMemcpyAsync(self.program.checkpoint_storage(lane, 0).data(),
-                                     payload.data(), payload.size(), hipMemcpyHostToDevice,
-                                     stream));
+            self.program.write_checkpoint(lane, 0, std::as_bytes(payload), stream);
             dst.rewrite_spec = rewrite;
         }
         dst.staged = head;

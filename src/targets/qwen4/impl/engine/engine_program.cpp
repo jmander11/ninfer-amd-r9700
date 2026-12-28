@@ -248,9 +248,8 @@ struct EngineProgram::Impl {
 
     void snapshot(std::uint32_t lane, int index, ContinuationHeader& header) {
         check_ledger(lane);
-        const auto image = program.checkpoint_storage(lane, index);
-        const auto next  = program.continuation_header(lane);
-        program.pack_continuation(lane, image, hipMemcpyDeviceToDevice, device.stream);
+        const auto next = program.continuation_header(lane);
+        program.save_checkpoint(lane, index);
         // Same-stream consumers are ordered; RAM readers wait on the compute frontier.
         header = next;
     }
@@ -1349,9 +1348,7 @@ std::uint64_t EngineProgram::Impl::capture(std::uint32_t lane, bool system, bool
             if (i == 0 && !cut)
                 program.pack_continuation(lane, payload, hipMemcpyDeviceToHost, device.copy_stream);
             else
-                HIP_CHECK(hipMemcpyAsync(
-                    payload.data(), program.checkpoint_storage(lane, i == 2 ? 1 : 0).data(),
-                    payload.size(), hipMemcpyDeviceToHost, device.copy_stream));
+                program.read_checkpoint(lane, i == 2 ? 1 : 0, payload, device.copy_stream);
         }
         if (!live_tail.empty()) {
             HIP_CHECK(hipMemcpyAsync(live_tail.data(), counts(lane).data, live_tail.size(),
@@ -1506,9 +1503,7 @@ void EngineProgram::restore_ram_entry(std::uint32_t lane, std::uint64_t id,
                                        header, payload, view.pages, self.device);
         if (keep_rewrite) {
             const auto rewrite = view.image(1).subspan(ContinuationHeader::kStorageBytes);
-            HIP_CHECK(hipMemcpyAsync(self.program.checkpoint_storage(lane, 0).data(),
-                                     rewrite.data(), rewrite.size(), hipMemcpyHostToDevice,
-                                     self.device.copy_stream));
+            self.program.write_checkpoint(lane, 0, rewrite, self.device.copy_stream);
             entry.rewrite_spec = plan.rewrite;
         }
         entry.staged = header;
@@ -1719,6 +1714,8 @@ MemorySummary EngineProgram::memory_summary() const {
     parts.push_back({"driver allowance (reserved)", mem.startup.driver_allowance_bytes});
     parts.push_back({"sampler (reserved)", mem.startup.sampler_bytes});
     parts.push_back({"KV RAM registration (reserved)", mem.startup.ram_registration_bytes});
+    parts.push_back(
+        {"prefix checkpoint registration (reserved)", mem.startup.checkpoint_registration_bytes});
     parts.push_back({"disk staging (reserved)", mem.startup.disk_staging_bytes});
     parts.push_back({"sampler token counts", self.layout.counts.region.bytes});
     parts.push_back({"sampler masks", self.layout.masks.region.bytes});
@@ -1742,6 +1739,13 @@ MemorySummary EngineProgram::memory_summary() const {
     if (!line.empty())
         out.runtime_memory_report.push_back("device buffers outside the runtime figure " +
                                             mib(uncounted_sum) + " MiB (MiB): " + line);
+    std::size_t pinned_sum = 0;
+    line                   = listed(mem.pinned_host, 0, pinned_sum);
+    if (!line.empty())
+        out.runtime_memory_report.push_back(
+            "pinned host memory instead of VRAM " + mib(pinned_sum) + " MiB (MiB; 2 images x " +
+            std::to_string(self.options.lanes) + " lanes x " +
+            mib(self.program.continuation_layout().bytes) + "): " + line);
     return out;
 }
 

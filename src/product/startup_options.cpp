@@ -34,7 +34,8 @@ bool parse_qwen4_startup_flag(Qwen4Options& options, std::string_view flag, int&
     if (flag != "--ngram-table" && flag != "--ngram-ram-capacity" &&
         flag != "--qsa-select-budget" && flag != "--expert-prefill-activation" &&
         flag != "--dense-prefill-activation" && flag != "--prefill-block-score" &&
-        flag != "--draft-head" && flag != "--speculation-log" && flag != "--expert-route-profile" &&
+        flag != "--draft-head" && flag != "--prefix-checkpoint-memory" &&
+        flag != "--speculation-log" && flag != "--expert-route-profile" &&
         flag != "--kv-idle-timeout" && flag != "--kv-idle-headroom") {
         return false;
     }
@@ -61,6 +62,11 @@ bool parse_qwen4_startup_flag(Qwen4Options& options, std::string_view flag, int&
         if (value != "full" && value != "q4")
             throw std::invalid_argument("--draft-head must be full or q4");
         options.draft_head = value == "q4" ? DraftHead::Q4 : DraftHead::Full;
+    } else if (flag == "--prefix-checkpoint-memory") {
+        if (value != "device" && value != "host")
+            throw std::invalid_argument("--prefix-checkpoint-memory must be device or host");
+        options.prefix_checkpoint_memory =
+            value == "host" ? PrefixCheckpointMemory::Host : PrefixCheckpointMemory::Device;
     } else if (flag == "--prefill-block-score") {
         if (value != "fp32" && value != "bf16")
             throw std::invalid_argument("--prefill-block-score must be fp32 or bf16");

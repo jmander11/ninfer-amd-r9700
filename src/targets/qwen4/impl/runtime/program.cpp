@@ -2,6 +2,7 @@
 #include "targets/qwen4/impl/runtime/expert_route_profile.h"
 
 #include "core/device.h"
+#include "core/host_memory.h"
 #include "core/startup_phase.h"
 #include "ninfer/ops/sampling.h"
 #include "targets/qwen4/impl/runtime/draft_round.h"
@@ -11,6 +12,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <numeric>
 #include <stdexcept>
 #include <thread>
@@ -91,6 +93,12 @@ StartupMemoryPlan plan_startup(const ProgramOptions& o, std::size_t continuation
             round_allocation((o.reserve_kv_ram_bytes / 4096 + 1) * 8) + 4 * kMiB;
         p.tier_host_bytes = o.reserve_kv_ram_bytes;
     }
+    if (o.retain_prefixes && o.host_checkpoints) {
+        // Pinned after the pool is sized, like the RAM tier: budget the mapping now.
+        p.checkpoint_host_bytes = 2 * static_cast<std::size_t>(o.lanes) * continuation_bytes;
+        p.checkpoint_registration_bytes =
+            round_allocation((p.checkpoint_host_bytes / 4096 + 1) * 8) + 4 * kMiB;
+    }
     if (o.disk_capacity) {
         LayoutBuilder layout;
         const auto qsa = plan_qsa_cache(layout, o.codec, kPagedKVPageSize, 1, 1, o.qsa_layers());
@@ -114,7 +122,8 @@ StartupMemoryPlan plan_startup(const ProgramOptions& o, std::size_t continuation
 } // namespace
 
 std::size_t StartupMemoryPlan::device_reservation_bytes() const {
-    return sampler_bytes + ram_registration_bytes + disk_staging_bytes + driver_allowance_bytes;
+    return sampler_bytes + ram_registration_bytes + checkpoint_registration_bytes +
+           disk_staging_bytes + driver_allowance_bytes;
 }
 
 Program::Program(DeviceContext& device, const ModelView& model, const ExpertRecordSource& records,
@@ -145,8 +154,12 @@ Program::Program(DeviceContext& device, const ModelView& model, const ExpertReco
       continuation_(state_.gdn_.conv_host_image_bytes(), state_.gdn_.recurrent_host_image_bytes(),
                     o.draft_tokens.value_or(0) > 0 && !o.mtp, o.mtp),
       continuation_binding_(next_continuation_binding()),
-      checkpoints_(o.retain_prefixes ? DeviceBuffer(2 * o.lanes * continuation_.bytes)
-                                     : DeviceBuffer{}),
+      checkpoints_(o.retain_prefixes && !o.host_checkpoints
+                       ? DeviceBuffer(2 * o.lanes * continuation_.bytes)
+                       : DeviceBuffer{}),
+      checkpoint_staging_(o.retain_prefixes && o.host_checkpoints
+                              ? DeviceBuffer(HostCheckpoints::kStagingSlots * continuation_.bytes)
+                              : DeviceBuffer{}),
       draft_ceiling_(o.draft_tokens.value_or(0)), adaptive_draft_(o.adaptive_draft) {
     forward_.dense_a8_         = o.dense_prefill_a8;
     forward_.block_score_bf16_ = o.block_score_bf16;
@@ -163,21 +176,24 @@ Program::Program(DeviceContext& device, const ModelView& model, const ExpertReco
     memory_.startup.dflash_workspace_bytes = forward_.dflash_workspace_bytes();
     const auto reserve    = o.headroom_bytes + memory_.startup.device_reservation_bytes();
     const auto ngram_peak = o.ngram_ram_bytes ? table_.resident_peak_bytes(o.ngram_ram_bytes) : 0;
-    if (ngram_peak > SIZE_MAX - memory_.startup.tier_host_bytes)
+    // Pinned later in this constructor (checkpoints) and by the Engine (tiers).
+    const auto checkpoint_host = memory_.startup.checkpoint_host_bytes;
+    if (memory_.startup.tier_host_bytes > SIZE_MAX - checkpoint_host ||
+        ngram_peak > SIZE_MAX - checkpoint_host - memory_.startup.tier_host_bytes)
         throw std::overflow_error("Qwen4 joint host byte budget");
+    const auto future_pinned = memory_.startup.tier_host_bytes + checkpoint_host;
     ResidentExpertOptions expert_options{.reserved_vram_bytes = reserve,
-                                         .future_host_bytes =
-                                             ngram_peak + memory_.startup.tier_host_bytes,
-                                         .future_pinned_bytes = memory_.startup.tier_host_bytes};
+                                         .future_host_bytes   = ngram_peak + future_pinned,
+                                         .future_pinned_bytes = future_pinned};
     memory_.context_tokens = o.context_tokens;
     memory_.headroom_bytes = o.headroom_bytes;
-    memory_.state_bytes =
-        state_layout.bytes + memory_.startup.dflash_state_bytes + checkpoints_.size();
-    memory_.forward_bytes = forward_layout.bytes + memory_.startup.dflash_workspace_bytes;
-    const auto lane_pages = pages_for_tokens(o.context_tokens);
-    const auto min_pages  = std::max(lane_pages, static_cast<std::uint32_t>(o.lanes));
-    const auto max_pages  = lane_pages * o.lanes;
-    const auto pool_bytes = [&](std::uint32_t pages) {
+    memory_.state_bytes    = state_layout.bytes + memory_.startup.dflash_state_bytes +
+                             checkpoints_.size() + checkpoint_staging_.size();
+    memory_.forward_bytes  = forward_layout.bytes + memory_.startup.dflash_workspace_bytes;
+    const auto lane_pages  = pages_for_tokens(o.context_tokens);
+    const auto min_pages   = std::max(lane_pages, static_cast<std::uint32_t>(o.lanes));
+    const auto max_pages   = lane_pages * o.lanes;
+    const auto pool_bytes  = [&](std::uint32_t pages) {
         return qsa_pool_bytes(o.context_tokens, o.codec, o.lanes, pages, o.qsa_layers());
     };
     const auto capture = [&](std::uint32_t pages) {
@@ -283,6 +299,21 @@ Program::Program(DeviceContext& device, const ModelView& model, const ExpertReco
     if (memory_.free_at_ready < reserve)
         throw std::runtime_error(
             "Qwen4 Program: graph upload and expert placement exhausted VRAM headroom");
+    if (checkpoint_host) {
+        // Expert placement already kept this and the tiers' bytes free of its own pinning.
+        // The n-gram subset is resident by now; the tiers are still to come.
+        require_host_memory(host_memory_budget(), checkpoint_host,
+                            kHostMemoryHeadroomBytes + memory_.startup.tier_host_bytes,
+                            "Qwen4 prefix checkpoints (--prefix-checkpoint-memory device keeps "
+                            "them in VRAM)");
+        const auto gtt = available_pinned_host_memory();
+        if (future_pinned > gtt)
+            throw std::runtime_error("Qwen4 prefix checkpoints and pinned tiers exceed GTT budget "
+                                     "(--prefix-checkpoint-memory device keeps them in VRAM)");
+        host_checkpoints_.emplace(
+            2 * static_cast<std::size_t>(o.lanes), continuation_.bytes,
+            DeviceSpan{checkpoint_staging_.data(), checkpoint_staging_.size()}, state_.stream_);
+    }
     report_memory(o, state_layout, forward_layout);
 }
 
@@ -304,6 +335,10 @@ void Program::report_memory(const ProgramOptions& o, const StateLayout& state,
     memory_.workspace_phases = forward.workspace_phases;
     forward_.memory_parts(memory_.parts, memory_.uncounted);
     if (checkpoints_.size()) memory_.parts.push_back({"prefix checkpoints", checkpoints_.size()});
+    if (host_checkpoints_) {
+        memory_.parts.push_back({"prefix checkpoint staging", checkpoint_staging_.size()});
+        memory_.pinned_host.push_back({"prefix checkpoints", host_checkpoints_->bytes()});
+    }
 
     std::vector<LayoutPart> planes;
     LayoutBuilder pool;

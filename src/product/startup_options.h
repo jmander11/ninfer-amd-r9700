@@ -45,6 +45,8 @@ inline constexpr std::string_view kQwen4StartupHelp =
     "--prefill-block-score fp32|bf16 (bf16: lossy block selection in prefill),\n"
     "--draft-head full|q4 (q4: 4-bit head for DFlash and MTP proposals, in rounds of\n"
     "at most 16 draft columns; 255 MiB more VRAM),\n"
+    "--prefix-checkpoint-memory host|device (host: the two prefix checkpoint images of each\n"
+    "request slot are kept in pinned host memory instead of VRAM; same results),\n"
     "--spec mtp --draft-tokens 1..5 (the checkpoint's MTP layer; needs the mtp/ companion),\n"
     "--prefill-chunk 1..16384, concurrency 1..16 (1..12 with DFlash), --kv-cache nvfp4|tq-k4-v3.\n"
     "Qwen4 --spec auto (default) selects adaptive full-head DFlash up to K7 if present,\n"

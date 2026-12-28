@@ -128,6 +128,14 @@ int qwen4_startup_matrix() {
             rejects(false, {"--draft-head", "q4"}, "requires --spec dflash or --spec mtp") &&
             rejects(true, {"--spec", "none", "--draft-head", "q4"}, "requires --spec dflash"),
         "Qwen4 accepted missing companion or an unsupported head/width");
+    errors += check(
+        !cli(false, {}).qwen4.prefix_checkpoint_memory &&
+            cli(false, {"--prefix-checkpoint-memory", "host"}).qwen4.prefix_checkpoint_memory ==
+                PrefixCheckpointMemory::Host &&
+            cli(false, {"--prefix-checkpoint-memory", "device"}).qwen4.prefix_checkpoint_memory ==
+                PrefixCheckpointMemory::Device &&
+            rejects(false, {"--prefix-checkpoint-memory", "ram"}, "must be device or host"),
+        "Qwen4 --prefix-checkpoint-memory did not parse as device or host");
     const auto mtp    = cli(true, {"--spec", "mtp"});
     const auto mtp_k5 = cli(false, {"--spec", "mtp", "--draft-tokens", "5", "--draft-head", "q4"});
     errors += check(mtp.speculative.backend == SpeculativeBackend::Mtp &&

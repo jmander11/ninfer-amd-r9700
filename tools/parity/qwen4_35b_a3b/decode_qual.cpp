@@ -1148,7 +1148,7 @@ void continuation_parity(q::Program& p, const ninfer::DeviceContext& device, con
             scratch_pages(pages.size());
         save(0, source_image);
         const auto checkpoint = p.checkpoint_storage(0, 0);
-        p.pack_continuation(0, checkpoint, hipMemcpyDeviceToDevice, device.stream);
+        p.save_checkpoint(0, 0);
         p.pack_pages(0, header.frontier, bytes(pages), device.stream);
         device.synchronize();
         const auto equal_source = [&](int lane) {

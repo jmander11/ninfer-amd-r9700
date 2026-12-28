@@ -137,6 +137,13 @@ blocks near the selection cutoff. Decode and verification always score in FP32.
 output head and re-score the leading candidates exactly, in rounds of at most 16 draft columns
 (DFlash) or 16 requests (MTP). It takes 255 MiB more VRAM for each backend's head and changes
 drafts only: verification and sampling still use the head.
+`--prefix-checkpoint-memory host|device` defaults to `host`: the two prefix checkpoint images of
+each request slot (the non-paged state at the rewrite boundary and at the reused prefix, about
+62 MiB each) are kept in pinned host memory. That takes 2 x concurrency x 62 MiB of pinned host
+RAM and leaves two staging images (124 MiB) in VRAM, so the KV pool gains the rest. The images
+are byte copies, so results do not change. A save is copied on the card as before and then moves
+to the host in the background; a restore reads the image back over the bus. `device` keeps the
+images in VRAM.
 `--prefill-chunk` accepts 1–16,384 tokens and defaults to 2048. The G16 build supports `--kv-cache nvfp4`
 (default) or `tq-k4-v3`, not `fp8-int4`. Qwen4 supports exact resident prefix reuse and the
 optional RAM and persistent SSD completed-prefix caches. The SSD tier requires KV RAM and a
@@ -309,7 +316,7 @@ Serve prints the slab as `ckpt-pin=` and `ckpt-heads=` on the KV capacity line a
 
 With MTP or DFlash, capture copies the state into the Engine-wide device staging slot (a device-to-device copy) and drains it to the host image on the copy stream behind later work; a restore while staging still holds that image copies it back on the device, otherwise it costs one H2D before the suffix prefill.
 
-Qwen4 keeps two fixed device checkpoint images per lane (rewrite and occupied-turn rollback), outside the RAM arena. An exact hit samples the stored tail with the new request's options; a strict suffix prefills from the restored frontier. Only committed input tokens are matched, not the last sampled but unappended token. A disposable request (`cache_write=false`) leaves the original on another lane or preserves it in RAM before reusing its lane. Its own healthy frontier can remain resident but is evicted first and cannot create checkpoints or be captured as a retained RAM prefix. Its active continuation can still suspend to secured RAM.
+Qwen4 keeps two fixed checkpoint images per lane (rewrite and occupied-turn rollback), outside the RAM arena: in pinned host memory by default, in VRAM with `--prefix-checkpoint-memory device`. An exact hit samples the stored tail with the new request's options; a strict suffix prefills from the restored frontier. Only committed input tokens are matched, not the last sampled but unappended token. A disposable request (`cache_write=false`) leaves the original on another lane or preserves it in RAM before reusing its lane. Its own healthy frontier can remain resident but is evicted first and cannot create checkpoints or be captured as a retained RAM prefix. Its active continuation can still suspend to secured RAM.
 
 `--kv-ram-capacity N` is a pinned-host budget in MiB for retained prefixes and secured live continuations on both targets. Enabling it funds the full prompt plus output windows of at most 8192 tokens; `off` (the default) retains full-lifetime GPU reservation. A window ending never reduces the requested output limit. When growth is blocked, the scheduler first reclaims unused future entitlement without dropping mapped state, then suspends eligible residents to RAM at settled boundaries if necessary. New requests wait while any request is suspended, and the oldest suspended request resumes first. Resume can use a different physical lane without rerunning prefill or resampling. Live images are never optional prefixes or disk-spill candidates. These rules still apply when `--no-prefix-reuse` is set. See [RAM-on pressure and completion cohorts](maintainer/concurrent-inference-architecture.md#58-ram-on-window-pressure-and-live-suspension) for eligibility and progress guarantees; insufficient RAM backing can reduce resident concurrency.
 

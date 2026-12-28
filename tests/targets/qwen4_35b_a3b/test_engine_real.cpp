@@ -2643,8 +2643,9 @@ void automatic_pool(EngineOptions o) {
                           .generated_token_ids.size() == 8,
               "automatic pool did not retry after a failed companion upload");
     }
+    // Twelve full windows exceed the card with every KV codec, so the pool has to be trimmed.
     o.max_context     = 262144;
-    o.max_concurrency = 8;
+    o.max_concurrency = 12;
     Engine engine(o);
     const auto m = engine.memory_summary();
     check(m.mapped_host_expert_bytes == 0 && m.resident_expert_bytes == q::kExpertBankBytes &&
@@ -3054,6 +3055,18 @@ constexpr auto kRealModes = std::to_array<std::string_view>({
     "cancel-reuse",
 });
 
+// NINFER_QWEN4_PREFIX_CHECKPOINT_MEMORY=device|host runs a mode with either checkpoint home;
+// unset keeps the Engine default (host).
+void checkpoint_memory_from_environment(EngineOptions& o) {
+    const auto* value = std::getenv("NINFER_QWEN4_PREFIX_CHECKPOINT_MEMORY");
+    if (!value || !*value) return;
+    const std::string_view home(value);
+    check(home == "device" || home == "host",
+          "NINFER_QWEN4_PREFIX_CHECKPOINT_MEMORY must be device or host");
+    o.qwen4.prefix_checkpoint_memory =
+        home == "host" ? PrefixCheckpointMemory::Host : PrefixCheckpointMemory::Device;
+}
+
 void fixed_dflash_options(EngineOptions& o, bool adaptive = false) {
     o.speculative = {
         .backend = SpeculativeBackend::DFlash, .draft_tokens = 7, .adaptive_draft = adaptive};
@@ -3077,6 +3090,7 @@ int run_real_mode(std::string_view mode, std::string_view codec) {
     check(std::filesystem::is_regular_file(weights) && std::filesystem::is_regular_file(table),
           "configured Qwen4 artifact or n-gram table is not a regular file");
     EngineOptions o;
+    checkpoint_memory_from_environment(o);
     // Use a relative spelling even when configured with an absolute fixture path.
     o.artifact_path =
         std::filesystem::absolute(weights).lexically_relative(std::filesystem::current_path());
@@ -3220,6 +3234,7 @@ int main(int argc, char** argv) {
     }
     try {
         EngineOptions o;
+        checkpoint_memory_from_environment(o);
         o.artifact_path             = argv[1];
         o.qwen4.ngram_table         = argv[2];
         o.max_context               = 768;

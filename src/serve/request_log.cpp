@@ -722,6 +722,9 @@ std::string format_server_start_json(
         engine["dense_prefill_activation"] =
             options.qwen4.dense_prefill_activation == ExpertPrefillActivation::A8 ? "a8" : "a16";
         engine["draft_head"] = options.qwen4.draft_head == DraftHead::Q4 ? "q4" : "full";
+        engine["prefix_checkpoint_memory"] =
+            options.qwen4.prefix_checkpoint_memory == PrefixCheckpointMemory::Device ? "device"
+                                                                                     : "host";
         // Experimental FITQ 2.0 routed experts replace the artifact's records.
         engine["fitq_experts"] = std::getenv("NINFER_FITQ_EXPERTS") != nullptr;
         engine["prefill_block_score"] =

@@ -34,6 +34,87 @@ ContinuationLayout::ContinuationLayout(std::size_t conv_bytes, std::size_t recur
                              ops::qsa_open_slot_bytes(mtp_active ? kMaxQsaPoolLayers : kQsaLayers)),
       mtp(mtp_active) {}
 
+HostCheckpoints::HostCheckpoints(std::size_t images, std::size_t image_bytes, DeviceSpan staging,
+                                 hipStream_t compute)
+    : images_(images), image_bytes_(image_bytes), staging_(staging), compute_(compute),
+      host_(images * image_bytes) {
+    if (!images || !image_bytes || !compute || !staging.data ||
+        staging.bytes != kStagingSlots * image_bytes)
+        throw std::logic_error("Qwen4 host checkpoints have an inconsistent extent");
+    std::memset(host_.data(), 0, host_.size()); // commit the pinned pages at startup
+    const auto release = [&]() noexcept {
+        for (auto& slot : slots_) {
+            if (slot.packed) (void)hipEventDestroy(slot.packed);
+            if (slot.drained) (void)hipEventDestroy(slot.drained);
+        }
+        if (drain_) (void)hipStreamDestroy(drain_);
+    };
+    try {
+        check_hip(hipStreamCreateWithFlags(&drain_, hipStreamNonBlocking),
+                  "create checkpoint drain stream");
+        for (auto& slot : slots_) {
+            check_hip(hipEventCreateWithFlags(&slot.packed, hipEventDisableTiming),
+                      "create checkpoint save fence");
+            check_hip(hipEventCreateWithFlags(&slot.drained,
+                                              hipEventDisableTiming | hipEventBlockingSync),
+                      "create checkpoint drain fence");
+        }
+    } catch (...) {
+        release();
+        throw;
+    }
+}
+
+HostCheckpoints::~HostCheckpoints() {
+    // The drains read the staging slots and write the pinned images.
+    drain_or_abort(drain_);
+    for (auto& slot : slots_) {
+        (void)hipEventDestroy(slot.packed);
+        (void)hipEventDestroy(slot.drained);
+    }
+    (void)hipStreamDestroy(drain_);
+}
+
+void HostCheckpoints::wait(Slot& slot) {
+    if (!slot.pending) return;
+    check_hip(hipEventSynchronize(slot.drained), "wait for a checkpoint drain");
+    slot.pending = false;
+}
+
+std::span<std::byte> HostCheckpoints::settled(std::size_t image) {
+    if (image >= images_) throw std::logic_error("Qwen4 host checkpoint index is out of range");
+    // Drains are in save order on one stream, so the latest save of the image lands last.
+    for (auto& slot : slots_) {
+        if (slot.image == image) wait(slot);
+    }
+    return {static_cast<std::byte*>(host_.data()) + image * image_bytes_, image_bytes_};
+}
+
+std::span<std::byte> HostCheckpoints::begin_save() {
+    wait(slots_[next_]); // its drain still reads the slot
+    return {static_cast<std::byte*>(staging_.data) + next_ * image_bytes_, image_bytes_};
+}
+
+void HostCheckpoints::finish_save(std::size_t image) {
+    if (image >= images_) throw std::logic_error("Qwen4 host checkpoint index is out of range");
+    auto& slot = slots_[next_];
+    // Nothing reaches the image if a call before the copy fails; the slot stays free.
+    check_hip(hipEventRecord(slot.packed, compute_), "record checkpoint save fence");
+    check_hip(hipStreamWaitEvent(drain_, slot.packed, 0), "order checkpoint drain after its save");
+    check_hip(hipMemcpyAsync(static_cast<std::byte*>(host_.data()) + image * image_bytes_,
+                             static_cast<std::byte*>(staging_.data) + next_ * image_bytes_,
+                             image_bytes_, hipMemcpyDeviceToHost, drain_),
+              "drain checkpoint to host");
+    const auto status = hipEventRecord(slot.drained, drain_);
+    if (status != hipSuccess) {
+        drain_or_abort(drain_); // No event owns the submitted copy on this path.
+        check_hip(status, "record checkpoint drain fence");
+    }
+    slot.image   = image;
+    slot.pending = true;
+    next_        = (next_ + 1) % kStagingSlots;
+}
+
 DeviceSpan Program::open_block(int lane, std::uint32_t frontier) const {
     const auto& qsa = state_.members_.at(state_.lane_index(lane)).qsa;
     const auto bytes =
@@ -90,11 +171,54 @@ void Program::validate_continuation(const ContinuationHeader& header, std::size_
 }
 
 std::span<std::byte> Program::checkpoint_storage(int lane, int index) {
-    if (index < 0 || index >= 2 || !checkpoints_.size())
+    if (index < 0 || index >= 2 || (!checkpoints_.size() && !host_checkpoints_))
         throw std::logic_error("Qwen4 continuation checkpoint storage is unavailable");
+    const auto image = 2 * state_.lane_index(lane) + index;
+    if (host_checkpoints_) return host_checkpoints_->settled(image);
     auto* base = static_cast<std::byte*>(checkpoints_.data());
-    return {base + (2 * state_.lane_index(lane) + index) * continuation_.bytes,
-            continuation_.bytes};
+    return {base + image * continuation_.bytes, continuation_.bytes};
+}
+
+void Program::save_checkpoint(int lane, int index) {
+    if (!host_checkpoints_) {
+        pack_continuation(lane, checkpoint_storage(lane, index), hipMemcpyDeviceToDevice,
+                          state_.stream_);
+        return;
+    }
+    if (index < 0 || index >= 2)
+        throw std::logic_error("Qwen4 continuation checkpoint storage is unavailable");
+    const auto image = 2 * state_.lane_index(lane) + index;
+    // A failed pack leaves the slot free: its next pack follows on the same stream.
+    pack_continuation(lane, host_checkpoints_->begin_save(), hipMemcpyDeviceToDevice,
+                      state_.stream_);
+    host_checkpoints_->finish_save(image);
+}
+
+void Program::read_checkpoint(int lane, int index, std::span<std::byte> dst, hipStream_t stream) {
+    const auto image = checkpoint_storage(lane, index);
+    if (dst.size() != image.size())
+        throw std::logic_error("Qwen4 checkpoint read has an inconsistent image size");
+    if (host_checkpoints_) {
+        std::memcpy(dst.data(), image.data(), image.size());
+        return;
+    }
+    HIP_CHECK(
+        hipMemcpyAsync(dst.data(), image.data(), image.size(), hipMemcpyDeviceToHost, stream));
+}
+
+void Program::write_checkpoint(int lane, int index, std::span<const std::byte> src,
+                               hipStream_t stream) {
+    // A host image is settled: no drain lands on it later, and every restore from it has
+    // been drained by restore_resident or fork_resident.
+    const auto image = checkpoint_storage(lane, index);
+    if (src.size() != image.size())
+        throw std::logic_error("Qwen4 checkpoint write has an inconsistent image size");
+    if (host_checkpoints_) {
+        std::memcpy(image.data(), src.data(), image.size());
+        return;
+    }
+    HIP_CHECK(
+        hipMemcpyAsync(image.data(), src.data(), image.size(), hipMemcpyHostToDevice, stream));
 }
 
 void Program::pack_continuation(int lane, std::span<std::byte> dst, hipMemcpyKind kind,
@@ -231,7 +355,11 @@ void Program::restore_resident(int lane, int reserve_tokens, std::span<const Tok
             throw std::logic_error("Qwen4 resident frontier lost its tail");
         draft_evidence_[lane] = {};
     } else {
-        unpack_continuation(lane, header, image, hipMemcpyDeviceToDevice, state_.stream_);
+        // `image` is one of this Program's checkpoints: a device image is ordered after its
+        // save by the stream, a host image was complete when checkpoint_storage returned it.
+        unpack_continuation(lane, header, image,
+                            host_checkpoints_ ? hipMemcpyHostToDevice : hipMemcpyDeviceToDevice,
+                            state_.stream_);
         drain_or_abort(state_.stream_);
         publish_continuation(lane, header, ledger);
     }
@@ -290,7 +418,9 @@ void Program::fork_resident(int to, int from, int reserve_tokens, std::span<cons
             }
         }
     } else {
-        unpack_continuation(to, header, image, hipMemcpyDeviceToDevice, stream);
+        unpack_continuation(to, header, image,
+                            host_checkpoints_ ? hipMemcpyHostToDevice : hipMemcpyDeviceToDevice,
+                            stream);
     }
     drain_or_abort(stream);
     publish_continuation(to, header, ledger);

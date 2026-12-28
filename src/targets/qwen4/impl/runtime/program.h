@@ -35,7 +35,9 @@ struct ProgramOptions {
     std::optional<float> draft_temperature;
     std::filesystem::path speculation_log;
     std::filesystem::path expert_route_profile;
-    bool retain_prefixes              = false;
+    bool retain_prefixes = false;
+    // The two checkpoint images of each lane in pinned host memory instead of VRAM.
+    bool host_checkpoints             = false;
     std::size_t reserve_kv_ram_bytes  = 0;
     std::uint32_t system_prompt_limit = 0;
     std::size_t disk_capacity         = 0;
@@ -49,7 +51,9 @@ struct StartupMemoryPlan {
     std::size_t sampler_bytes      = 0;
     std::size_t dflash_state_bytes = 0, dflash_workspace_bytes = 0;
     std::size_t ram_registration_bytes = 0, disk_staging_bytes = 0;
-    std::size_t tier_host_bytes        = 0;
+    std::size_t tier_host_bytes = 0;
+    // Host-resident prefix checkpoints: the pinned bytes and their GPU mapping tables.
+    std::size_t checkpoint_host_bytes = 0, checkpoint_registration_bytes = 0;
     std::size_t driver_allowance_bytes = 0;
     [[nodiscard]] std::size_t device_reservation_bytes() const;
 };
@@ -72,7 +76,8 @@ struct ProgramMemory {
     // Memory report only. `parts` are the regions of state_bytes and forward_bytes;
     // `pool_parts` split pool_bytes; `workspace_phases` are the phases whose maximum is the
     // forward workspace; `uncounted` are device buffers outside every figure above.
-    std::vector<LayoutPart> parts, pool_parts, workspace_phases, uncounted;
+    // `pinned_host` are pinned host buffers that replace device ones (not VRAM).
+    std::vector<LayoutPart> parts, pool_parts, workspace_phases, uncounted, pinned_host;
 };
 
 // Private target Program. The device and dense model outlive this single ordered-stream owner.
@@ -138,7 +143,22 @@ public:
 
     [[nodiscard]] const auto& draft_evidence(int lane) const { return draft_evidence_.at(lane); }
 
+    // One of the lane's two fixed images: device memory, or pinned host memory when
+    // checkpoints_on_host(). A host image is returned complete: this waits for a save of it
+    // that is still crossing the bus. restore_resident and fork_resident take either kind.
     [[nodiscard]] std::span<std::byte> checkpoint_storage(int lane, int index);
+
+    [[nodiscard]] bool checkpoints_on_host() const noexcept {
+        return host_checkpoints_.has_value();
+    }
+
+    // Packs the lane's frontier on the compute stream, after every launch already enqueued
+    // and before any later one, into the device image or into staging for the host image.
+    void save_checkpoint(int lane, int index);
+    // Image to or from a host buffer. A device image copies on `stream`, which the caller
+    // has ordered after the compute stream; a host image is copied before returning.
+    void read_checkpoint(int lane, int index, std::span<std::byte> dst, hipStream_t stream);
+    void write_checkpoint(int lane, int index, std::span<const std::byte> src, hipStream_t stream);
 
     [[nodiscard]] int prefill_chunk_limit() const { return chunk_; }
 
@@ -184,7 +204,10 @@ private:
     Forward forward_; // destroyed before every captured operand
     const ContinuationLayout continuation_;
     const std::uint64_t continuation_binding_;
-    DeviceBuffer checkpoints_; // two fixed images per lane, no second page allocation
+    // Two fixed images per lane, no second page allocation: on the device, or pinned on the
+    // host behind the device staging slots of their saves.
+    DeviceBuffer checkpoints_, checkpoint_staging_;
+    std::optional<HostCheckpoints> host_checkpoints_;
     std::optional<DeviceEventTimer> round_timer_;
     const int draft_ceiling_;
     const bool adaptive_draft_;
