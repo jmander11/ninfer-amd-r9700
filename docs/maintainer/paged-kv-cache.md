@@ -316,7 +316,9 @@ FP32 `(maximum, mass, numerator)` states in ascending split order. NVFP4 decodes
 and scales into BF16 matrix operands. Its probability operand is also BF16, so a weight such
 as `exp(-18)` survives multiplication by V; the softmax mass remains FP32. TQ rotates Q after
 RoPE, applies each stored K scale to its logit and V scale to its weight, then inverse-rotates
-the FP32 output after the last reduction. The output is BF16 and ungated: the forward schedule multiplies it by the
+the FP32 output after the last reduction. Both codecs keep a tile's packed codes in LDS and decode
+them at the matrix instruction; wide single-lane prefill panels attend in groups of 16 neighbouring
+queries (`attention_joined`), which unpack each selected block once. The output is BF16 and ungated: the forward schedule multiplies it by the
 sigmoid of the raw `attn_input_proj` gate before the output projection.
 
 `qsa_selected_attention_workspace_bytes` sizes the represented query and split scratch for the

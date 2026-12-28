@@ -23,7 +23,7 @@ constexpr int kRadix              = 256;
 constexpr int kSelectTile         = 4096;
 constexpr int kScratchAlignment   = 256;
 constexpr std::size_t kScoreBytes = 64U << 20;
-constexpr int kPanelQueries = 16, kPanelKeys = 64;
+constexpr int kPanelQueries = 64, kPanelKeys = 128, kPanelThreads = 512;
 constexpr int kDecodeKeys = 64;
 
 constexpr int ceil_div(int n, int d) { return (n + d - 1) / d; }
@@ -231,14 +231,20 @@ __global__ void __launch_bounds__(kThreads)
     }
 }
 
-// One prefill row: a 16-query x 64-key tile, in four 32-feature steps.
-// Each thread owns 4 heads x 4 keys. Transpose on ingress so one vector
+// One prefill row: a 64-query x 128-key tile, in four 32-feature steps. The size bounds the memory
+// traffic: keys are read once per 64 queries, and queries once per 128 keys.
+// Each thread owns 2 queries x 4 heads x 8 keys. Transpose on ingress so one vector
 // load from each LDS tile feeds sixteen FP32 FMAs per feature.
 using Float4 = float __attribute__((ext_vector_type(4)));
 
-__global__ void __launch_bounds__(kThreads)
+__global__ void __launch_bounds__(kPanelThreads)
     score_panel(Columns c, const float* normalized, int start, int count, int bound, int budget,
                 float* scores) {
+    constexpr int waves     = kPanelThreads / kWave;
+    constexpr int wave_keys = kPanelKeys / waves, wave_rows = kPanelQueries * kHeads / waves;
+    constexpr int banks = 16, own_queries = 2, own_groups = kPanelKeys / 4 / banks;
+    static_assert(kPanelThreads * own_queries * own_groups * 4 == kPanelQueries * kPanelKeys);
+    static_assert(kQsaPageBlocks % wave_keys == 0 && wave_rows % kHeads == 0);
     __shared__ alignas(16) float keys[kWave][kPanelKeys];
     __shared__ alignas(16) float queries[kPanelQueries][kWave][kHeads];
     __shared__ int limits[kPanelQueries];
@@ -246,8 +252,7 @@ __global__ void __launch_bounds__(kThreads)
     const int q0 = static_cast<int>(blockIdx.y) * kPanelQueries;
     const int b0 = static_cast<int>(blockIdx.x) * kPanelKeys;
     const int t = static_cast<int>(threadIdx.x), lane = t % kWave, wave = t / kWave;
-    const int query = q0 + lane;
-    if (t < kPanelQueries) limits[t] = query < count ? ranked(c, start + query, budget) : 0;
+    if (t < kPanelQueries) limits[t] = q0 + t < count ? ranked(c, start + q0 + t, budget) : 0;
     // Causal lengths increase monotonically over the active columns of this row.
     if (t == 0) {
         const int last = min(min(q0 + kPanelQueries, count), c.results[0].count - start) - 1;
@@ -256,60 +261,61 @@ __global__ void __launch_bounds__(kThreads)
     __syncthreads();
     const int last = tile_limit;
     if (b0 >= last) return;
-    constexpr int groups = kPanelKeys / 4;
-    const int q = t / groups, kg = t % groups;
-    const int* pages = table(c, 0);
-    const float* key_src[kPanelKeys / kWaves];
-    const float* q_src[kPanelQueries * kHeads / kWaves];
-#pragma unroll
-    for (int j = 0; j < kPanelKeys / kWaves; ++j) {
-        const int key = b0 + j * kWaves + wave;
-        key_src[j]    = key < last ? key_ptr(c, pages, key) + lane : nullptr;
-    }
-#pragma unroll
-    for (int j = 0; j < kPanelQueries * kHeads / kWaves; ++j) {
-        const int i   = j * kWaves + wave;
-        const int row = i / kHeads, head = i % kHeads;
-        q_src[j] = b0 < limits[row] ? normalized + (start + q0 + row) * kQuery + head * kDim + lane
-                                    : nullptr;
-    }
-    Float4 dot[kHeads]{};
+    const int kg = t % banks, first_query = t / banks * own_queries;
+    // A wave reads neighbouring keys of one page and the heads of neighbouring queries.
+    const int key0 = wave * wave_keys, row0 = wave * wave_rows;
+    const float* key_src = b0 + key0 < last ? key_ptr(c, table(c, 0), b0 + key0) + lane : nullptr;
+    const float* q_src   = normalized + (start + q0) * kQuery + row0 * kDim + lane;
+    Float4 dot[own_queries][kHeads][own_groups]{};
 #pragma unroll 1
     for (int f0 = 0; f0 < kDim; f0 += kWave) {
 #pragma unroll
-        for (int j = 0; j < kPanelKeys / kWaves; ++j) {
-            const int key                   = j * kWaves + wave;
-            const int group                 = (key / 4) ^ (lane & (groups - 1));
-            keys[lane][group * 4 + key % 4] = key_src[j] ? key_src[j][f0] : 0.0F;
+        for (int j = 0; j < wave_keys; ++j) {
+            const int key = key0 + j, group = key / 4;
+            keys[lane][(group ^ (lane % banks)) * 4 + key % 4] =
+                b0 + key < last ? key_src[j * kDim + f0] : 0.0F;
         }
 #pragma unroll
-        for (int j = 0; j < kPanelQueries * kHeads / kWaves; ++j) {
-            const int i                           = j * kWaves + wave;
-            queries[i / kHeads][lane][i % kHeads] = q_src[j] ? q_src[j][f0] : 0.0F;
+        for (int j = 0; j < wave_rows; ++j) {
+            const int row                  = (row0 + j) / kHeads;
+            queries[row][lane][j % kHeads] = q0 + row < count ? q_src[j * kDim + f0] : 0.0F;
         }
         __syncthreads();
 #pragma unroll 4
         for (int f = 0; f < kWave; ++f) {
-            const Float4 x = *reinterpret_cast<const Float4*>(queries[q][f]);
-            const Float4 y = reinterpret_cast<const Float4*>(keys[f])[kg ^ (f & (groups - 1))];
+            const auto* key_row = reinterpret_cast<const Float4*>(keys[f]);
+            Float4 x[own_queries], y[own_groups];
 #pragma unroll
-            for (int h = 0; h < kHeads; ++h) {
+            for (int i = 0; i < own_queries; ++i)
+                x[i] = *reinterpret_cast<const Float4*>(queries[first_query + i][f]);
 #pragma unroll
-                for (int k = 0; k < 4; ++k) dot[h][k] = fmaf(x[h], y[k], dot[h][k]);
-            }
+            for (int g = 0; g < own_groups; ++g) y[g] = key_row[g * banks + (kg ^ (f % banks))];
+#pragma unroll
+            for (int i = 0; i < own_queries; ++i)
+#pragma unroll
+                for (int h = 0; h < kHeads; ++h)
+#pragma unroll
+                    for (int g = 0; g < own_groups; ++g)
+#pragma unroll
+                        for (int k = 0; k < 4; ++k)
+                            dot[i][h][g][k] = fmaf(x[i][h], y[g][k], dot[i][h][g][k]);
         }
         __syncthreads();
     }
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        const int b = b0 + kg * 4 + k;
-        if (b < limits[q]) {
-            float sum = 0.0F;
+    for (int i = 0; i < own_queries; ++i)
 #pragma unroll
-            for (int h = 0; h < kHeads; ++h) sum += fmaxf(0.0F, dot[h][k]);
-            scores[(q0 + q) * bound + b] = sum;
-        }
-    }
+        for (int g = 0; g < own_groups; ++g)
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int q = first_query + i, b = b0 + (g * banks + kg) * 4 + k;
+                if (b < limits[q]) {
+                    float sum = 0.0F;
+#pragma unroll
+                    for (int h = 0; h < kHeads; ++h) sum += fmaxf(0.0F, dot[i][h][g][k]);
+                    scores[(q0 + q) * bound + b] = sum;
+                }
+            }
 }
 
 __device__ unsigned score_key(float score) { return __float_as_uint(score); }
@@ -595,7 +601,7 @@ void qsa_index_select(const Tensor& index_q, const Tensor& q_norm, const QsaAppe
         if (w > kQsaMaximumVerifyWidth) {
             hipLaunchKernelGGL(
                 score_panel, dim3(ceil_div(p.blocks, kPanelKeys), ceil_div(n, kPanelQueries)),
-                dim3(kThreads), 0, stream, c, query, start, n, p.blocks, p.budget, scores);
+                dim3(kPanelThreads), 0, stream, c, query, start, n, p.blocks, p.budget, scores);
         } else {
             hipLaunchKernelGGL(score_decode, dim3(ceil_div(p.blocks, kDecodeKeys), n),
                                dim3(kThreads), 0, stream, c, query, start, p.blocks, p.budget,
