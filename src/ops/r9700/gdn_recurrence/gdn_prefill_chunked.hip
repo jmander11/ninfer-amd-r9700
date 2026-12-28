@@ -276,9 +276,11 @@ __global__ __launch_bounds__(kWaves *
 // of wave w (value rows 16w..16w+15, eight 16-key tiles) is directly the B operand of the next
 // chunk's K S^T and q S^T products. Each chunk stages its prepared operands with one load round,
 // and the values of the next chunk are prefetched during the current one.
-template <int kValueHeads, int kHeadsPerQ = kValueHeads / kQHeads>
+// `State` is the stored state element: float, or hip_bfloat16 for a BF16 pool, which widens to the
+// FP32 accumulators on the one load and rounds to nearest even on the one store.
+template <int kValueHeads, class State = float, int kHeadsPerQ = kValueHeads / kQHeads>
 __global__ __launch_bounds__(kWaves * 32) void prepared_kernel(
-    const hip_bfloat16* q, const hip_bfloat16* v, const float* state_in, float* state_out,
+    const hip_bfloat16* q, const hip_bfloat16* v, const State* state_in, State* state_out,
     hip_bfloat16* out, int width, const _Float16* keys, const float* query_scales,
     const ChunkRecord* records) {
     struct alignas(16) Shared {
@@ -298,7 +300,8 @@ __global__ __launch_bounds__(kWaves * 32) void prepared_kernel(
     for (int t = 0; t < 8; ++t)
 #pragma unroll
         for (int e = 0; e < 8; ++e)
-            state[t][e] = state_in[(std::size_t(head) * kDim + row) * kDim + 16 * t + 8 * half + e];
+            state[t][e] = static_cast<float>(
+                state_in[(std::size_t(head) * kDim + row) * kDim + 16 * t + 8 * half + e]);
     // Values of this lane's row for tokens 16I + 8*half + e; padded tokens read a valid row
     // (beta is 0 there).
     hip_bfloat16 values[4][8];
@@ -493,18 +496,18 @@ __global__ __launch_bounds__(kWaves * 32) void prepared_kernel(
 #pragma unroll
         for (int e = 0; e < 8; ++e)
             state_out[(std::size_t(head) * kDim + row) * kDim + 16 * t + 8 * half + e] =
-                state[t][e];
+                static_cast<State>(state[t][e]);
 #undef NINFER_GDN_LOAD_VALUES
 }
 
 // Single-chunk route (one masked chunk, no workspace): the prepared route's arithmetic, with the
 // chunk's state-independent work done in place by one workgroup per value head.
-template <int kValueHeads, int kHeadsPerQ = kValueHeads / kQHeads>
+template <int kValueHeads, class State = float, int kHeadsPerQ = kValueHeads / kQHeads>
 __global__ __launch_bounds__(kWaves *
                              32) void direct_kernel(const hip_bfloat16* q, const hip_bfloat16* k,
                                                     const hip_bfloat16* v, const float* g,
-                                                    const float* beta, const float* state_in,
-                                                    float* state_out, hip_bfloat16* out, int width,
+                                                    const float* beta, const State* state_in,
+                                                    State* state_out, hip_bfloat16* out, int width,
                                                     float scale) {
     __shared__ ChunkShared sh;
     const int head = blockIdx.x, query_head = head / kHeadsPerQ;
@@ -516,7 +519,8 @@ __global__ __launch_bounds__(kWaves *
     for (int t = 0; t < 8; ++t)
 #pragma unroll
         for (int e = 0; e < 8; ++e)
-            state[t][e] = state_in[(std::size_t(head) * kDim + row) * kDim + 16 * t + 8 * half + e];
+            state[t][e] = static_cast<float>(
+                state_in[(std::size_t(head) * kDim + row) * kDim + 16 * t + 8 * half + e]);
     const int chunks = (width + kChunk - 1) / kChunk;
     for (int chunk = 0; chunk < chunks; ++chunk) {
         const int t0 = chunk * kChunk;
@@ -754,7 +758,7 @@ __global__ __launch_bounds__(kWaves *
 #pragma unroll
         for (int e = 0; e < 8; ++e)
             state_out[(std::size_t(head) * kDim + row) * kDim + 16 * t + 8 * half + e] =
-                state[t][e];
+                static_cast<State>(state[t][e]);
 }
 
 } // namespace
@@ -762,10 +766,10 @@ __global__ __launch_bounds__(kWaves *
 static_assert(sizeof(ChunkRecord) == kPreparedRecordBytes);
 static_assert(kChunkedMaximumWidth == 0x7fffffff / (kValueHeads * kDim));
 
-template <int kValueHeads>
+template <int kValueHeads, class State>
 static hipError_t launch_prefill(const hip_bfloat16* query, const hip_bfloat16* key,
                                  const hip_bfloat16* value, const float* g, const float* beta,
-                                 const float* state_in, float* state_out, hip_bfloat16* output,
+                                 const State* state_in, State* state_out, hip_bfloat16* output,
                                  std::int32_t width, float scale, void* workspace,
                                  hipStream_t stream) noexcept {
     if (query == nullptr || key == nullptr || value == nullptr || g == nullptr || beta == nullptr ||
@@ -776,9 +780,9 @@ static hipError_t launch_prefill(const hip_bfloat16* query, const hip_bfloat16* 
         return hipErrorInvalidValue;
     }
     if (width < kPreparedMinimumWidth) {
-        hipLaunchKernelGGL((direct_kernel<kValueHeads>), dim3(kValueHeads), dim3(kWaves * 32), 0,
-                           stream, query, key, value, g, beta, state_in, state_out, output, width,
-                           scale);
+        hipLaunchKernelGGL((direct_kernel<kValueHeads, State>), dim3(kValueHeads),
+                           dim3(kWaves * 32), 0, stream, query, key, value, g, beta, state_in,
+                           state_out, output, width, scale);
         return hipGetLastError();
     }
     if (workspace == nullptr || reinterpret_cast<std::uintptr_t>(workspace) % 16U != 0U) {
@@ -794,24 +798,32 @@ static hipError_t launch_prefill(const hip_bfloat16* query, const hip_bfloat16* 
                        stream, query, key, g, beta, keys, query_scales, records, width, scale);
     const hipError_t prepare_status = hipGetLastError();
     if (prepare_status != hipSuccess) return prepare_status;
-    hipLaunchKernelGGL((prepared_kernel<kValueHeads>), dim3(kValueHeads), dim3(kWaves * 32), 0,
-                       stream, query, value, state_in, state_out, output, width, keys, query_scales,
-                       records);
+    hipLaunchKernelGGL((prepared_kernel<kValueHeads, State>), dim3(kValueHeads), dim3(kWaves * 32),
+                       0, stream, query, value, state_in, state_out, output, width, keys,
+                       query_scales, records);
     return hipGetLastError();
 }
 
 hipError_t prefill_chunked(const hip_bfloat16* query, const hip_bfloat16* key,
                            const hip_bfloat16* value, const float* g, const float* beta,
-                           const float* state_in, float* state_out, hip_bfloat16* output,
+                           const void* state_in, void* state_out, hip_bfloat16* output,
                            std::int32_t width, float scale, void* workspace, hipStream_t stream,
-                           std::int32_t value_heads) noexcept {
+                           std::int32_t value_heads, bool bf16_state) noexcept {
+    if (value_heads == 32 && bf16_state) {
+        return launch_prefill<32, hip_bfloat16>(
+            query, key, value, g, beta, static_cast<const hip_bfloat16*>(state_in),
+            static_cast<hip_bfloat16*>(state_out), output, width, scale, workspace, stream);
+    }
+    if (bf16_state) return hipErrorInvalidValue;
+    const auto* in = static_cast<const float*>(state_in);
+    auto* out      = static_cast<float*>(state_out);
     if (value_heads == 32) {
-        return launch_prefill<32>(query, key, value, g, beta, state_in, state_out, output, width,
-                                  scale, workspace, stream);
+        return launch_prefill<32, float>(query, key, value, g, beta, in, out, output, width, scale,
+                                         workspace, stream);
     }
     if (value_heads == kValueHeads) {
-        return launch_prefill<kValueHeads>(query, key, value, g, beta, state_in, state_out, output,
-                                           width, scale, workspace, stream);
+        return launch_prefill<kValueHeads, float>(query, key, value, g, beta, in, out, output,
+                                                  width, scale, workspace, stream);
     }
     return hipErrorInvalidValue;
 }

@@ -17,7 +17,9 @@ struct StateLayout {
     std::vector<LayoutPart> parts; // memory report only
 };
 
-[[nodiscard]] StateLayout plan_state(int lanes, int ple_slots = 1, bool mtp = false);
+// gdn_state_bf16: the GDN recurrent state pool holds BF16 instead of FP32 elements.
+[[nodiscard]] StateLayout plan_state(int lanes, int ple_slots = 1, bool mtp = false,
+                                     bool gdn_state_bf16 = false);
 [[nodiscard]] std::size_t qsa_pool_bytes(int context, KvCacheFormat codec, int lanes,
                                          std::uint32_t pages, int layers = kQsaLayers);
 

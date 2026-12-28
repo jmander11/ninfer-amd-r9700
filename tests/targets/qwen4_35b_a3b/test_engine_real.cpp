@@ -151,6 +151,13 @@ struct RamCopyGate {
 
 RamCopyGate save_gate, load_gate, direct_gate;
 std::atomic<std::uint64_t> restore_copies{0};
+// One GDN recurrent layer of a lane: 32 x 128 x 128 FP32 values, or BF16 with
+// NINFER_QWEN4_GDN_STATE=bf16.
+std::atomic<std::size_t> gdn_layer_image_bytes{2U * 1024U * 1024U};
+// A whole continuation image (about 62 MiB, about 32 MiB with BF16 GDN state) exceeds this.
+std::atomic<std::size_t> continuation_image_floor_bytes{60U * 1024U * 1024U};
+// A host RAM tier that cannot hold one continuation image, so the image spills directly.
+std::atomic<std::uint64_t> below_one_image_ram_bytes{48ULL << 20};
 constexpr auto kSavedCounts = ninfer::targets::qwen4::kTokenDomain;
 std::atomic<const std::int32_t*> last_saved_counts{nullptr};
 
@@ -270,7 +277,7 @@ extern "C" hipError_t __real_hipMemcpyAsync(void*, const void*, std::size_t, hip
 extern "C" hipError_t __wrap_hipMemcpyAsync(void* dst, const void* src, std::size_t size,
                                             hipMemcpyKind kind, hipStream_t stream) {
     using Result = ninfer::ops::QsaAppendResult;
-    if (kind == hipMemcpyDeviceToHost && size > 60U * 1024U * 1024U) {
+    if (kind == hipMemcpyDeviceToHost && size > continuation_image_floor_bytes.load()) {
         if (inject_direct_copy_oom.exchange(false)) return hipErrorOutOfMemory;
         if (direct_gate.armed.exchange(false)) {
             const auto error = hipLaunchHostFunc(stream, RamCopyGate::wait_at_copy, &direct_gate);
@@ -280,9 +287,9 @@ extern "C" hipError_t __wrap_hipMemcpyAsync(void* dst, const void* src, std::siz
     if (kind == hipMemcpyDeviceToHost && size == kSavedCounts * sizeof(std::int32_t)) {
         last_saved_counts = static_cast<const std::int32_t*>(dst);
     }
-    // A Qwen4 GDN recurrent layer's contiguous D2H/H2D image is 2 MiB. D2H is
+    // A Qwen4 GDN recurrent layer's contiguous D2H/H2D image is 2 MiB (1 MiB as BF16). D2H is
     // gated before its image copy; H2D is gated only after a restore copy has been submitted.
-    if (size == 2U * 1024U * 1024U) {
+    if (size == gdn_layer_image_bytes.load()) {
         if (kind == hipMemcpyDeviceToHost && save_gate.armed.exchange(false)) {
             const auto error = hipLaunchHostFunc(stream, RamCopyGate::wait_at_copy, &save_gate);
             if (error != hipSuccess) return error;
@@ -3067,6 +3074,19 @@ void checkpoint_memory_from_environment(EngineOptions& o) {
         home == "host" ? PrefixCheckpointMemory::Host : PrefixCheckpointMemory::Device;
 }
 
+// NINFER_QWEN4_GDN_STATE=fp32|bf16 runs a mode with either GDN recurrent state storage; unset
+// keeps the Engine default (fp32).
+void gdn_state_from_environment(EngineOptions& o) {
+    const auto* value = std::getenv("NINFER_QWEN4_GDN_STATE");
+    if (!value || !*value) return;
+    const std::string_view format(value);
+    check(format == "fp32" || format == "bf16", "NINFER_QWEN4_GDN_STATE must be fp32 or bf16");
+    o.qwen4.gdn_state              = format == "bf16" ? GdnStateFormat::BF16 : GdnStateFormat::FP32;
+    gdn_layer_image_bytes          = (format == "bf16" ? 1U : 2U) * 1024U * 1024U;
+    continuation_image_floor_bytes = (format == "bf16" ? 30U : 60U) * 1024U * 1024U;
+    below_one_image_ram_bytes      = (format == "bf16" ? 24ULL : 48ULL) << 20;
+}
+
 void fixed_dflash_options(EngineOptions& o, bool adaptive = false) {
     o.speculative = {
         .backend = SpeculativeBackend::DFlash, .draft_tokens = 7, .adaptive_draft = adaptive};
@@ -3091,6 +3111,7 @@ int run_real_mode(std::string_view mode, std::string_view codec) {
           "configured Qwen4 artifact or n-gram table is not a regular file");
     EngineOptions o;
     checkpoint_memory_from_environment(o);
+    gdn_state_from_environment(o);
     // Use a relative spelling even when configured with an absolute fixture path.
     o.artifact_path =
         std::filesystem::absolute(weights).lexically_relative(std::filesystem::current_path());
@@ -3142,7 +3163,7 @@ int run_real_mode(std::string_view mode, std::string_view codec) {
         o.max_concurrency        = 2;
         o.prefill_chunk          = 1;
         o.kv_capacity            = KvCapacityPolicy::explicit_capacity(2 * o.max_context);
-        o.kv_ram_capacity_bytes  = 48ULL << 20;
+        o.kv_ram_capacity_bytes  = below_one_image_ram_bytes;
         o.kv_disk_capacity_bytes = 3ULL << 30;
         o.kv_disk_location       = directory.path;
         disk_overlap(o, directory);
@@ -3235,6 +3256,7 @@ int main(int argc, char** argv) {
     try {
         EngineOptions o;
         checkpoint_memory_from_environment(o);
+        gdn_state_from_environment(o);
         o.artifact_path             = argv[1];
         o.qwen4.ngram_table         = argv[2];
         o.max_context               = 768;
@@ -3298,9 +3320,10 @@ int main(int argc, char** argv) {
             o.generation_recovery             = false;
             o.qwen4.idle_lane_timeout_seconds = 1;
             o.kv_ram_system_prompts           = route == "raw" ? 1 : 0;
-            o.kv_ram_capacity_bytes           = (route == "oversize" ? 48ULL : 112ULL) << 20;
-            o.kv_disk_capacity_bytes          = (route == "credit" ? 8ULL : 640ULL) << 20;
-            o.kv_disk_location                = argv[8];
+            o.kv_ram_capacity_bytes =
+                route == "oversize" ? below_one_image_ram_bytes.load() : 112ULL << 20;
+            o.kv_disk_capacity_bytes = (route == "credit" ? 8ULL : 640ULL) << 20;
+            o.kv_disk_location       = argv[8];
             disk_safety(o, route);
             return 0;
         }
@@ -3324,7 +3347,8 @@ int main(int argc, char** argv) {
             o.prefill_chunk          = ttft ? 256 : 1;
             o.generation_recovery    = false;
             o.kv_ram_system_prompts  = ttft ? 1 : 0;
-            o.kv_ram_capacity_bytes  = (route == "oversize" ? 48ULL : ttft ? 640ULL : 256ULL) << 20;
+            o.kv_ram_capacity_bytes  = route == "oversize" ? below_one_image_ram_bytes.load()
+                                                           : (ttft ? 640ULL : 256ULL) << 20;
             o.kv_disk_capacity_bytes = 3ULL << 30;
             o.kv_disk_location       = argv[8];
             o.kv_disk_compress       = route == "zstd" ? KvDiskCompress::Zstd : KvDiskCompress::Off;

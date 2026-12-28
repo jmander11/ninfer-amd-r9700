@@ -57,18 +57,20 @@ int qsa_prefill_envelope(int visible, int context, ops::QsaSelectBudget budget) 
                                  kQsaPrefillEnvelopeStep);
 }
 
-StateLayout plan_state(int lanes, int ple_slots, bool mtp) {
+StateLayout plan_state(int lanes, int ple_slots, bool mtp, bool gdn_state_bf16) {
     if (lanes < 1 || lanes > kMaxLanes) throw std::invalid_argument("Qwen4: invalid lane count");
     LayoutBuilder l;
     StateLayout out;
     l.record(out.parts);
-    out.gdn         = plan_linear_attention_state_pool(l, {.layers         = kGdnLayers,
-                                                           .conv_channels  = kGdnConvChannels,
-                                                           .conv_width     = kGdnConvKernel - 1,
-                                                           .value_heads    = kGdnValueHeads,
-                                                           .value_head_dim = kGdnHeadDim,
-                                                           .key_head_dim   = kGdnHeadDim,
-                                                           .slot_count     = lanes});
+    out.gdn = plan_linear_attention_state_pool(
+        l, {.layers          = kGdnLayers,
+            .conv_channels   = kGdnConvChannels,
+            .conv_width      = kGdnConvKernel - 1,
+            .value_heads     = kGdnValueHeads,
+            .value_head_dim  = kGdnHeadDim,
+            .key_head_dim    = kGdnHeadDim,
+            .slot_count      = lanes,
+            .recurrent_dtype = gdn_state_bf16 ? DType::BF16 : DType::FP32});
     out.ple_history = l.add_tensor(DType::BF16, {ops::kPleHistory, kPleChannels, lanes * ple_slots},
                                    256, "PLE history");
     out.tail_logits = l.add_tensor(DType::BF16, {kVocabRows, lanes}, 256, "retained tail logits");

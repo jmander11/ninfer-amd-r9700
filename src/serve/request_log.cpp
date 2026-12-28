@@ -725,6 +725,7 @@ std::string format_server_start_json(
         engine["prefix_checkpoint_memory"] =
             options.qwen4.prefix_checkpoint_memory == PrefixCheckpointMemory::Device ? "device"
                                                                                      : "host";
+        engine["gdn_state"] = options.qwen4.gdn_state == GdnStateFormat::BF16 ? "bf16" : "fp32";
         // Experimental FITQ 2.0 routed experts replace the artifact's records.
         engine["fitq_experts"] = std::getenv("NINFER_FITQ_EXPERTS") != nullptr;
         engine["prefill_block_score"] =

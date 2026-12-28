@@ -132,7 +132,7 @@ Program::Program(DeviceContext& device, const ModelView& model, const ExpertReco
                  const artifact::LoadProgress* progress)
     : Program(device, model, records, expert_prior, ngram, ngram_path, options, progress,
               plan_state(options.lanes, options.draft_tokens ? verify_width(options) + 1 : 1,
-                         options.mtp),
+                         options.mtp, options.gdn_state_bf16),
               plan_forward(chunk_limit(options), options.prefill_activation, options.context_tokens,
                            options.select_budget, options.lanes, verify_width(options),
                            options.dense_prefill_a8, options.mtp)) {}

@@ -597,6 +597,7 @@ curl http://127.0.0.1:8080/v1/models \
 | `--prefill-block-score fp32\|bf16` | Qwen4 block-score products in prefill panels wider than eight tokens; `bf16` is lossy and faster | `fp32` |
 | `--draft-head full\|q4` | Qwen4 proposal head for DFlash and MTP drafts; `q4` is a 4-bit copy with exact re-scoring of the leading candidates (rounds of at most 16 draft columns, 255 MiB more VRAM) | `full` |
 | `--prefix-checkpoint-memory host\|device` | Qwen4 prefix checkpoint images (two per request slot, about 62 MiB each): pinned host memory, or VRAM; same results | `host` |
+| `--gdn-state fp32\|bf16` | Qwen4 storage of the GDN recurrent state; `bf16` is lossy, halves the state (60 to 30 MiB per request slot) and takes 30 MiB off every prefix checkpoint and cached state image | `fp32` |
 | `--kv-idle-timeout SECONDS` | Qwen4 retained-lane expiry under whole-extent pressure; `0` disables; positive requires KV RAM | `30` with KV RAM, `0` otherwise |
 | `--kv-idle-headroom TOKENS` | Qwen4 idle-expiry free headroom, rounded up to whole extents | `200000` |
 | `--speculation-log FILE` | Qwen4 DFlash versioned round/request/timing trace | off |

@@ -28,8 +28,9 @@ struct alignas(16) GdnReplayFoldKernelRows {
 // Validated device arguments of one layer's deferred fold (gdn_replay_fold_layer), shared by the
 // standalone kernel and fused consumers (the FP8 GDN front).
 [[nodiscard]] fold::LayerArgs replay_fold_layer_args(const GdnLayerFold& layer_fold);
+// bf16_state: args.recurrent_layer is a Qwen4 BF16 pool (hip_bfloat16 elements).
 void launch_replay_fold_layer(const fold::LayerArgs& args, const fold::Qwen4DeferredArgs& checked,
-                              hipStream_t stream);
+                              hipStream_t stream, bool bf16_state = false);
 void launch_replay_prepare_layer(const fold::LayerArgs& args, const fold::Planes& staged,
                                  const fold::Qwen4DeferredArgs& checked, hipStream_t stream);
 

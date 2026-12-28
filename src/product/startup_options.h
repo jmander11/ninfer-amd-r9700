@@ -47,6 +47,8 @@ inline constexpr std::string_view kQwen4StartupHelp =
     "at most 16 draft columns; 255 MiB more VRAM),\n"
     "--prefix-checkpoint-memory host|device (host: the two prefix checkpoint images of each\n"
     "request slot are kept in pinned host memory instead of VRAM; same results),\n"
+    "--gdn-state fp32|bf16 (bf16: lossy 16-bit storage of the GDN recurrent state; halves it\n"
+    "and takes about 30 MiB off every prefix checkpoint and cached state image),\n"
     "--spec mtp --draft-tokens 1..5 (the checkpoint's MTP layer; needs the mtp/ companion),\n"
     "--prefill-chunk 1..16384, concurrency 1..16 (1..12 with DFlash), --kv-cache nvfp4|tq-k4-v3.\n"
     "Qwen4 --spec auto (default) selects adaptive full-head DFlash up to K7 if present,\n"

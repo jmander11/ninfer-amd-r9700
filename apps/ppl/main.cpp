@@ -116,6 +116,8 @@ void write_cell_json(const std::string& path, const std::string& scheme, const s
              << "\",\n  \"prefill_block_score\": \""
              << (options.qwen4.prefill_block_score == ninfer::BlockScorePrecision::BF16 ? "bf16"
                                                                                         : "fp32")
+             << "\",\n  \"gdn_state\": \""
+             << (options.qwen4.gdn_state == ninfer::GdnStateFormat::BF16 ? "bf16" : "fp32")
              << "\",\n  \"ngram_table\": " << json_escape(options.qwen4.ngram_table.string())
              << ",\n  \"ngram_ram_capacity_mib\": "
              << options.qwen4.ngram_ram_capacity_mib.value_or(0) << ",\n  \"adaptive_draft\": "

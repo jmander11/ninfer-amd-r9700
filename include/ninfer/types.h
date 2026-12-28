@@ -173,6 +173,7 @@ enum class ExpertPrefillActivation : std::uint8_t { A16, A8 };
 enum class BlockScorePrecision : std::uint8_t { FP32, BF16 };
 enum class DraftHead : std::uint8_t { Full, Q4 };
 enum class PrefixCheckpointMemory : std::uint8_t { Device, Host };
+enum class GdnStateFormat : std::uint8_t { FP32, BF16 };
 
 struct Qwen4Options {
     std::filesystem::path ngram_table;
@@ -191,6 +192,9 @@ struct Qwen4Options {
     // Where the two prefix checkpoint images of each lane live: VRAM, or pinned host memory
     // (byte copies either way, so results are the same).
     std::optional<PrefixCheckpointMemory> prefix_checkpoint_memory; // default Host
+    // Storage of the GDN recurrent state (and of its share of every continuation image). BF16
+    // halves it; the recurrence stays FP32 and rounds to nearest even when it stores the state.
+    std::optional<GdnStateFormat> gdn_state;                // default FP32
     std::optional<std::uint32_t> idle_lane_timeout_seconds; // default 30 with KV RAM, 0 disables
     std::optional<std::uint32_t>
         idle_kv_headroom_tokens; // default 200000, rounded to whole extents

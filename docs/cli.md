@@ -139,11 +139,17 @@ output head and re-score the leading candidates exactly, in rounds of at most 16
 drafts only: verification and sampling still use the head.
 `--prefix-checkpoint-memory host|device` defaults to `host`: the two prefix checkpoint images of
 each request slot (the non-paged state at the rewrite boundary and at the reused prefix, about
-62 MiB each) are kept in pinned host memory. That takes 2 x concurrency x 62 MiB of pinned host
-RAM and leaves two staging images (124 MiB) in VRAM, so the KV pool gains the rest. The images
+62 MiB each, about 32 MiB with `--gdn-state bf16`) are kept in pinned host memory. That takes
+2 x concurrency x 62 MiB of pinned host RAM and leaves two staging images (124 MiB) in VRAM, so the KV pool gains the rest. The images
 are byte copies, so results do not change. A save is copied on the card as before and then moves
 to the host in the background; a restore reads the image back over the bus. `device` keeps the
 images in VRAM.
+`--gdn-state fp32|bf16` defaults to `fp32`. `bf16` stores the GDN recurrent state (30 layers of
+32 x 128 x 128 values per request slot) as 16-bit BF16 instead of FP32: 30 MiB instead of 60 MiB
+per slot, and 30 MiB less in each prefix checkpoint image and each state image of the RAM and SSD
+caches. It is lossy: the recurrence still runs in FP32, and the state is rounded to nearest even
+each time a kernel stores it (every decoded token, every committed verification round, every
+prefill chunk). An SSD cache written with one setting is not used with the other.
 `--prefill-chunk` accepts 1–16,384 tokens and defaults to 2048. The G16 build supports `--kv-cache nvfp4`
 (default) or `tq-k4-v3`, not `fp8-int4`. Qwen4 supports exact resident prefix reuse and the
 optional RAM and persistent SSD completed-prefix caches. The SSD tier requires KV RAM and a
