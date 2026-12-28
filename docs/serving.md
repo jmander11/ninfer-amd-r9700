@@ -582,13 +582,13 @@ curl http://127.0.0.1:8080/v1/models \
 | `--response-store-location DIR` | optional directory for restart-persistent Responses history | unset (process-local) |
 | `--response-store-max-records N` | maximum locally retained Responses objects | `1024` |
 | `--response-store-max-mib N` | total local Response envelope/Item/context budget | `256` |
-| `--spec auto\|none\|mtp\|dflash` | speculative backend (`auto` Qwen4-only; `mtp` 27B-only) | 27B `dflash`; Qwen4 `auto` |
+| `--spec auto\|none\|mtp\|dflash` | speculative backend (`auto` Qwen4-only; `mtp` on Qwen4 needs the `mtp/` companion) | 27B `dflash`; Qwen4 `auto` |
 | `--draft-tokens N` | 27B MTP `1..5`, DFlash2 `1..7`; Qwen4 DFlash fixed `0..7`, adaptive ceiling `1..7` | `7` with DFlash; required with MTP |
 | `--adaptive-draft` | 27B: DFlash `{3..N}` with `N>=5` and MTP `{3,4,5}`; Qwen4: selects a captured K0–K7 arm against measured yield and time, with the configured ceiling. An explicit Qwen4 `--draft-tokens N` is fixed unless `--adaptive-draft` is supplied | on with default DFlash; off with MTP |
 | `--no-adaptive-draft` | use the fixed `--draft-tokens` length instead of adapting | off |
 | `--dflash-verify-width N` | 27B-only DFlash2 chain verify width `W=k+1`, `2..8` | auto |
 | `--dflash-p-less-draft-temperature T` | Pins the DFlash2 draft temperature `0..2` for p-less requests: drafts are drawn from the 16-candidate path-select softmax at `T` and verified against that proposal, so output stays exactly the p-less target distribution. `0` drafts greedily. Unset, the engine calibrates it online per p-less `--temperature` and draft length: every chain round scores eight candidate temperatures against the verified target distribution and the next round uses the best ([model §8](maintainer/qwen3.8-27b-model.md#8-dflash2-block-diffusion-draft-model)) | calibrated |
-| `--lm-head-draft` / `--no-lm-head-draft` | toggle the 27B optimized proposal head; Qwen4 requires full head | on with 27B DFlash |
+| `--lm-head-draft` / `--no-lm-head-draft` | toggle the 27B optimized proposal head; Qwen4 uses `--draft-head` instead | on with 27B DFlash |
 | `--ngram-table FILE` | required matching external INT8 n-gram table on Qwen4 | unset |
 | `--ngram-ram-capacity off\|MiB` | Qwen4 scale-ranked n-gram subset in ordinary RAM, separate from KV RAM | `off` |
 | `--qsa-select-budget 512\|1024\|2048` | Qwen4 selection budget in complete four-token blocks | `512` |
