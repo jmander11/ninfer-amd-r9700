@@ -579,7 +579,8 @@ void Forward::qsa_mixer(int layer, Chunk& c, QsaAppendBatch& append,
         const auto scratch = bytes != 0 ? work_.alloc_bytes(bytes) : DeviceSpan{};
         append.select_layer(
             index, s.index_q.view({kQsaIndexHeadDim, ops::kQsaIndexQueryHeads, c.width, c.rows}),
-            w.index_query_norm, max_visible_tokens, ids, counts, scratch, select_budget_);
+            w.index_query_norm, max_visible_tokens, ids, counts, scratch, select_budget_,
+            block_score_bf16_ ? ops::QsaBlockScore::Bf16 : ops::QsaBlockScore::Fp32);
     }
     mark("QSA index query/select");
     {

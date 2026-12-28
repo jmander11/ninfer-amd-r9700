@@ -42,6 +42,7 @@ inline constexpr std::string_view kQwen4StartupHelp =
     "Qwen4 requires --ngram-table FILE and supports --ngram-ram-capacity off|MiB,\n"
     "--qsa-select-budget 512|1024|2048, --expert-prefill-activation a16|a8,\n"
     "--dense-prefill-activation a16|a8 (a8: lossy, chunks of 1024+ tokens),\n"
+    "--prefill-block-score fp32|bf16 (bf16: lossy block selection in prefill),\n"
     "--prefill-chunk 1..16384, concurrency 1..12, and --kv-cache nvfp4|tq-k4-v3.\n"
     "Qwen4 --spec auto (default) selects adaptive full-head DFlash up to K7 if present,\n"
     "otherwise none. --spec none disables it; --spec dflash --draft-tokens 0..7 fixes K\n"

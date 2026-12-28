@@ -173,6 +173,7 @@ struct Panel {
     std::vector<int> slots, pos;
     std::vector<QsaAppendLane> lanes;
     std::vector<QsaAppendResult> result;
+    QsaBlockScore precision = QsaBlockScore::Fp32;
 
     Panel(hipStream_t s, Cache& c, int width, int rows, int envelope, QsaSelectBudget k)
         : stream(s), cache(c), w(width), b(rows), limit(envelope),
@@ -234,7 +235,7 @@ struct Panel {
 
     void select() const {
         qsa_index_select(query, weight, panel, cache.layer, budget, limit, ids, counts, scratch,
-                         stream);
+                         stream, precision);
     }
 
     void status(std::span<const unsigned> expected) {
@@ -324,6 +325,10 @@ struct Panel {
                 }
                 // Bound the dot using sum(abs(products)), not abs(dot). Propagate
                 // uncertainty through each ReLU before bounding the head sum.
+                // BF16 operands: each factor is rounded to 8 significant bits (relative
+                // error at most 2^-9), so a product is off by less than 2^-7.9 of itself.
+                if (precision == QsaBlockScore::Bf16 && w > kQsaMaximumVerifyWidth)
+                    input_error += 0x1p-7 * magnitude;
                 const double error = input_error + dot_gamma * (magnitude + input_error);
                 score.value += std::max(0.0, dot);
                 score.lo += std::max(0.0, dot - error);
@@ -558,6 +563,27 @@ void qualify(hipStream_t stream) {
             // the short/ranked boundary (with already-written future complete blocks).
             Panel p(stream, cache, 35, 1, context, k);
             p.row(0, 7, 4 * static_cast<int>(k) - 3, 32);
+            p.stage();
+            p.select();
+            p.status(std::array{0U});
+            for (int j = 0; j < p.w; ++j) p.check(0, j);
+        }
+        for (auto k : {Blocks512, Blocks2048}) {
+            // BF16 block scores on a prefill panel with uneven query and key tiles: the
+            // selection must stay within the wider score intervals of rounded operands.
+            Panel p(stream, cache, 157, 1, context, k);
+            p.precision = QsaBlockScore::Bf16;
+            p.row(0, 7, 4 * static_cast<int>(k) + 9, 150);
+            p.stage();
+            p.select();
+            p.status(std::array{0U});
+            for (int j = 0; j < p.w; ++j) p.check(0, j);
+        }
+        {
+            // Narrow panels ignore the BF16 request and keep exact FP32 scoring.
+            Panel p(stream, cache, 8, 1, context, Blocks512);
+            p.precision = QsaBlockScore::Bf16;
+            p.row(0, 7, 16'381, 8);
             p.stage();
             p.select();
             p.status(std::array{0U});

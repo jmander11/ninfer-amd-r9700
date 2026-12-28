@@ -170,6 +170,7 @@ enum class KvCacheFormat : std::uint8_t {
 }
 
 enum class ExpertPrefillActivation : std::uint8_t { A16, A8 };
+enum class BlockScorePrecision : std::uint8_t { FP32, BF16 };
 
 struct Qwen4Options {
     std::filesystem::path ngram_table;
@@ -180,6 +181,8 @@ struct Qwen4Options {
     std::optional<ExpertPrefillActivation> expert_prefill_activation;
     // A8 rounds the inputs of the mixers' dense projections in prefill panels of 1024+ columns.
     std::optional<ExpertPrefillActivation> dense_prefill_activation; // default A16
+    // BF16 rounds the operands of the block-score products in prefill panels wider than 8 columns.
+    std::optional<BlockScorePrecision> prefill_block_score; // default FP32
     std::optional<std::uint32_t> idle_lane_timeout_seconds; // default 30 with KV RAM, 0 disables
     std::optional<std::uint32_t>
         idle_kv_headroom_tokens; // default 200000, rounded to whole extents

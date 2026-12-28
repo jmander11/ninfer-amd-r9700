@@ -178,7 +178,8 @@ private:
     hipStream_t stream_;
     int max_chunk_;
     ops::MoeActivationProfile profile_;
-    bool dense_a8_ = false;
+    bool dense_a8_         = false;
+    bool block_score_bf16_ = false;
     ops::QsaSelectBudget select_budget_;
     ForwardLayout layout_;
     DeviceBuffer backing_;

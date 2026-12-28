@@ -30,6 +30,11 @@ struct QsaAppendPanel;
 // blocks; 1024 and 2048 blocks are wider runtime choices.
 enum class QsaSelectBudget : int { Blocks512 = 512, Blocks1024 = 1024, Blocks2048 = 2048 };
 
+// Bf16 applies to panels wider than kQsaMaximumVerifyWidth only: queries and block keys are
+// rounded to BF16 for the score products, so blocks near the cutoff may swap. Narrower panels
+// (decode, verify) always score in FP32.
+enum class QsaBlockScore : std::uint8_t { Fp32, Bf16 };
+
 [[nodiscard]] constexpr int qsa_selected_capacity(QsaSelectBudget budget) noexcept {
     return kQsaBlockTokens * static_cast<int>(budget) + kQsaBlockTokens - 1;
 }
@@ -56,7 +61,7 @@ private:
                                           const QsaPagedLayer&, const Tensor&, hipStream_t);
     friend void qsa_index_select(const Tensor&, const Tensor&, const QsaAppendPanel&,
                                  const QsaPagedLayer&, QsaSelectBudget, int, const Tensor&,
-                                 const Tensor&, DeviceSpan, hipStream_t);
+                                 const Tensor&, DeviceSpan, hipStream_t, QsaBlockScore);
     friend void qsa_selected_attention(const Tensor&, const Tensor&, const QsaAppendPanel&,
                                        const QsaPagedLayer&, QsaSelectBudget, int, const Tensor&,
                                        const Tensor&, const Tensor&, DeviceSpan, hipStream_t);
@@ -201,7 +206,7 @@ void qsa_state_append(const Tensor& k, const Tensor& v, const Tensor& index_k, c
 void qsa_index_select(const Tensor& index_q, const Tensor& q_norm, const QsaAppendPanel& panel,
                       const QsaPagedLayer& layer, QsaSelectBudget budget, int max_visible_tokens,
                       const Tensor& selected_ids, const Tensor& selected_count, DeviceSpan scratch,
-                      hipStream_t stream);
+                      hipStream_t stream, QsaBlockScore score = QsaBlockScore::Fp32);
 
 /**
  * Core QSA attention on the pending layer and selection from qsa_index_select.

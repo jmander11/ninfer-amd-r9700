@@ -721,6 +721,8 @@ std::string format_server_start_json(
             options.qwen4.expert_prefill_activation == ExpertPrefillActivation::A8 ? "a8" : "a16";
         engine["dense_prefill_activation"] =
             options.qwen4.dense_prefill_activation == ExpertPrefillActivation::A8 ? "a8" : "a16";
+        engine["prefill_block_score"] =
+            options.qwen4.prefill_block_score == BlockScorePrecision::BF16 ? "bf16" : "fp32";
         engine["adaptive_draft"]          = options.speculative.adaptive_draft;
         engine["kv_idle_timeout_seconds"] = options.qwen4.idle_lane_timeout_seconds.value_or(
             options.kv_ram_capacity_bytes ? 30 : 0);

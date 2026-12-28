@@ -113,6 +113,9 @@ void write_cell_json(const std::string& path, const std::string& scheme, const s
              << (options.qwen4.dense_prefill_activation == ninfer::ExpertPrefillActivation::A8
                      ? "a8"
                      : "a16")
+             << "\",\n  \"prefill_block_score\": \""
+             << (options.qwen4.prefill_block_score == ninfer::BlockScorePrecision::BF16 ? "bf16"
+                                                                                        : "fp32")
              << "\",\n  \"ngram_table\": " << json_escape(options.qwen4.ngram_table.string())
              << ",\n  \"ngram_ram_capacity_mib\": "
              << options.qwen4.ngram_ram_capacity_mib.value_or(0) << ",\n  \"adaptive_draft\": "
@@ -366,6 +369,8 @@ int main(int argc, char** argv) {
                 << "  --ngram-ram-capacity off|MiB  optional Qwen4 table subset\n"
                 << "  --qsa-select-budget 512|1024|2048 (Qwen4 default: 512)\n"
                 << "  --expert-prefill-activation a16|a8 (Qwen4 default: a16)\n"
+                << "  --dense-prefill-activation a16|a8 (Qwen4 default: a16)\n"
+                << "  --prefill-block-score fp32|bf16 (Qwen4 default: fp32)\n"
                 << "  --spec auto                 Qwen4 default: adaptive K7 if bundled, else "
                    "none\n"
                 << "  --adaptive-draft / --no-adaptive-draft  override Qwen4 DFlash picker\n";

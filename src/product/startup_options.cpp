@@ -33,9 +33,9 @@ bool parse_qwen4_startup_flag(Qwen4Options& options, std::string_view flag, int&
                               char** argv) {
     if (flag != "--ngram-table" && flag != "--ngram-ram-capacity" &&
         flag != "--qsa-select-budget" && flag != "--expert-prefill-activation" &&
-        flag != "--dense-prefill-activation" && flag != "--speculation-log" &&
-        flag != "--expert-route-profile" && flag != "--kv-idle-timeout" &&
-        flag != "--kv-idle-headroom") {
+        flag != "--dense-prefill-activation" && flag != "--prefill-block-score" &&
+        flag != "--speculation-log" && flag != "--expert-route-profile" &&
+        flag != "--kv-idle-timeout" && flag != "--kv-idle-headroom") {
         return false;
     }
     if (++index >= argc || !*argv[index]) {
@@ -57,6 +57,11 @@ bool parse_qwen4_startup_flag(Qwen4Options& options, std::string_view flag, int&
         options.idle_lane_timeout_seconds = parse_startup_u32(value, flag);
     } else if (flag == "--kv-idle-headroom") {
         options.idle_kv_headroom_tokens = parse_startup_u32(value, flag);
+    } else if (flag == "--prefill-block-score") {
+        if (value != "fp32" && value != "bf16")
+            throw std::invalid_argument("--prefill-block-score must be fp32 or bf16");
+        options.prefill_block_score =
+            value == "bf16" ? BlockScorePrecision::BF16 : BlockScorePrecision::FP32;
     } else if (value == "a16" || value == "a8") {
         (flag == "--dense-prefill-activation" ? options.dense_prefill_activation
                                               : options.expert_prefill_activation) =

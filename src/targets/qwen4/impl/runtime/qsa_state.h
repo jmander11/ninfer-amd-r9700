@@ -199,7 +199,8 @@ public:
     void select_layer(int layer, const Tensor& index_q, const Tensor& q_norm,
                       int max_visible_tokens, const Tensor& selected_ids,
                       const Tensor& selected_count, DeviceSpan scratch,
-                      ops::QsaSelectBudget budget = kQsaDefaultSelectBudget);
+                      ops::QsaSelectBudget budget = kQsaDefaultSelectBudget,
+                      ops::QsaBlockScore score    = ops::QsaBlockScore::Fp32);
     // Queue lane controls before the PLE dependency is ready. This does not start writes.
     void stage_graph_ingress();
     // Submit the exact executable and workspace verified at capture. No separate replay mark.

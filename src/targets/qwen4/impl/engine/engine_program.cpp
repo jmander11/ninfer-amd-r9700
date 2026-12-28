@@ -167,7 +167,8 @@ struct EngineProgram::Impl {
                 "qsa-r9700-v1/" + std::to_string(static_cast<int>(opts.codec)) + "/g16/blocks4/" +
                 std::to_string(static_cast<int>(opts.select_budget)) + "/" +
                 std::to_string(static_cast<int>(opts.prefill_activation)) +
-                (opts.dense_prefill_a8 ? "/dense-a8" : "") + "/image/taps-next-read-v1/" +
+                (opts.dense_prefill_a8 ? "/dense-a8" : "") +
+                (opts.block_score_bf16 ? "/score-bf16" : "") + "/image/taps-next-read-v1/" +
                 std::to_string(ContinuationHeader::kVersion) + "/" +
                 std::to_string(opts.draft_tokens.value_or(-1)) + "/" +
                 program.ngram_content_identity() + "/" + identity.frontend;
