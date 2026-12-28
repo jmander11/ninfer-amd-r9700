@@ -234,8 +234,8 @@ void validate_target_startup(const EngineOptions& options, TargetKind kind) {
         const auto& q = options.qwen4;
         if (!q.ngram_table.empty() || !q.speculation_log.empty() ||
             !q.expert_route_profile.empty() || q.ngram_ram_capacity_mib || q.qsa_select_budget ||
-            q.expert_prefill_activation || q.idle_lane_timeout_seconds ||
-            q.idle_kv_headroom_tokens) {
+            q.expert_prefill_activation || q.dense_prefill_activation ||
+            q.idle_lane_timeout_seconds || q.idle_kv_headroom_tokens) {
             throw std::invalid_argument(
                 "n-gram, QSA, expert prefill, speculation log and idle lane options require Qwen4");
         }

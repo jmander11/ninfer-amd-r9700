@@ -3,6 +3,7 @@
 #include "core/device.h"
 #include "ninfer/ops/gdn_input_proj.h"
 #include "ops/r9700/gdn/gdn_projected_decode.h"
+#include "ninfer/ops/a8_projection.h"
 #include "ops/r9700/linear/a16_projection.h"
 
 #include <hip/hip_bfloat16.h>
@@ -121,6 +122,7 @@ struct ProjectionInput {
     const Tensor& hidden;
     const Weight& parent;
     const Tensor& z;
+    DeviceSpan activation{};
 };
 
 template <History Mode>
@@ -151,7 +153,7 @@ void launch(const Tensor& x, const Tensor& weight, const Tensor& histories, cons
     if constexpr (Mode == History::Record)
         require(*records, DType::BF16, {kChannels, width, batch, 1});
     if (projection != nullptr) {
-        const auto& [hidden, parent, z] = *projection;
+        const auto& [hidden, parent, z, activation] = *projection;
         require(hidden, DType::BF16, {kInputRows, width, batch, 1});
         require(z, DType::BF16, {kValueRows, width, batch, 1});
         // The projected boundary is the same whether Q/K/V or the record is written by
@@ -182,7 +184,12 @@ void launch(const Tensor& x, const Tensor& weight, const Tensor& histories, cons
             return;
         }
         auto flat_qkv = x.view({kChannels, tokens});
-        gdn_input_proj(flat_x, parent, flat_qkv, flat_z, stream);
+        if (activation.data != nullptr) {
+            const Tensor outputs[]{flat_qkv, flat_z};
+            a8_projection(flat_x, parent, outputs, activation, stream);
+        } else {
+            gdn_input_proj(flat_x, parent, flat_qkv, flat_z, stream);
+        }
     } else {
         disjoint({&x, &weight, &histories, &q, &k, &v, &valid, &slots, records,
                   slots.data == bases.data ? nullptr : &bases});
@@ -267,9 +274,9 @@ std::size_t gdn_input_proj_conv_workspace_capacity_bytes(std::int32_t tokens) {
 
 void gdn_input_proj_conv(const Tensor& x, const Weight& weight, const Tensor& taps, Tensor& history,
                          Tensor& q, Tensor& k, Tensor& v, Tensor& z, WorkspaceArena& workspace,
-                         hipStream_t stream) {
+                         hipStream_t stream, DeviceSpan activation) {
     auto scope = workspace.scope();
-    const ProjectionInput projection{x, weight, z};
+    const ProjectionInput projection{x, weight, z, activation};
     launch<History::Prefill>(projection_scratch<History::Prefill>(x, workspace), taps, history, {},
                              {}, {}, &history, nullptr, q, k, v, stream, &projection);
 }

@@ -31,9 +31,10 @@ void gdn_input_proj(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& 
 // BF16 tap-major weights [8192,4] and in-place BF16 oldest-first history [8192,3].
 // Outputs are BF16 q[2048,T], k[2048,T], v[4096,T], z[4096,T]; Z bypasses conv.
 // Each projected value entering history is BF16-rounded. Scratch follows the lifetime above.
+// With an activation workspace the parent projection is the lossy a8_projection.
 void gdn_input_proj_conv(const Tensor& x, const Weight& weight, const Tensor& taps, Tensor& history,
                          Tensor& q, Tensor& k, Tensor& v, Tensor& z, WorkspaceArena& workspace,
-                         hipStream_t stream);
+                         hipStream_t stream, DeviceSpan activation = {});
 
 // Snapshot: [W,B] replaces T in all column operands; W=1..8, B=1..12. Select the
 // initial BF16 history from the pool [8192,3,S] by I32 initial_slots[B]. Each valid

@@ -719,6 +719,8 @@ std::string format_server_start_json(
         engine["qsa_select_budget"]        = options.qwen4.qsa_select_budget.value_or(512);
         engine["expert_prefill_activation"] =
             options.qwen4.expert_prefill_activation == ExpertPrefillActivation::A8 ? "a8" : "a16";
+        engine["dense_prefill_activation"] =
+            options.qwen4.dense_prefill_activation == ExpertPrefillActivation::A8 ? "a8" : "a16";
         engine["adaptive_draft"]          = options.speculative.adaptive_draft;
         engine["kv_idle_timeout_seconds"] = options.qwen4.idle_lane_timeout_seconds.value_or(
             options.kv_ram_capacity_bytes ? 30 : 0);

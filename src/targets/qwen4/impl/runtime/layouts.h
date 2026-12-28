@@ -29,7 +29,7 @@ struct ForwardLayout {
 
 [[nodiscard]] ForwardLayout plan_forward(int max_chunk, ops::MoeActivationProfile profile,
                                          int qsa_context, ops::QsaSelectBudget budget, int lanes,
-                                         int verify_width = 1);
+                                         int verify_width = 1, bool dense_a8 = false);
 [[nodiscard]] int qsa_prefill_envelope(int visible, int context, ops::QsaSelectBudget budget);
 
 // Shared by the arena dry run and by enqueue. Only one phase's scratch is live at a time;

@@ -2,6 +2,7 @@
 #include "targets/qwen4/impl/runtime/expert_route_profile.h"
 
 #include "core/device.h"
+#include "ninfer/ops/a8_projection.h"
 #include "ninfer/ops/attn_input_proj.h"
 #include "ninfer/ops/bf16_projection.h"
 #include "ninfer/ops/embedding.h"
@@ -462,6 +463,19 @@ void Forward::ple(Chunk& c, const Tensor& rows) {
     }
 }
 
+bool Forward::dense_a8(const Chunk& c) const {
+    return dense_a8_ && !c.decode() && !c.valid.data && c.tokens() >= ops::kA8ProjectionMinTokens;
+}
+
+void Forward::mixer_output(Chunk& c, const Tensor& x, const Weight& w) {
+    if (!dense_a8(c)) return ops::linear(x, w, c.output, stream_);
+    auto encoded = work_.scope();
+    ops::a8_projection(
+        x, w, std::span{&c.output, 1U},
+        work_.alloc_bytes(ops::a8_projection_workspace_bytes(c.tokens(), kMixerOutputColumns)),
+        stream_);
+}
+
 void Forward::gdn_mixer(int layer, Chunk& c) {
     const auto index = static_cast<std::size_t>(gdn_index(layer));
     const auto& w    = model_.gdn.at(index);
@@ -491,8 +505,12 @@ void Forward::gdn_mixer(int layer, Chunk& c) {
     } else {
         auto history = state_.gdn_.conv_slot(static_cast<std::uint32_t>(index), c.prefill_lane);
         if (c.writes_possible) *c.writes_possible = true;
-        ops::gdn_input_proj_conv(c.input, w.query_key_value_z, w.convolution, history, s.q, s.k,
-                                 s.v, s.z, work_, stream_);
+        auto encoded = work_.scope();
+        ops::gdn_input_proj_conv(
+            c.input, w.query_key_value_z, w.convolution, history, s.q, s.k, s.v, s.z, work_,
+            stream_,
+            dense_a8(c) ? work_.alloc_bytes(ops::a8_projection_workspace_bytes(t, kHidden))
+                        : DeviceSpan{});
     }
     mark("GDN input projection/conv");
     ops::bf16_projection(c.input, w.gate_projection, s.gates, stream_);
@@ -523,7 +541,7 @@ void Forward::gdn_mixer(int layer, Chunk& c) {
     ops::gated_rmsnorm(s.core, w.norm, s.z.view({kGdnHeadDim, kGdnValueHeads, t}),
                        ops::RmsNormGate::Sigmoid, kRmsEpsilon, s.normed, stream_);
     mark("GDN gates/recurrence/norm");
-    ops::linear(s.normed.view({kMixerOutputColumns, t}), w.output, c.output, stream_);
+    mixer_output(c, s.normed.view({kMixerOutputColumns, t}), w.output);
     mark("GDN output projection");
 }
 
@@ -533,7 +551,15 @@ void Forward::qsa_mixer(int layer, Chunk& c, QsaAppendBatch& append,
     const auto& w   = model_.qsa.at(static_cast<std::size_t>(index));
     auto scope      = work_.scope();
     auto s          = allocate_qsa(work_, c.tokens(), select_budget_);
-    ops::attn_input_proj(c.input, w.query_key_gate_value, s.q, s.gate, s.k, s.v, stream_);
+    if (dense_a8(c)) {
+        auto encoded = work_.scope();
+        const Tensor outputs[]{s.q, s.k, s.gate, s.v};
+        ops::a8_projection(
+            c.input, w.query_key_gate_value, outputs,
+            work_.alloc_bytes(ops::a8_projection_workspace_bytes(c.tokens(), kHidden)), stream_);
+    } else {
+        ops::attn_input_proj(c.input, w.query_key_gate_value, s.q, s.gate, s.k, s.v, stream_);
+    }
     mark("QSA input projection");
     ops::bf16_projection(c.input, w.index_key, s.index_k, stream_);
     // The append Op owns core K's norm/RoPE/codec and seals the BF16 index key sidecar.
@@ -569,7 +595,7 @@ void Forward::qsa_mixer(int layer, Chunk& c, QsaAppendBatch& append,
     }
     ops::sigmoid_mul(s.gate, s.attention, stream_);
     mark("QSA selected attention/gate");
-    ops::linear(s.attention, w.output, c.output, stream_);
+    mixer_output(c, s.attention, w.output);
     mark("QSA output projection");
 }
 

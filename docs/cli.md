@@ -128,6 +128,8 @@ with the checkpoint's [external INT8 table](maintainer/qwen4-35b-a3b-ngram-table
 `--ngram-ram-capacity off|MiB` optionally puts a scale-ranked subset in ordinary host RAM
 (default off; independent of pinned KV RAM). `--qsa-select-budget 512|1024|2048` defaults to
 512 blocks; `--expert-prefill-activation a16|a8` defaults to `a16` (decode remains A16).
+`--dense-prefill-activation a16|a8` defaults to `a16`; `a8` is a lossy, faster form of the mixer
+projections in prefill chunks of 1,024 or more tokens.
 `--prefill-chunk` accepts 1–16,384 tokens and defaults to 2048. The G16 build supports `--kv-cache nvfp4`
 (default) or `tq-k4-v3`, not `fp8-int4`. Qwen4 supports exact resident prefix reuse and the
 optional RAM and persistent SSD completed-prefix caches. The SSD tier requires KV RAM and a

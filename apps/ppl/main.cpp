@@ -109,6 +109,10 @@ void write_cell_json(const std::string& path, const std::string& scheme, const s
              << (options.qwen4.expert_prefill_activation == ninfer::ExpertPrefillActivation::A8
                      ? "a8"
                      : "a16")
+             << "\",\n  \"dense_prefill_activation\": \""
+             << (options.qwen4.dense_prefill_activation == ninfer::ExpertPrefillActivation::A8
+                     ? "a8"
+                     : "a16")
              << "\",\n  \"ngram_table\": " << json_escape(options.qwen4.ngram_table.string())
              << ",\n  \"ngram_ram_capacity_mib\": "
              << options.qwen4.ngram_ram_capacity_mib.value_or(0) << ",\n  \"adaptive_draft\": "

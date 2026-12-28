@@ -33,8 +33,9 @@ bool parse_qwen4_startup_flag(Qwen4Options& options, std::string_view flag, int&
                               char** argv) {
     if (flag != "--ngram-table" && flag != "--ngram-ram-capacity" &&
         flag != "--qsa-select-budget" && flag != "--expert-prefill-activation" &&
-        flag != "--speculation-log" && flag != "--expert-route-profile" &&
-        flag != "--kv-idle-timeout" && flag != "--kv-idle-headroom") {
+        flag != "--dense-prefill-activation" && flag != "--speculation-log" &&
+        flag != "--expert-route-profile" && flag != "--kv-idle-timeout" &&
+        flag != "--kv-idle-headroom") {
         return false;
     }
     if (++index >= argc || !*argv[index]) {
@@ -57,10 +58,11 @@ bool parse_qwen4_startup_flag(Qwen4Options& options, std::string_view flag, int&
     } else if (flag == "--kv-idle-headroom") {
         options.idle_kv_headroom_tokens = parse_startup_u32(value, flag);
     } else if (value == "a16" || value == "a8") {
-        options.expert_prefill_activation =
+        (flag == "--dense-prefill-activation" ? options.dense_prefill_activation
+                                              : options.expert_prefill_activation) =
             value == "a16" ? ExpertPrefillActivation::A16 : ExpertPrefillActivation::A8;
     } else {
-        throw std::invalid_argument("--expert-prefill-activation must be a16 or a8");
+        throw std::invalid_argument(std::string(flag) + " must be a16 or a8");
     }
     return true;
 }

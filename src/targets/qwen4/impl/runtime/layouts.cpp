@@ -3,6 +3,7 @@
 #include "ninfer/ops/embedding.h"
 #include "ninfer/ops/gated_delta_net.h"
 #include "ninfer/ops/gdn_input_proj.h"
+#include "ninfer/ops/a8_projection.h"
 #include "ninfer/ops/hyper_connection.h"
 #include "ninfer/ops/moe_experts.h"
 
@@ -81,7 +82,8 @@ std::size_t qsa_pool_bytes(int context, KvCacheFormat codec, int lanes, std::uin
 }
 
 ForwardLayout plan_forward(int max_chunk, ops::MoeActivationProfile profile, int qsa_context,
-                           ops::QsaSelectBudget budget, int lanes, int verify_width) {
+                           ops::QsaSelectBudget budget, int lanes, int verify_width,
+                           bool dense_a8) {
     if (max_chunk < 1 || max_chunk > kMaxPrefillChunk) {
         throw std::invalid_argument("Qwen4 prefill: chunk outside [1, 16384]");
     }
@@ -94,6 +96,12 @@ ForwardLayout plan_forward(int max_chunk, ops::MoeActivationProfile profile, int
     }
     const int verify_tokens = lanes * verify_width;
     const int t             = std::max(max_chunk, verify_tokens);
+    // The rounded input of one lossy dense projection, live only around that projection.
+    const auto encoded = [&](int columns) {
+        return dense_a8 && max_chunk >= ops::kA8ProjectionMinTokens
+                   ? ops::a8_projection_workspace_bytes(max_chunk, columns) + 256
+                   : std::size_t{0};
+    };
     WorkspaceLayoutBuilder work;
     {
         auto scope = work.scope();
@@ -104,8 +112,9 @@ ForwardLayout plan_forward(int max_chunk, ops::MoeActivationProfile profile, int
         auto scope = work.scope();
         static_cast<void>(allocate_gdn(work, t));
         static_cast<void>(work.alloc_bytes(
-            std::max(ops::gdn_input_proj_conv_workspace_capacity_bytes(t),
-                     ops::gated_delta_net_workspace_capacity_bytes(t, true, kGdnValueHeads))));
+            std::max({ops::gdn_input_proj_conv_workspace_capacity_bytes(t) + encoded(kHidden),
+                      ops::gated_delta_net_workspace_capacity_bytes(t, true, kGdnValueHeads),
+                      encoded(kMixerOutputColumns)})));
     }
     {
         auto scope = work.scope();
@@ -115,7 +124,8 @@ ForwardLayout plan_forward(int max_chunk, ops::MoeActivationProfile profile, int
     {
         auto scope = work.scope();
         static_cast<void>(allocate_qsa(work, max_chunk, budget));
-        static_cast<void>(work.alloc_bytes(qsa_scratch_capacity(max_chunk, qsa_context, budget)));
+        static_cast<void>(work.alloc_bytes(std::max(
+            qsa_scratch_capacity(max_chunk, qsa_context, budget), encoded(kMixerOutputColumns))));
     }
     // Attention split/skew and index slab counts change at compact-shape boundaries.
     // Adaptive capture can need more bytes for a narrower arm than at maximum K.

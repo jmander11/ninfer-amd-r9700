@@ -123,7 +123,8 @@ Program::Program(DeviceContext& device, const ModelView& model, const ExpertReco
     : Program(device, model, records, expert_prior, ngram, ngram_path, options, progress,
               plan_state(options.lanes, options.draft_tokens ? verify_width(options) + 1 : 1),
               plan_forward(chunk_limit(options), options.prefill_activation, options.context_tokens,
-                           options.select_budget, options.lanes, verify_width(options))) {}
+                           options.select_budget, options.lanes, verify_width(options),
+                           options.dense_prefill_a8)) {}
 
 Program::Program(DeviceContext& device, const ModelView& model, const ExpertRecordSource& records,
                  std::span<const std::uint32_t> expert_prior, const NgramHashConstants& ngram,
@@ -145,6 +146,7 @@ Program::Program(DeviceContext& device, const ModelView& model, const ExpertReco
       checkpoints_(o.retain_prefixes ? DeviceBuffer(2 * o.lanes * continuation_.bytes)
                                      : DeviceBuffer{}),
       draft_ceiling_(o.draft_tokens.value_or(0)), adaptive_draft_(o.adaptive_draft) {
+    forward_.dense_a8_ = o.dense_prefill_a8;
     if (!o.expert_route_profile.empty()) {
         forward_.route_profile_ = std::make_unique<ExpertRouteProfile>(o.expert_route_profile);
     }

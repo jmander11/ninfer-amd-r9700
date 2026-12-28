@@ -149,6 +149,8 @@ private:
                         QsaAppendBatch* qsa, const ops::QsaAppendPanel& panel,
                         int max_visible_tokens, int trace_first, const PrefillTrace* trace);
     void ple(Chunk& chunk, const Tensor& rows);
+    [[nodiscard]] bool dense_a8(const Chunk& c) const;
+    void mixer_output(Chunk& c, const Tensor& x, const Weight& w);
     void gdn_mixer(int layer, Chunk& chunk);
     void qsa_mixer(int layer, Chunk& chunk, QsaAppendBatch& append,
                    const ops::QsaAppendPanel& panel, int max_visible_tokens);
@@ -176,6 +178,7 @@ private:
     hipStream_t stream_;
     int max_chunk_;
     ops::MoeActivationProfile profile_;
+    bool dense_a8_ = false;
     ops::QsaSelectBudget select_budget_;
     ForwardLayout layout_;
     DeviceBuffer backing_;

@@ -28,6 +28,7 @@ qwen4::ProgramOptions program_options(const EngineOptions& o) {
     p.prefill_activation   = o.qwen4.expert_prefill_activation == ExpertPrefillActivation::A8
                                  ? ops::MoeActivationProfile::A8
                                  : ops::MoeActivationProfile::A16;
+    p.dense_prefill_a8     = o.qwen4.dense_prefill_activation == ExpertPrefillActivation::A8;
     p.headroom_bytes       = o.kv_capacity.automatic_headroom_bytes;
     p.expert_route_profile = o.qwen4.expert_route_profile;
     p.retain_prefixes      = true;

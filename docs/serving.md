@@ -591,6 +591,7 @@ curl http://127.0.0.1:8080/v1/models \
 | `--ngram-ram-capacity off\|MiB` | Qwen4 scale-ranked n-gram subset in ordinary RAM, separate from KV RAM | `off` |
 | `--qsa-select-budget 512\|1024\|2048` | Qwen4 selection budget in complete four-token blocks | `512` |
 | `--expert-prefill-activation a16\|a8` | Qwen4 routed-expert prefill activation; decode and verify use A16 | `a16` |
+| `--dense-prefill-activation a16\|a8` | Qwen4 mixer projections in prefill chunks of 1,024 or more tokens; `a8` is lossy and faster | `a16` |
 | `--kv-idle-timeout SECONDS` | Qwen4 retained-lane expiry under whole-extent pressure; `0` disables; positive requires KV RAM | `30` with KV RAM, `0` otherwise |
 | `--kv-idle-headroom TOKENS` | Qwen4 idle-expiry free headroom, rounded up to whole extents | `200000` |
 | `--speculation-log FILE` | Qwen4 DFlash versioned round/request/timing trace | off |
