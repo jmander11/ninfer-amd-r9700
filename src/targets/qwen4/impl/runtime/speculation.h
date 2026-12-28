@@ -42,6 +42,8 @@ struct Forward::Speculation {
         TensorRegion mtp_slots, mtp_positions, mtp_step_ids, mtp_represented_k, mtp_carry;
         LayoutRegion mtp_lanes, mtp_results;
         std::size_t bytes;
+        // Memory report only: the regions, and what the replay record bank holds.
+        std::vector<LayoutPart> parts, record_parts;
     };
 
     struct Graphs {

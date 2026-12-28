@@ -109,6 +109,9 @@ public:
     void abandon_speculation();
     [[nodiscard]] std::size_t dflash_state_bytes() const;
     [[nodiscard]] std::size_t dflash_workspace_bytes() const;
+    // Memory report only: the speculation regions counted in the runtime figure, and the
+    // device buffers that are not.
+    void memory_parts(std::vector<LayoutPart>& runtime, std::vector<LayoutPart>& uncounted) const;
 
 private:
     friend class ProgramParityAccess;

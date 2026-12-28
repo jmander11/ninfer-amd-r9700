@@ -20,7 +20,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <functional>
 #include <unordered_map>
 #include <utility>
 
@@ -70,6 +72,37 @@ struct SampleLayout {
 ProgramOptions sampler_already_allocated(ProgramOptions options) {
     options.sampler_enabled = false;
     return options;
+}
+
+// Startup memory report. Labels are summed, sorted largest first and printed in MiB.
+std::vector<LayoutPart> merged(const std::vector<LayoutPart>& parts) {
+    std::vector<LayoutPart> out;
+    for (const auto& part : parts) {
+        const auto same = std::ranges::find(out, part.label, &LayoutPart::label);
+        if (same == out.end())
+            out.push_back(part);
+        else
+            same->bytes += part.bytes;
+    }
+    std::ranges::stable_sort(out, std::greater{}, &LayoutPart::bytes);
+    return out;
+}
+
+std::string mib(std::size_t bytes) {
+    char text[32];
+    std::snprintf(text, sizeof(text), "%.1f", static_cast<double>(bytes) / (1U << 20));
+    return text;
+}
+
+// `floor`: smaller parts are left to the caller's remainder.
+std::string listed(const std::vector<LayoutPart>& parts, std::size_t floor, std::size_t& sum) {
+    std::string out;
+    for (const auto& part : merged(parts)) {
+        if (part.bytes < floor || part.bytes == 0) continue;
+        out += (out.empty() ? "" : ", ") + part.label + "=" + mib(part.bytes);
+        sum += part.bytes;
+    }
+    return out;
 }
 
 std::uint32_t window_end(std::uint32_t prompt, std::uint32_t output) {
@@ -1677,6 +1710,38 @@ MemorySummary EngineProgram::memory_summary() const {
     out.kv_payload_bytes = plan_qsa_cache(layout, self.options.codec, mem.context_tokens, mem.pages,
                                           self.options.lanes, self.options.qsa_layers())
                                .storage.payload_bytes();
+
+    // The same terms as capacity_resolution()'s runtime reservation, by name.
+    constexpr std::size_t kListFloor = 8U << 20;
+    auto parts                       = mem.parts;
+    parts.push_back({"QSA page pool", mem.pool_bytes});
+    parts.push_back({"decode graphs (observed)", out.device_graph_observed_bytes});
+    parts.push_back({"driver allowance (reserved)", mem.startup.driver_allowance_bytes});
+    parts.push_back({"sampler (reserved)", mem.startup.sampler_bytes});
+    parts.push_back({"KV RAM registration (reserved)", mem.startup.ram_registration_bytes});
+    parts.push_back({"disk staging (reserved)", mem.startup.disk_staging_bytes});
+    parts.push_back({"sampler token counts", self.layout.counts.region.bytes});
+    parts.push_back({"sampler masks", self.layout.masks.region.bytes});
+    parts.push_back({"sampler logits", self.layout.logits.region.bytes});
+    parts.push_back({"sampler workspace", self.layout.workspace.bytes});
+    const auto runtime = mem.state_bytes + mem.forward_bytes + self.layout.bytes +
+                         out.device_graph_observed_bytes + mem.startup.device_reservation_bytes() +
+                         mem.pool_bytes;
+    std::size_t sum = 0, pool_sum = 0, phase_sum = 0, uncounted_sum = 0;
+    auto line = listed(parts, kListFloor, sum);
+    out.runtime_memory_report.push_back(
+        "runtime memory " + mib(runtime) +
+        " MiB by component (MiB; lanes=" + std::to_string(self.options.lanes) + "): " + line +
+        ", other=" + mib(runtime - std::min(runtime, sum)) + " (regions under " + mib(kListFloor) +
+        " MiB and padding)");
+    out.runtime_memory_report.push_back("QSA page pool by plane (MiB): " +
+                                        listed(mem.pool_parts, 0, pool_sum));
+    out.runtime_memory_report.push_back("forward workspace is the largest of its phases (MiB): " +
+                                        listed(mem.workspace_phases, 0, phase_sum));
+    line = listed(mem.uncounted, 0, uncounted_sum);
+    if (!line.empty())
+        out.runtime_memory_report.push_back("device buffers outside the runtime figure " +
+                                            mib(uncounted_sum) + " MiB (MiB): " + line);
     return out;
 }
 

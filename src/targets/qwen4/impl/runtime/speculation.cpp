@@ -31,6 +31,7 @@ GdnReplayRecordLayout plan_records(LayoutBuilder& l, int width, int lanes) {
 
 Forward::Speculation::Layout::Layout(int lanes, int width, int chunk, bool mtp) {
     LayoutBuilder l;
+    l.record(parts);
     const auto tensor = [&](DType type, std::initializer_list<std::int32_t> dims,
                             const char* name) { return l.add_tensor(type, dims, 256, name); };
     const int t = lanes * width, k = width - 1, prefill = std::min(chunk, kDflashWindow);
@@ -74,6 +75,7 @@ Forward::Speculation::Layout::Layout(int lanes, int width, int chunk, bool mtp) 
         selector_q   = tensor(DType::FP32, {Candidates, k * lanes}, "DFlash proposal probability");
     }
     LayoutBuilder bank;
+    bank.record(record_parts);
     (void)plan_records(bank, width, lanes);
     records = l.add(bank.finish(256), 256, "DFlash GDN replay records");
     bytes   = l.finish(256);
@@ -119,6 +121,31 @@ std::size_t Forward::dflash_state_bytes() const {
 std::size_t Forward::dflash_workspace_bytes() const {
     return spec_ ? spec_->layout.bytes + (spec_->drafter ? spec_->drafter->workspace_bytes() : 0)
                  : 0;
+}
+
+void Forward::memory_parts(std::vector<LayoutPart>& runtime,
+                           std::vector<LayoutPart>& uncounted) const {
+    const auto buffer = [&](const char* label, std::size_t bytes) {
+        if (bytes) uncounted.push_back({label, bytes});
+    };
+    buffer("HC chain counters", hc_chain_.size());
+    if (mtp_expert_table_) buffer("MTP expert table", mtp_expert_table_->size());
+    if (!spec_) return;
+    for (const auto& part : spec_->layout.parts) {
+        if (part.label != "DFlash GDN replay records") {
+            runtime.push_back(part);
+            continue;
+        }
+        // The bank is one region; report what it holds instead of the region.
+        for (const auto& record : spec_->layout.record_parts) runtime.push_back(record);
+    }
+    buffer("4-bit draft head (MTP)", spec_->mtp_head.size());
+    buffer("4-bit draft head scratch (MTP)", spec_->mtp_head_scratch.size());
+    if (!spec_->drafter) return;
+    runtime.push_back({"DFlash context ring", spec_->drafter->state_bytes()});
+    runtime.push_back({"DFlash drafter workspace", spec_->drafter->workspace_bytes()});
+    buffer("4-bit draft head (DFlash)", spec_->drafter->draft_head_.size());
+    buffer("4-bit draft head scratch (DFlash)", spec_->drafter->draft_head_scratch_.size());
 }
 
 void Forward::enable_q4_draft_head() {

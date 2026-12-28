@@ -69,6 +69,10 @@ struct ProgramMemory {
     StartupMemoryPlan startup;
     std::uint32_t first_over_pages    = 0; // zero if the complete envelope fit
     std::size_t resident_expert_bytes = 0, host_expert_bytes = 0;
+    // Memory report only. `parts` are the regions of state_bytes and forward_bytes;
+    // `pool_parts` split pool_bytes; `workspace_phases` are the phases whose maximum is the
+    // forward workspace; `uncounted` are device buffers outside every figure above.
+    std::vector<LayoutPart> parts, pool_parts, workspace_phases, uncounted;
 };
 
 // Private target Program. The device and dense model outlive this single ordered-stream owner.
@@ -163,6 +167,7 @@ private:
             const artifact::LoadProgress* progress, StateLayout state_layout,
             ForwardLayout forward_layout);
 
+    void report_memory(const ProgramOptions&, const StateLayout&, const ForwardLayout&);
     void unpack_continuation(int lane, const ContinuationHeader&, std::span<const std::byte>,
                              hipMemcpyKind, hipStream_t);
     void open_image(int lane, int reserve_tokens, std::uint32_t frontier,

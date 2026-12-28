@@ -866,6 +866,9 @@ struct MemorySummary {
     std::size_t kv_disk_capacity_bytes = 0;
     std::size_t kv_disk_used_bytes     = 0;
     std::size_t kv_disk_entry_count    = 0;
+    // Diagnostic startup log lines: runtime_reservation_bytes by component, largest first.
+    // Empty for targets that do not report it.
+    std::vector<std::string> runtime_memory_report;
 };
 
 // Monotonic execution counters plus fieldwise-concurrent live scheduler gauges. A returned value is

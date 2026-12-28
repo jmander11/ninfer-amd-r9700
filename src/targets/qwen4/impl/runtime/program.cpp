@@ -283,6 +283,46 @@ Program::Program(DeviceContext& device, const ModelView& model, const ExpertReco
     if (memory_.free_at_ready < reserve)
         throw std::runtime_error(
             "Qwen4 Program: graph upload and expert placement exhausted VRAM headroom");
+    report_memory(o, state_layout, forward_layout);
+}
+
+// Names for the startup memory report. No allocation or sizing depends on this.
+void Program::report_memory(const ProgramOptions& o, const StateLayout& state,
+                            const ForwardLayout& forward) {
+    const auto ends_with = [](const std::string& s, std::string_view tail) {
+        return s.size() >= tail.size() && s.compare(s.size() - tail.size(), tail.size(), tail) == 0;
+    };
+    for (const auto& part : state.parts) { // "Linear Attention layer N conv|recurrent"
+        if (ends_with(part.label, " recurrent"))
+            memory_.parts.push_back({"GDN recurrent states", part.bytes});
+        else if (ends_with(part.label, " conv"))
+            memory_.parts.push_back({"GDN conv windows", part.bytes});
+        else
+            memory_.parts.push_back(part);
+    }
+    memory_.parts.insert(memory_.parts.end(), forward.parts.begin(), forward.parts.end());
+    memory_.workspace_phases = forward.workspace_phases;
+    forward_.memory_parts(memory_.parts, memory_.uncounted);
+    if (checkpoints_.size()) memory_.parts.push_back({"prefix checkpoints", checkpoints_.size()});
+
+    std::vector<LayoutPart> planes;
+    LayoutBuilder pool;
+    pool.record(planes);
+    static_cast<void>(
+        plan_qsa_cache(pool, o.codec, o.context_tokens, memory_.pages, o.lanes, o.qsa_layers()));
+    // plan_paged_kv_pool: K, V, V scale (and K scale) of each layer, then one sealed-key plane
+    // per layer, then the block tables; plan_qsa_cache appends the open-block ring.
+    const auto per_layer = kv_planes_per_layer(o.codec);
+    const auto core      = static_cast<std::size_t>(o.qsa_layers()) * per_layer;
+    constexpr std::array<const char*, 4> kinds{"K planes", "V planes", "V scale planes",
+                                               "K scale planes"};
+    for (std::size_t i = 0; i < planes.size(); ++i) {
+        const bool plane = planes[i].label.starts_with("Paged KV plane ");
+        memory_.pool_parts.push_back({!plane     ? planes[i].label
+                                      : i < core ? kinds[i % per_layer]
+                                                 : "sealed index keys",
+                                      planes[i].bytes});
+    }
 }
 
 void Program::open(int lane, int reserve_tokens) {

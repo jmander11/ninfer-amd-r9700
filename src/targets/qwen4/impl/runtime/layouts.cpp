@@ -61,6 +61,7 @@ StateLayout plan_state(int lanes, int ple_slots, bool mtp) {
     if (lanes < 1 || lanes > kMaxLanes) throw std::invalid_argument("Qwen4: invalid lane count");
     LayoutBuilder l;
     StateLayout out;
+    l.record(out.parts);
     out.gdn         = plan_linear_attention_state_pool(l, {.layers         = kGdnLayers,
                                                            .conv_channels  = kGdnConvChannels,
                                                            .conv_width     = kGdnConvKernel - 1,
@@ -107,11 +108,16 @@ ForwardLayout plan_forward(int max_chunk, ops::MoeActivationProfile profile, int
                    : std::size_t{0};
     };
     WorkspaceLayoutBuilder work;
+    std::vector<LayoutPart> phases;
+    const auto phase = [&](const char* label) {
+        phases.push_back({label, work.take_phase_peak()});
+    };
     {
         auto scope = work.scope();
         static_cast<void>(
             work.alloc_bytes(ops::hyper_connection_read_workspace_bytes(kHyperConnection, t)));
     }
+    phase("HC read");
     {
         auto scope = work.scope();
         static_cast<void>(allocate_gdn(work, t));
@@ -120,17 +126,20 @@ ForwardLayout plan_forward(int max_chunk, ops::MoeActivationProfile profile, int
                       ops::gated_delta_net_workspace_capacity_bytes(t, true, kGdnValueHeads),
                       encoded(kMixerOutputColumns)})));
     }
+    phase("GDN mixer");
     {
         auto scope = work.scope();
         static_cast<void>(allocate_ple(work, t));
         static_cast<void>(work.alloc_bytes(ops::ple_inject_workspace_bytes(t)));
     }
+    phase("PLE");
     {
         auto scope = work.scope();
         static_cast<void>(allocate_qsa(work, max_chunk, budget));
         static_cast<void>(work.alloc_bytes(std::max(
             qsa_scratch_capacity(max_chunk, qsa_context, budget), encoded(kMixerOutputColumns))));
     }
+    phase("QSA prefill");
     // Attention split/skew and index slab counts change at compact-shape boundaries.
     // Adaptive capture can need more bytes for a narrower arm than at maximum K.
     for (int width = 1; width <= verify_width; ++width) {
@@ -142,18 +151,21 @@ ForwardLayout plan_forward(int max_chunk, ops::MoeActivationProfile profile, int
                 ops::qsa_selected_attention_workspace_bytes(width, rows, qsa_context, budget))));
         }
     }
+    phase("QSA decode/verify");
     {
         auto scope = work.scope();
         static_cast<void>(allocate_moe(work, t));
         static_cast<void>(work.alloc_bytes(
             ops::moe_experts_workspace_capacity_bytes(kMoe, 1, max_chunk, profile)));
     }
+    phase("MoE prefill");
     {
         auto scope = work.scope();
         static_cast<void>(allocate_moe(work, verify_tokens));
         static_cast<void>(work.alloc_bytes(ops::moe_experts_workspace_capacity_bytes(
             kMoe, 1, verify_tokens, ops::MoeActivationProfile::A16)));
     }
+    phase("MoE decode/verify");
     if (mtp) {
         // History groups, then one draft step over the compact rows.
         const int group = std::min(t, std::max(kMtpHistoryColumns, verify_tokens));
@@ -163,6 +175,7 @@ ForwardLayout plan_forward(int max_chunk, ops::MoeActivationProfile profile, int
         static_cast<void>(
             work.alloc_bytes(ops::hyper_connection_read_workspace_bytes(kHyperConnection, group)));
     }
+    if (mtp) phase("MTP history");
     if (mtp) {
         auto scope = work.scope();
         static_cast<void>(allocate_mtp_stem(work, lanes));
@@ -175,16 +188,19 @@ ForwardLayout plan_forward(int max_chunk, ops::MoeActivationProfile profile, int
                       ops::moe_experts_workspace_capacity_bytes(kMoe, 1, lanes,
                                                                 ops::MoeActivationProfile::A16)})));
     }
+    if (mtp) phase("MTP draft step");
     LayoutBuilder l;
     const auto buf = [&](DType type, std::initializer_list<std::int32_t> dims, const char* label) {
         return l.add_tensor(type, dims, 256, label);
     };
     const int group = std::min(t, kScoreLogitColumns);
     ForwardLayout out;
-    out.embedding_image = l.add(ops::embedding_stage_capacity_bytes(QType::BF16_CTRL, kHidden, t),
-                                256, "embedding image");
-    out.scratch         = l.add(work.peak_bytes(), 256, "forward workspace");
-    out.ple_rows        = buf(DType::U8, {ops::kPleRecordBytes, kNgramHeads, t}, "PLE row panel");
+    l.record(out.parts);
+    out.workspace_phases = std::move(phases);
+    out.embedding_image  = l.add(ops::embedding_stage_capacity_bytes(QType::BF16_CTRL, kHidden, t),
+                                 256, "embedding image");
+    out.scratch          = l.add(work.peak_bytes(), 256, "forward workspace");
+    out.ple_rows         = buf(DType::U8, {ops::kPleRecordBytes, kNgramHeads, t}, "PLE row panel");
     out.residual = buf(DType::BF16, {kHidden, ops::kHyperConnectionStreams, t}, "residual streams");
     out.input    = buf(DType::BF16, {kHidden, t}, "block input");
     out.output   = buf(DType::BF16, {kHidden, t}, "block output");

@@ -14,6 +14,7 @@ struct StateLayout {
     // The residual streams at each lane's last committed position; empty without MTP.
     TensorRegion mtp_hidden;
     std::size_t bytes;
+    std::vector<LayoutPart> parts; // memory report only
 };
 
 [[nodiscard]] StateLayout plan_state(int lanes, int ple_slots = 1, bool mtp = false);
@@ -29,6 +30,8 @@ struct ForwardLayout {
         represented_k, state_slots;
     TensorRegion mtp_k, mtp_v, mtp_index_k; // the MTP layer's append panel, when enabled
     std::size_t bytes;
+    // Memory report only: the regions, and the peak of each phase sharing the workspace.
+    std::vector<LayoutPart> parts, workspace_phases;
 };
 
 [[nodiscard]] ForwardLayout plan_forward(int max_chunk, ops::MoeActivationProfile profile,
