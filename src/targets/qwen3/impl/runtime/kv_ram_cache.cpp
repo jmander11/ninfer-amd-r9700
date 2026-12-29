@@ -544,7 +544,11 @@ void KVRamCache::free_block_locked(Record& record) {
     }
     record.copies_timed = false;
     if (record.block != nullptr) {
-        if (record.live_owner == 0) { arena_.free(record.block); }
+        if (record.exact) {
+            free_placement(record.placement);
+        } else if (record.live_owner == 0) {
+            arena_.free(record.block);
+        }
         record.block = nullptr;
     }
 }
@@ -1192,17 +1196,155 @@ std::size_t ExactRamRecord::packed_bytes(std::size_t ledger_tokens, std::size_t 
                     kDeviceAlign);
 }
 
+std::uint32_t KVRamCache::exact_group_pages(const ExactRamRecord& exact) {
+    // A page group is about as large as a state image, so either fills the other's gap.
+    const auto page = exact.page_bytes / exact.pages;
+    return static_cast<std::uint32_t>(
+        std::clamp<std::size_t>(exact.image_bytes / page, 1, exact.pages));
+}
+
+PagedKVHostGroups KVRamCache::exact_pages(const ExactRamRecord& exact,
+                                          const ExactPlacement& placement) {
+    return {placement.groups, exact.pages, exact_group_pages(exact)};
+}
+
 ExactRamView KVRamCache::exact_view(const Record& entry) {
-    const auto& exact       = entry.exact.value();
-    const auto* block       = static_cast<const std::byte*>(entry.block);
-    const auto* images      = block + exact.page_offset + exact.page_bytes;
+    const auto& exact = entry.exact.value();
+    const auto& at    = entry.placement;
+    ExactRamView view{exact,
+                      {reinterpret_cast<const TokenId*>(at.ledger), entry.execution_frontier},
+                      exact_pages(exact, at),
+                      {},
+                      {at.live_tail, exact.live_tail_bytes},
+                      entry.system_prompt};
+    for (std::size_t i = 0; i < at.images.size(); ++i) {
+        if (at.images[i]) view.images[i] = {at.images[i], exact.image_bytes};
+    }
+    return view;
+}
+
+KVRamCache::ExactPlacement KVRamCache::place_contiguous(std::byte* block,
+                                                        const ExactRamRecord& exact,
+                                                        std::size_t ledger_tokens) {
+    ExactPlacement out;
+    out.ledger       = block;
+    auto* at         = block + align_up(ledger_tokens * sizeof(TokenId), kDeviceAlign);
+    const auto group = exact_group_pages(exact);
+    const auto page  = exact.page_bytes / exact.pages;
+    for (std::uint32_t first = 0; first < exact.pages; first += group) {
+        out.groups.push_back(at + first * page);
+    }
+    at += exact.page_bytes;
+    for (std::size_t i = 0; i < out.images.size(); ++i) {
+        if (!exact.images[i].frontier) continue;
+        out.images[i] = at;
+        at += exact.image_bytes;
+    }
+    out.live_tail = at;
+    return out;
+}
+
+KVRamCache::ExactPlacement KVRamCache::place_in_slots(std::span<void* const> slots,
+                                                      const ExactRamRecord& exact) const {
+    ExactPlacement out;
+    const auto pages = exact_pages(exact, out);
+    const auto count = (exact.pages + pages.group_pages - 1) / pages.group_pages;
+    if (slots.size() < 1 + exact.image_count() + count || exact.image_bytes > exact_slot_bytes_ ||
+        pages.group_pages * (exact.page_bytes / exact.pages) > exact_slot_bytes_)
+        throw std::logic_error("exact live RAM image exceeds its funded slots");
+    std::size_t next = 0;
+    const auto take  = [&] { return static_cast<std::byte*>(slots[next++]); };
+    out.ledger       = take();
+    // The tail ends the slot; the ledger may still grow to its bound in front of it.
+    out.live_tail = out.ledger + exact_slot_bytes_ - align_up(exact.live_tail_bytes, kDeviceAlign);
+    for (std::size_t i = 0; i < out.images.size(); ++i) {
+        if (exact.images[i].frontier) out.images[i] = take();
+    }
+    for (std::uint32_t i = 0; i < count; ++i) out.groups.push_back(take());
+    return out;
+}
+
+KVRamCache::ExactPlacement KVRamCache::place_in_arena(const ExactRamRecord& exact,
+                                                      std::size_t ledger_tokens) {
     const auto images_bytes = exact.image_count() * exact.image_bytes;
-    return {exact,
-            {reinterpret_cast<const TokenId*>(block), entry.execution_frontier},
-            {block + exact.page_offset, exact.page_bytes},
-            {images, images_bytes},
-            {images + images_bytes, exact.live_tail_bytes},
-            entry.system_prompt};
+    const auto bytes = ExactRamRecord::packed_bytes(ledger_tokens, exact.page_bytes, images_bytes,
+                                                    exact.live_tail_bytes);
+    if (auto* block = static_cast<std::byte*>(arena_.try_alloc(bytes, kDeviceAlign))) {
+        try {
+            auto out = place_contiguous(block, exact, ledger_tokens);
+            out.blocks.emplace_back(block, bytes);
+            return out;
+        } catch (...) {
+            arena_.free(block);
+            throw;
+        }
+    }
+    ExactPlacement out;
+    const auto pages = exact_pages(exact, out);
+    const auto page  = exact.page_bytes / exact.pages;
+    const auto count = (exact.pages + pages.group_pages - 1) / pages.group_pages;
+    try {
+        out.groups.reserve(count);
+        out.blocks.reserve(count + 1 + out.images.size());
+        const auto take = [&](std::size_t size, bool smallest_span) {
+            size = align_up(size, kDeviceAlign);
+            auto* block =
+                static_cast<std::byte*>(arena_.try_alloc(size, kDeviceAlign, smallest_span));
+            if (block) out.blocks.emplace_back(block, size);
+            return block;
+        };
+        bool fits = true;
+        for (std::size_t i = 0; fits && i < out.images.size(); ++i) {
+            if (exact.images[i].frontier) fits = (out.images[i] = take(exact.image_bytes, false));
+        }
+        for (std::uint32_t i = 0; fits && i < count; ++i) {
+            const auto held = pages.count(i);
+            auto* block     = take(held * page, held < pages.group_pages);
+            fits            = block != nullptr;
+            if (fits) out.groups.push_back(block);
+        }
+        if (fits) {
+            const auto ledger = align_up(ledger_tokens * sizeof(TokenId), kDeviceAlign);
+            fits              = (out.ledger = take(ledger + exact.live_tail_bytes, true));
+            if (fits) out.live_tail = out.ledger + ledger;
+        }
+        if (fits) return out;
+    } catch (...) {
+        free_placement(out);
+        throw;
+    }
+    free_placement(out);
+    return out;
+}
+
+void KVRamCache::free_placement(ExactPlacement& placement) {
+    for (const auto& [block, bytes] : placement.blocks) arena_.free(block);
+    placement = {};
+}
+
+void KVRamCache::set_exact_geometry(std::size_t logical_page_bytes, std::size_t image_bytes,
+                                    std::size_t head_bytes) {
+    if (!logical_page_bytes || !image_bytes)
+        throw std::invalid_argument("exact RAM geometry must be nonzero");
+    std::lock_guard lock(io_mutex_);
+    const auto group =
+        std::max<std::size_t>(image_bytes / logical_page_bytes, 1) * logical_page_bytes;
+    exact_slot_bytes_ =
+        align_up(std::max({image_bytes, group, align_up(head_bytes, kDeviceAlign) + kDeviceAlign}),
+                 kDeviceAlign);
+    exact_slot_fill_ = std::min(image_bytes, group);
+}
+
+std::size_t KVRamCache::exact_slots(std::size_t bytes) const noexcept {
+    // Images and full page groups hold at least the fill; ledger with tail and the last page
+    // group may hold less.
+    return bytes / exact_slot_fill_ + 2;
+}
+
+void KVRamCache::free_credit(LiveCredit& credit) {
+    if (credit.block) arena_.free(credit.block);
+    for (void* slot : credit.slots) arena_.free(slot);
+    credit = {};
 }
 
 std::optional<ExactRamMatch>
@@ -1236,17 +1378,14 @@ KVRamCache::plan_exact(std::span<const TokenId> prompt, std::span<const std::uin
 
 RamCaptureResult KVRamCache::capture_exact(
     bool system, std::span<const TokenId> ledger, ExactRamRecord exact, hipStream_t stream,
-    std::span<const std::uint64_t> keep,
-    const std::function<void(std::span<std::byte>, std::span<std::byte>, std::span<std::byte>)>&
-        enqueue,
+    std::span<const std::uint64_t> keep, const std::function<void(const ExactRamTarget&)>& enqueue,
     std::uint64_t live_owner, bool defer_ordinary_eviction, bool allow_system_eviction) try {
     if (ledger.empty() || ledger.size() != exact.images[0].frontier || !exact.page_bytes ||
-        !exact.image_bytes || (live_owner ? system || !keep.empty() : exact.live_tail_bytes != 0) ||
+        !exact.pages || exact.page_bytes % exact.pages || !exact.image_bytes ||
+        (live_owner ? system || !keep.empty() : exact.live_tail_bytes != 0) ||
         std::ranges::any_of(exact.images,
                             [&](const auto& image) { return image.frontier > ledger.size(); }))
         throw std::logic_error("exact RAM capture has inconsistent extents");
-    exact.page_offset       = align_up(ledger.size_bytes(), kDeviceAlign);
-    const auto image_offset = exact.page_offset + exact.page_bytes;
     const auto images_bytes = exact.image_count() * exact.image_bytes;
     const auto bytes = ExactRamRecord::packed_bytes(ledger.size(), exact.page_bytes, images_bytes,
                                                     exact.live_tail_bytes);
@@ -1283,7 +1422,7 @@ RamCaptureResult KVRamCache::capture_exact(
         replace = eligible(true);
         if (!replace) return drop();
     }
-    std::byte* block = nullptr;
+    ExactPlacement placement;
     if (live_owner) {
         const auto credit = live_credits_.find(live_owner);
         if (credit == live_credits_.end() || credit->second.bytes < bytes ||
@@ -1291,41 +1430,51 @@ RamCaptureResult KVRamCache::capture_exact(
                 records_, [&](const auto& row) { return row.second.live_owner == live_owner; })) {
             throw std::logic_error("exact live RAM capture lacks an exclusive funded credit");
         }
-        block = static_cast<std::byte*>(credit->second.block);
+        placement = credit->second.block
+                        ? place_contiguous(static_cast<std::byte*>(credit->second.block), exact,
+                                           ledger.size())
+                        : place_in_slots(credit->second.slots, exact);
     } else {
-        block = static_cast<std::byte*>(arena_.try_alloc(bytes, kDeviceAlign));
-        if (!block && defer_ordinary_eviction && !allow_system_eviction)
+        placement = place_in_arena(exact, ledger.size());
+        if (!placement.ledger && defer_ordinary_eviction && !allow_system_eviction)
             return {RamCaptureStatus::NeedsEviction};
-        while (!block) {
+        while (!placement.ledger) {
             auto victim = defer_ordinary_eviction ? 0 : eligible(false);
             if (!victim && system && allow_system_eviction) victim = eligible(true);
             if (!victim) break;
             if (victim == replace) replace = 0;
             evict(victim);
-            block = static_cast<std::byte*>(arena_.try_alloc(bytes, kDeviceAlign));
+            placement = place_in_arena(exact, ledger.size());
         }
-        if (!block) return drop();
+        if (!placement.ledger) return drop();
     }
     const auto id = next_id_++;
     bool launched = false;
     try {
         auto& entry              = records_.try_emplace(id).first->second;
         entry.id                 = id;
-        entry.block              = block;
+        entry.exact              = exact;
+        entry.live_owner         = live_owner;
+        entry.placement          = std::move(placement);
+        placement                = {};
+        entry.block              = entry.placement.ledger;
         entry.bytes              = bytes;
         entry.system_prompt      = system;
         entry.last_used          = system ? ++system_clock_ : 0;
         entry.execution_frontier = exact.images[0].frontier;
-        entry.exact              = exact;
-        entry.live_owner         = live_owner;
         entry.pinned             = live_owner != 0;
         if (!live_owner) fifo_.push_back(id);
         pending_save_ids_.push_back(id);
-        std::memcpy(block, ledger.data(), ledger.size_bytes());
+        std::memcpy(entry.placement.ledger, ledger.data(), ledger.size_bytes());
         begin_copies(entry, stream);
         launched = true;
-        enqueue({block + exact.page_offset, exact.page_bytes}, {block + image_offset, images_bytes},
-                {block + image_offset + images_bytes, exact.live_tail_bytes});
+        ExactRamTarget target{exact_pages(exact, entry.placement), {}, {}};
+        for (std::size_t i = 0; i < target.images.size(); ++i) {
+            if (entry.placement.images[i])
+                target.images[i] = {entry.placement.images[i], exact.image_bytes};
+        }
+        target.live_tail = {entry.placement.live_tail, exact.live_tail_bytes};
+        enqueue(target);
         record_copies(entry, stream);
     } catch (...) {
         if (launched && hipStreamSynchronize(stream) != hipSuccess) std::terminate();
@@ -1333,8 +1482,9 @@ RamCaptureResult KVRamCache::capture_exact(
         if (it != records_.end()) {
             free_block_locked(it->second);
             records_.erase(it);
-        } else if (!live_owner)
-            arena_.free(block);
+        } else {
+            free_placement(placement);
+        }
         std::erase(fifo_, id);
         std::erase(pending_save_ids_, id);
         throw;
@@ -1396,7 +1546,9 @@ KvRamSnapshot KVRamCache::snapshot() const noexcept {
             }
         }
     }
-    for (const auto& [owner, credit] : live_credits_) { used += credit.bytes; }
+    for (const auto& [owner, credit] : live_credits_) {
+        used += credit.block ? credit.bytes : credit.slots.size() * exact_slot_bytes_;
+    }
     return KvRamSnapshot{
         .capacity_bytes           = arena_.capacity(),
         .used_bytes               = used,
@@ -1471,7 +1623,12 @@ bool KVRamCache::reserve_live_credit(std::uint64_t owner, std::size_t bytes,
             }
         }
         if (!image_present && it->second.bytes > bytes) {
-            arena_.shrink(it->second.block, bytes);
+            auto& credit = it->second;
+            if (credit.block) { arena_.shrink(credit.block, bytes); }
+            while (!credit.slots.empty() && credit.slots.size() > exact_slots(bytes)) {
+                arena_.free(credit.slots.back());
+                credit.slots.pop_back();
+            }
             it->second.bytes = bytes;
         }
         return true;
@@ -1487,12 +1644,38 @@ bool KVRamCache::reserve_live_credit(std::uint64_t owner, std::size_t bytes,
             HIP_CHECK(status);
         }
     }
-    if (it != live_credits_.end() && arena_.try_grow(it->second.block, bytes)) {
+    if (it != live_credits_.end() && it->second.block && arena_.try_grow(it->second.block, bytes)) {
         it->second.bytes = bytes;
         return true;
     }
-    void* block = arena_.try_alloc(bytes, kDeviceAlign);
-    if (!block) {
+    // Slots only ever gain more slots, so their image stays where it is.
+    const std::size_t held = it != live_credits_.end() ? it->second.slots.size() : 0;
+    const std::size_t need = exact_slot_bytes_ ? exact_slots(bytes) - held : 0;
+    LiveCredit fresh;
+    const auto fund = [&] {
+        if (held == 0) {
+            fresh.block = arena_.try_alloc(bytes, kDeviceAlign);
+            if (fresh.block) { return true; }
+        }
+        if (!exact_slot_bytes_) { return false; }
+        try {
+            fresh.slots.reserve(need);
+            while (fresh.slots.size() < need) {
+                void* slot = arena_.try_alloc(exact_slot_bytes_, kDeviceAlign);
+                if (!slot) {
+                    free_credit(fresh);
+                    return false;
+                }
+                fresh.slots.push_back(slot);
+            }
+        } catch (...) {
+            free_credit(fresh);
+            throw;
+        }
+        return true;
+    };
+    bool funded = fund();
+    if (!funded) {
         // Evict nothing for a credit that cannot fit even after every evictable entry is gone:
         // callers probe shrinking grants, and a failed probe must not cost retained prefixes.
         // Credits, claimed or I/O-pinned entries and retired blocks still under a copy fence stay.
@@ -1502,25 +1685,39 @@ bool KVRamCache::reserve_live_credit(std::uint64_t owner, std::size_t bytes,
             fixed.emplace_back(
                 static_cast<std::size_t>(static_cast<const std::uint8_t*>(at) - base), size);
         };
-        for (const auto& [owner_id, credit] : live_credits_) { keep(credit.block, credit.bytes); }
+        for (const auto& [owner_id, credit] : live_credits_) {
+            if (credit.block) { keep(credit.block, credit.bytes); }
+            for (const void* slot : credit.slots) { keep(slot, exact_slot_bytes_); }
+        }
         for (const auto& [id, record] : records_) {
             if (record.live_owner == 0 &&
                 (record.retired || record.pinned || record.io_pins != 0)) {
-                keep(record.block, record.bytes);
+                if (record.exact) {
+                    for (const auto& [at, size] : record.placement.blocks) { keep(at, size); }
+                } else {
+                    keep(record.block, record.bytes);
+                }
             }
         }
         std::sort(fixed.begin(), fixed.end());
-        std::size_t begin = 0, largest = 0;
+        std::size_t begin = 0, largest = 0, slots = 0;
+        const auto gap = [&](std::size_t end) {
+            const auto size = end - std::min(end, begin);
+            largest         = std::max(largest, size);
+            if (exact_slot_bytes_) { slots += size / exact_slot_bytes_; }
+        };
         for (const auto& [offset, size] : fixed) {
-            largest = std::max(largest, offset - std::min(offset, begin));
-            begin   = std::max(begin, offset + size);
+            gap(offset);
+            begin = std::max(begin, offset + size);
         }
-        largest = std::max(largest, arena_.capacity() - std::min(arena_.capacity(), begin));
-        if (bytes > largest) { return false; }
+        gap(arena_.capacity());
+        if ((held != 0 || bytes > largest) && (!exact_slot_bytes_ || need > slots)) {
+            return false;
+        }
     }
     // Ordinary FIFO images go first; a retained system prefix is taken, least recently used,
     // only when no ordinary image remains and no retired block is still waiting for its copy.
-    while (!block) {
+    while (!funded) {
         std::uint64_t victim = 0;
         for (auto id : fifo_) {
             const auto& r = require(id);
@@ -1543,27 +1740,51 @@ bool KVRamCache::reserve_live_credit(std::uint64_t owner, std::size_t bytes,
             if (fenced || !evict_system_prompt_locked()) { return false; }
         }
         reap_retired_locked();
-        block = arena_.try_alloc(bytes, kDeviceAlign);
+        funded = fund();
     }
+    fresh.bytes = bytes;
     try {
         if (it == live_credits_.end()) {
-            live_credits_.emplace(owner, LiveCredit{block, bytes});
+            live_credits_.emplace(owner, fresh);
+        } else if (held != 0) {
+            auto& credit = it->second;
+            credit.slots.insert(credit.slots.end(), fresh.slots.begin(), fresh.slots.end());
+            credit.bytes = bytes;
         } else {
-            // Preserve the full old credit: live sampler counters can occupy its tail.
             // Resident credits contain no payload and do not need a host copy.
-            bool has_image = false;
             for (auto& [id, record] : records_) {
-                if (record.live_owner == owner) {
-                    has_image    = true;
-                    record.block = block;
+                if (record.live_owner != owner) { continue; }
+                if (!record.exact) {
+                    // Preserve the full old credit: live sampler counters can occupy its tail.
+                    std::memcpy(fresh.block, it->second.block, it->second.bytes);
+                    record.block = fresh.block;
+                    continue;
                 }
+                const auto& exact = *record.exact;
+                auto to = fresh.block ? place_contiguous(static_cast<std::byte*>(fresh.block),
+                                                         exact, record.execution_frontier)
+                                      : place_in_slots(fresh.slots, exact);
+                const auto& from = record.placement;
+                std::memcpy(to.ledger, from.ledger, record.execution_frontier * sizeof(TokenId));
+                std::memcpy(to.live_tail, from.live_tail, exact.live_tail_bytes);
+                for (std::size_t i = 0; i < to.images.size(); ++i) {
+                    if (to.images[i]) {
+                        std::memcpy(to.images[i], from.images[i], exact.image_bytes);
+                    }
+                }
+                const auto pages = exact_pages(exact, to);
+                for (std::size_t i = 0; i < to.groups.size(); ++i) {
+                    std::memcpy(to.groups[i], from.groups[i],
+                                pages.count(i) * (exact.page_bytes / exact.pages));
+                }
+                record.placement = std::move(to);
+                record.block     = record.placement.ledger;
             }
-            if (has_image) { std::memcpy(block, it->second.block, it->second.bytes); }
-            arena_.free(it->second.block);
-            it->second = {block, bytes};
+            free_credit(it->second);
+            it->second = std::move(fresh);
         }
     } catch (...) {
-        arena_.free(block);
+        free_credit(fresh);
         throw;
     }
     return true;
@@ -1616,7 +1837,7 @@ void KVRamCache::release_live_credit(std::uint64_t owner) {
     }
     auto it = live_credits_.find(owner);
     if (it != live_credits_.end()) {
-        arena_.free(it->second.block);
+        free_credit(it->second);
         live_credits_.erase(it);
     }
 }

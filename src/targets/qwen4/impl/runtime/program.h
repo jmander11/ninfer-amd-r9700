@@ -119,14 +119,14 @@ public:
                                std::size_t ledger_tokens) const;
     void pack_continuation(int lane, std::span<std::byte>, hipMemcpyKind, hipStream_t) const;
     [[nodiscard]] std::size_t page_image_bytes(std::uint32_t pages) const;
-    void pack_pages(int lane, std::uint32_t pages, std::span<std::byte>, hipStream_t) const;
+    void pack_pages(int lane, const PagedKVHostGroups&, hipStream_t) const;
     void restore_resident(int lane, int reserve_tokens, std::span<const TokenId> ledger,
                           const ContinuationHeader&, std::span<const std::byte> image);
     void fork_resident(int to, int from, int reserve_tokens, std::span<const TokenId> ledger,
                        const ContinuationHeader&, std::span<const std::byte> checkpoint);
     void stage_ram_restore(int lane, int reserve_tokens, std::size_t ledger_tokens,
                            const ContinuationHeader&, std::span<const std::byte> image,
-                           std::span<const std::byte> pages, const DeviceContext&,
+                           const PagedKVHostGroups& pages, const DeviceContext&,
                            std::uint32_t mapped_pages = 0);
     [[nodiscard]] const PagedKVPool& kv_pool() const;
     [[nodiscard]] PagedKVPool& kv_pool();

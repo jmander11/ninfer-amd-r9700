@@ -214,7 +214,7 @@ struct ExactRamRecord {
     std::array<ExactRamImage, 3> images{}; // current, rewrite, occupy rollback
     std::size_t page_bytes      = 0;
     std::size_t image_bytes     = 0;
-    std::size_t page_offset     = 0;
+    std::uint32_t pages         = 0; // logical pages in page_bytes
     std::size_t live_tail_bytes = 0; // opaque request state, absent from retained prefixes
 
     [[nodiscard]] static std::size_t packed_bytes(std::size_t ledger_tokens, std::size_t page_bytes,
@@ -231,14 +231,19 @@ struct ExactRamRecord {
 struct ExactRamView {
     const ExactRamRecord& record;
     std::span<const TokenId> ledger;
-    std::span<const std::byte> pages;
-    std::span<const std::byte> images;
+    PagedKVHostGroups pages;
+    std::array<std::span<const std::byte>, 3> images; // empty where the record has no image
     std::span<const std::byte> live_tail;
     bool system;
 
-    [[nodiscard]] auto image(std::size_t i) const {
-        return images.subspan(record.image_count(i) * record.image_bytes, record.image_bytes);
-    }
+    [[nodiscard]] std::span<const std::byte> image(std::size_t i) const { return images.at(i); }
+};
+
+// Destination of one exact capture.
+struct ExactRamTarget {
+    PagedKVHostGroups pages;
+    std::array<std::span<std::byte>, 3> images;
+    std::span<std::byte> live_tail;
 };
 
 class KVRamCache {
@@ -251,6 +256,11 @@ public:
     KVRamCache& operator=(const KVRamCache&) = delete;
     KVRamCache(KVRamCache&&)                 = delete;
     KVRamCache& operator=(KVRamCache&&)      = delete;
+
+    // Lets live credits of exact images use separate blocks when no contiguous one is free.
+    // `head_bytes` bounds an image's ledger and live tail.
+    void set_exact_geometry(std::size_t logical_page_bytes, std::size_t image_bytes,
+                            std::size_t head_bytes);
 
     [[nodiscard]] std::optional<RamMatch> plan_match(const PreparedPromptData& prompt,
                                                      std::span<const PrefixHash128> hash_chain,
@@ -270,8 +280,9 @@ public:
     void discard(std::uint64_t entry_id);
     [[nodiscard]] bool is_claimed(std::uint64_t entry_id) const;
 
-    // Credits own real contiguous arena blocks; live images borrow them and are never indexed.
-    // Returns false when contiguous capacity or host metadata cannot be secured. Existing
+    // Credits own real arena blocks: one contiguous block, or equal slots for exact images. Live
+    // images borrow them and are never indexed.
+    // Returns false when that capacity or host metadata cannot be secured. Existing
     // credits/images remain valid; unclaimed optional prefixes may be evicted while trying.
     [[nodiscard]] bool reserve_live_credit(std::uint64_t owner, std::size_t bytes,
                                            std::vector<std::uint64_t>* retired_ordinary = nullptr);
@@ -294,8 +305,7 @@ public:
     [[nodiscard]] RamCaptureResult
     capture_exact(bool system, std::span<const TokenId> ledger, ExactRamRecord, hipStream_t stream,
                   std::span<const std::uint64_t> keep,
-                  const std::function<void(std::span<std::byte> pages, std::span<std::byte> images,
-                                           std::span<std::byte> live_tail)>& enqueue,
+                  const std::function<void(const ExactRamTarget&)>& enqueue,
                   std::uint64_t live_owner = 0, bool defer_ordinary_eviction = false,
                   bool allow_system_eviction = true);
     void restore_exact(std::uint64_t id, hipStream_t stream,
@@ -327,9 +337,11 @@ public:
     [[nodiscard]] std::size_t host_bytes(std::uint64_t entry_id) const;
 
     struct HostKvView {
-        std::uint32_t text_pages                     = 0;
-        std::uint32_t backend_pages                  = 0;
-        const std::uint8_t* text                     = nullptr;
+        std::uint32_t text_pages    = 0;
+        std::uint32_t backend_pages = 0;
+        const std::uint8_t* text    = nullptr;
+        std::vector<std::byte*> text_groups; // exact images: page groups instead of `text`
+        std::uint32_t text_group_pages               = 0;
         const std::uint8_t* backend                  = nullptr;
         const std::uint8_t* ledger                   = nullptr;
         std::size_t ledger_bytes                     = 0;
@@ -461,6 +473,16 @@ private:
         Count
     };
 
+    // Where one exact image lies: a single arena block, or separate ones where the arena has no
+    // contiguous room for it.
+    struct ExactPlacement {
+        std::byte* ledger = nullptr;
+        std::array<std::byte*, 3> images{};
+        std::byte* live_tail = nullptr;
+        std::vector<std::byte*> groups;
+        std::vector<std::pair<void*, std::size_t>> blocks; // owned; empty inside a live credit
+    };
+
     struct Record {
         std::uint64_t id         = 0;
         bool system_prompt       = false;
@@ -475,6 +497,7 @@ private:
         PrefixReusePath checkpoint_path   = PrefixReusePath::RestoreTurnCheckpoint;
         std::vector<RamLadderIndex> ladders;
         std::optional<ExactRamRecord> exact;
+        ExactPlacement placement; // exact records only; `block` is then its ledger
         void* block       = nullptr;
         std::size_t bytes = 0;
         bool pinned       = false;
@@ -493,6 +516,16 @@ private:
     };
 
     [[nodiscard]] static ExactRamView exact_view(const Record&);
+    [[nodiscard]] static std::uint32_t exact_group_pages(const ExactRamRecord&);
+    [[nodiscard]] static PagedKVHostGroups exact_pages(const ExactRamRecord&,
+                                                       const ExactPlacement&);
+    [[nodiscard]] static ExactPlacement place_contiguous(std::byte* block, const ExactRamRecord&,
+                                                         std::size_t ledger_tokens);
+    [[nodiscard]] ExactPlacement place_in_slots(std::span<void* const> slots,
+                                                const ExactRamRecord&) const;
+    // Takes arena blocks for an ordinary image; no blocks when it does not fit.
+    [[nodiscard]] ExactPlacement place_in_arena(const ExactRamRecord&, std::size_t ledger_tokens);
+    void free_placement(ExactPlacement&);
 
     struct Layout {
         std::size_t header_bytes = 0;
@@ -531,9 +564,15 @@ private:
 
     struct LiveCredit {
         void* block       = nullptr;
-        std::size_t bytes = 0;
+        std::size_t bytes = 0;    // funded image bytes
+        std::vector<void*> slots; // instead of `block`: exact_slot_bytes_ each
     };
 
+    [[nodiscard]] std::size_t exact_slots(std::size_t bytes) const noexcept;
+    void free_credit(LiveCredit&);
+
+    std::size_t exact_slot_bytes_ = 0; // one state image, one page group, or ledger and tail
+    std::size_t exact_slot_fill_  = 0; // least payload of a full slot
     std::unordered_map<std::uint64_t, LiveCredit> live_credits_;
     HostPinnedArena arena_;
     // Rewrite and ladder image copies into and out of entry blocks. Destroyed (drained) before

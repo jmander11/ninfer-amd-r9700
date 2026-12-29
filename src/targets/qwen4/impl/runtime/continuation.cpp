@@ -320,14 +320,10 @@ std::size_t Program::page_image_bytes(std::uint32_t pages) const {
     return paged_kv_host_image_bytes(state_.qsa_->pool_, pages);
 }
 
-void Program::pack_pages(int lane, std::uint32_t pages, std::span<std::byte> dst,
-                         hipStream_t stream) const {
+void Program::pack_pages(int lane, const PagedKVHostGroups& dst, hipStream_t stream) const {
     const auto& qsa = state_.active(lane);
     qsa.require_settled();
-    if (dst.size() != page_image_bytes(pages))
-        throw std::logic_error("Qwen4 page capture has an inconsistent image size");
-    pack_paged_kv_allocation_to_host(qsa.allocation_, state_.qsa_->pool_, dst.data(), pages,
-                                     stream);
+    pack_paged_kv_allocation_to_host(qsa.allocation_, state_.qsa_->pool_, dst, stream);
 }
 
 void Program::publish_continuation(int lane, const ContinuationHeader& header,
@@ -428,21 +424,19 @@ void Program::fork_resident(int to, int from, int reserve_tokens, std::span<cons
 
 void Program::stage_ram_restore(int lane, int reserve_tokens, std::size_t ledger_tokens,
                                 const ContinuationHeader& header, std::span<const std::byte> image,
-                                std::span<const std::byte> pages, const DeviceContext& device,
+                                const PagedKVHostGroups& pages, const DeviceContext& device,
                                 std::uint32_t mapped_pages) {
     validate_continuation(header, image.size(), ledger_tokens);
     const auto committed = pages_for_tokens(header.frontier);
     const auto required  = mapped_pages ? mapped_pages : committed;
-    const auto one_page  = page_image_bytes(1);
-    if (required < committed || pages.size() % one_page || pages.size() / one_page < required ||
-        (mapped_pages && pages.size() / one_page != mapped_pages) ||
-        pages.size() / one_page > state_.qsa_->pool_.logical_page_capacity())
+    if (required < committed || !pages.valid() || pages.pages < required ||
+        (mapped_pages && pages.pages != mapped_pages) ||
+        pages.pages > state_.qsa_->pool_.logical_page_capacity())
         throw runtime::CacheRestoreFailure("Qwen4 RAM continuation has an invalid page extent");
     open_image(lane, reserve_tokens, header.frontier, required);
     device.order_copy_after_compute();
-    unpack_paged_kv_allocation_from_host(
-        state_.active(lane).allocation_, state_.qsa_->pool_, pages.data(),
-        static_cast<std::uint32_t>(pages.size() / one_page), required, device.copy_stream);
+    unpack_paged_kv_allocation_from_host(state_.active(lane).allocation_, state_.qsa_->pool_, pages,
+                                         required, device.copy_stream);
     unpack_continuation(lane, header, image, hipMemcpyHostToDevice, device.copy_stream);
 }
 

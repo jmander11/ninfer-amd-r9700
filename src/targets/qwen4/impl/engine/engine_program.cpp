@@ -194,8 +194,12 @@ struct EngineProgram::Impl {
             numeric.emplace(opts.speculation_log, opts.draft_tokens.value_or(0),
                             opts.adaptive_draft);
         }
-        if (opts.reserve_kv_ram_bytes)
+        if (opts.reserve_kv_ram_bytes) {
             ram.emplace(opts.reserve_kv_ram_bytes, opts.system_prompt_limit);
+            ram->set_exact_geometry(
+                program.page_image_bytes(1), image_bytes(),
+                static_cast<std::size_t>(opts.context_tokens) * sizeof(TokenId) + kCountBytes);
+        }
         if (opts.disk_capacity) {
             auto computation =
                 "qsa-r9700-v1/" + std::to_string(static_cast<int>(opts.codec)) + "/g16/blocks4/" +
@@ -1339,6 +1343,7 @@ EngineProgram::Impl::CaptureImage EngineProgram::Impl::capture_image(std::uint32
                            entry.hashes[entry.rollback.frontier]};
     }
     const auto mapped     = owner ? program.mapped_pages(lane) : pages_for_tokens(current.frontier);
+    exact.pages           = mapped;
     exact.page_bytes      = program.page_image_bytes(mapped);
     exact.image_bytes     = image_bytes();
     exact.live_tail_bytes = owner && tracks_counts(entry.execution.sampling) ? kCountBytes : 0;
@@ -1353,15 +1358,13 @@ std::uint64_t EngineProgram::Impl::capture(std::uint32_t lane, bool system, bool
         !program.continuation_ready(lane))
         return 0;
     const auto [current, exact, cut] = capture_image(lane, system, full, owner);
-    const auto mapped = owner ? program.mapped_pages(lane) : pages_for_tokens(current.frontier);
     device.order_copy_after_compute();
-    const auto enqueue = [&](auto pages, auto images, auto live_tail) {
-        program.pack_pages(lane, mapped, pages, device.copy_stream);
+    const auto enqueue = [&](const tier::ExactRamTarget& to) {
+        program.pack_pages(lane, to.pages, device.copy_stream);
         const std::array headers{current, entry.rewrite, entry.rollback};
         for (std::size_t i = 0; i < headers.size(); ++i) {
             if (!exact.images[i].frontier) continue;
-            auto image =
-                images.subspan(exact.image_count(i) * exact.image_bytes, exact.image_bytes);
+            const auto image = to.images[i];
             std::memset(image.data(), 0, ContinuationHeader::kStorageBytes);
             std::memcpy(image.data(), &headers[i], sizeof(ContinuationHeader));
             const auto payload = image.subspan(ContinuationHeader::kStorageBytes);
@@ -1370,8 +1373,8 @@ std::uint64_t EngineProgram::Impl::capture(std::uint32_t lane, bool system, bool
             else
                 program.read_checkpoint(lane, i == 2 ? 1 : 0, payload, device.copy_stream);
         }
-        if (!live_tail.empty()) {
-            HIP_CHECK(hipMemcpyAsync(live_tail.data(), counts(lane).data, live_tail.size(),
+        if (!to.live_tail.empty()) {
+            HIP_CHECK(hipMemcpyAsync(to.live_tail.data(), counts(lane).data, to.live_tail.size(),
                                      hipMemcpyDeviceToHost, device.copy_stream));
         }
     };
