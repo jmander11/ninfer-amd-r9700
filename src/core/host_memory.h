@@ -12,7 +12,7 @@ namespace ninfer {
 
 // Host memory a startup check leaves available after the regions it admits, so that pinned or
 // prefaulted allocations do not drive the host into swap or the OOM killer.
-inline constexpr std::uint64_t kHostMemoryHeadroomBytes = std::uint64_t{4} << 30;
+inline constexpr std::uint64_t kHostMemoryHeadroomBytes = std::uint64_t{2} << 30;
 
 struct HostMemoryBudget {
     // MemAvailable from /proc/meminfo (host-wide, also inside a container).
