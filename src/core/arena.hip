@@ -332,18 +332,30 @@ HostPinnedArena& HostPinnedArena::operator=(HostPinnedArena&& other) noexcept {
     return *this;
 }
 
-void* HostPinnedArena::try_alloc(std::size_t bytes, std::size_t align) {
+void* HostPinnedArena::try_alloc(std::size_t bytes, std::size_t align, bool smallest_span) {
     if (!is_power_of_two(align)) {
         throw std::invalid_argument("pinned arena alignment must be a nonzero power of two");
     }
     if (bytes == 0) { throw std::invalid_argument("pinned arena allocation must be nonzero"); }
-    for (std::size_t index = 0; index < free_.size(); ++index) {
-        const Span span              = free_[index];
+    const auto lead_of = [&](const Span& span) {
         const std::uintptr_t address = reinterpret_cast<std::uintptr_t>(base_) + span.offset;
         const std::uintptr_t aligned =
             (address + align - 1U) & ~static_cast<std::uintptr_t>(align - 1U);
-        const std::size_t lead = static_cast<std::size_t>(aligned - address);
-        if (lead > span.bytes || bytes > span.bytes - lead) { continue; }
+        return static_cast<std::size_t>(aligned - address);
+    };
+    const auto fits = [&](const Span& span) {
+        const std::size_t lead = lead_of(span);
+        return lead <= span.bytes && bytes <= span.bytes - lead;
+    };
+    std::size_t index = free_.size();
+    for (std::size_t i = 0; i < free_.size(); ++i) {
+        if (!fits(free_[i])) { continue; }
+        if (index == free_.size() || free_[i].bytes < free_[index].bytes) { index = i; }
+        if (!smallest_span) { break; }
+    }
+    if (index != free_.size()) {
+        const Span span          = free_[index];
+        const std::size_t lead   = lead_of(span);
         const std::size_t offset = span.offset + lead;
         const std::size_t tail   = span.bytes - lead - bytes;
         // N live blocks separate at most N+1 free spans. Prepare all metadata

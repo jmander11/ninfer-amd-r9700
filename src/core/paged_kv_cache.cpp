@@ -708,19 +708,23 @@ void pack_paged_kv_allocation_to_host(const PagedKVAllocation& allocation, const
     pack_paged_kv_allocation_to_host(allocation, pool, dst, allocation.mapped_page_count(), stream);
 }
 
-void pack_paged_kv_allocation_to_host(const PagedKVAllocation& allocation, const PagedKVPool& pool,
-                                      void* dst, std::uint32_t page_count, hipStream_t stream) {
+namespace {
+
+void pack_page_range(const PagedKVAllocation& allocation, const PagedKVPool& pool, void* dst,
+                     std::uint32_t first_page, std::uint32_t page_count, hipStream_t stream) {
     if (!allocation.valid() || !allocation.belongs_to(pool)) {
         throw std::invalid_argument("Paged KV pack requires an allocation from the named pool");
     }
-    if (page_count > allocation.mapped_page_count()) {
+    if (first_page > allocation.mapped_page_count() ||
+        page_count > allocation.mapped_page_count() - first_page) {
         throw std::invalid_argument("Paged KV pack extent exceeds mapped pages");
     }
     if (dst == nullptr && page_count != 0) {
         throw std::invalid_argument("Paged KV pack destination is null");
     }
-    const std::span<const std::int32_t> pages = allocation.page_ids().first(page_count);
-    auto* out                                 = static_cast<unsigned char*>(dst);
+    const std::span<const std::int32_t> pages =
+        allocation.page_ids().subspan(first_page, page_count);
+    auto* out = static_cast<unsigned char*>(dst);
     for (std::size_t plane_index = 0; plane_index < pool.plane_count(); ++plane_index) {
         const Tensor& plane           = pool.plane(plane_index);
         const PagedKVPlaneOrder order = pool.plane_order(plane_index);
@@ -735,22 +739,23 @@ void pack_paged_kv_allocation_to_host(const PagedKVAllocation& allocation, const
     }
 }
 
-void unpack_paged_kv_allocation_from_host(PagedKVAllocation& allocation, const PagedKVPool& pool,
-                                          const void* src, std::uint32_t src_page_count,
-                                          std::uint32_t dst_extent, hipStream_t stream) {
+void unpack_page_range(PagedKVAllocation& allocation, const PagedKVPool& pool, const void* src,
+                       std::uint32_t first_page, std::uint32_t src_page_count,
+                       std::uint32_t dst_extent, hipStream_t stream) {
     if (!allocation.valid() || !allocation.belongs_to(pool)) {
         throw std::invalid_argument("Paged KV unpack requires an allocation from the named pool");
     }
     if (dst_extent > src_page_count) {
         throw std::logic_error("Paged KV unpack extent exceeds the captured image");
     }
-    if (dst_extent > allocation.mapped_page_count()) {
+    if (first_page > allocation.mapped_page_count() ||
+        dst_extent > allocation.mapped_page_count() - first_page) {
         throw std::logic_error("Paged KV unpack extent exceeds mapped destination pages");
     }
     if (src == nullptr && dst_extent != 0) {
         throw std::invalid_argument("Paged KV unpack source is null");
     }
-    const std::span<const std::int32_t> pages = allocation.page_ids();
+    const std::span<const std::int32_t> pages = allocation.page_ids().subspan(first_page);
     const auto* in                            = static_cast<const unsigned char*>(src);
     for (std::size_t plane_index = 0; plane_index < pool.plane_count(); ++plane_index) {
         const Tensor& plane           = pool.plane(plane_index);
@@ -763,6 +768,40 @@ void unpack_paged_kv_allocation_from_host(PagedKVAllocation& allocation, const P
             unpack_head_major_pages(plane, bpp, in, pages.first(dst_extent), stream);
         }
         in += static_cast<std::size_t>(src_page_count) * bpp;
+    }
+}
+
+} // namespace
+
+void pack_paged_kv_allocation_to_host(const PagedKVAllocation& allocation, const PagedKVPool& pool,
+                                      void* dst, std::uint32_t page_count, hipStream_t stream) {
+    pack_page_range(allocation, pool, dst, 0, page_count, stream);
+}
+
+void pack_paged_kv_allocation_to_host(const PagedKVAllocation& allocation, const PagedKVPool& pool,
+                                      const PagedKVHostGroups& dst, hipStream_t stream) {
+    if (!dst.valid()) { throw std::invalid_argument("Paged KV host groups are inconsistent"); }
+    for (std::size_t i = 0; i < dst.groups.size(); ++i) {
+        pack_page_range(allocation, pool, dst.groups[i], dst.first(i), dst.count(i), stream);
+    }
+}
+
+void unpack_paged_kv_allocation_from_host(PagedKVAllocation& allocation, const PagedKVPool& pool,
+                                          const void* src, std::uint32_t src_page_count,
+                                          std::uint32_t dst_extent, hipStream_t stream) {
+    unpack_page_range(allocation, pool, src, 0, src_page_count, dst_extent, stream);
+}
+
+void unpack_paged_kv_allocation_from_host(PagedKVAllocation& allocation, const PagedKVPool& pool,
+                                          const PagedKVHostGroups& src, std::uint32_t dst_extent,
+                                          hipStream_t stream) {
+    if (!src.valid()) { throw std::invalid_argument("Paged KV host groups are inconsistent"); }
+    if (dst_extent > src.pages) {
+        throw std::logic_error("Paged KV unpack extent exceeds the captured image");
+    }
+    for (std::size_t i = 0; i < src.groups.size() && src.first(i) < dst_extent; ++i) {
+        unpack_page_range(allocation, pool, src.groups[i], src.first(i), src.count(i),
+                          std::min(src.count(i), dst_extent - src.first(i)), stream);
     }
 }
 

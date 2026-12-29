@@ -131,7 +131,9 @@ public:
     HostPinnedArena& operator=(const HostPinnedArena&) = delete;
     HostPinnedArena(HostPinnedArena&& other) noexcept;
     HostPinnedArena& operator=(HostPinnedArena&& other) noexcept;
-    [[nodiscard]] void* try_alloc(std::size_t bytes, std::size_t align = 256);
+    // First fit, or the smallest span that fits: small blocks then leave large spans whole.
+    [[nodiscard]] void* try_alloc(std::size_t bytes, std::size_t align = 256,
+                                  bool smallest_span = false);
     void free(void* block);
     void shrink(void* block, std::size_t bytes);
     [[nodiscard]] bool try_grow(void* block, std::size_t bytes);
