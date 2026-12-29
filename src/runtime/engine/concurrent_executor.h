@@ -3286,7 +3286,12 @@ private:
         auto consider_host = [&](std::uint32_t reuse, std::uint64_t ram_id, std::uint64_t disk_id,
                                  std::optional<std::uint32_t> lane, bool evict) {
             if (!lane || reuse == 0) { return; }
-            if (selected && reuse <= selected_reuse) { return; }
+            // A shared prefix that RAM also holds goes to an empty lane: taking the resident lane
+            // would push its longer conversation out of VRAM.
+            const bool spares_resident = kExactContinuation && ram_id != 0 && !evict && selected &&
+                                         reuse == selected_reuse && selected_dirty &&
+                                         !instance_.program->has_retained_lane(*lane);
+            if (selected && reuse <= selected_reuse && !spares_resident) { return; }
             selected       = LaneChoice{.lane           = *lane,
                                         .evict_retained = evict,
                                         .ram_entry_id   = ram_id,
