@@ -23,12 +23,13 @@ inline constexpr auto kQsaDefaultSelectBudget = ops::QsaSelectBudget::Blocks512;
 struct QsaCacheLayout {
     Fp8KInt4VPagedKVSpec core;
     PagedKVPoolLayout storage;
+    LayoutRegion open_blocks; // ops::qsa_open_block_bytes(layers, table_rows)
     std::uint32_t max_context;
 };
 
 [[nodiscard]] QsaCacheLayout plan_qsa_cache(LayoutBuilder& builder, KvCacheFormat codec,
                                             std::uint32_t max_context, std::uint32_t physical_pages,
-                                            int table_rows);
+                                            int table_rows, int layers = kQsaLayers);
 
 class QsaCache;
 class QsaAppendBatch;
@@ -67,7 +68,12 @@ public:
     // Resize the claim, returning any now-unfunded trailing pages. Growth funds pages but does
     // not materialize them. Like trim, shrink cannot intersect the committed prefix.
     void resize_entitlement(std::uint32_t pages);
+    // The raw keys of the retained prefix's unsealed block must still be in the ring.
     void truncate(std::uint32_t retained);
+
+    // Ring entries of the unsealed block at `frontier` (frontier % 4 slots of every layer,
+    // contiguous) in this lane's bound row. Continuation transport, not a committed read.
+    [[nodiscard]] DeviceSpan open_block(std::uint32_t frontier) const;
 
     // Raw mapped-page transport, not a committed read. Bytes beyond frontier() are provisional.
     // A pinned destination and this lane must live through the ordered copy's completion.
@@ -81,11 +87,18 @@ private:
     friend class Program;
     void require_settled() const;
     // The caller has installed every corresponding state component on the ordered stream.
+    // That includes the frontier's open block in this lane's ring row.
     void install_frontier(std::uint32_t frontier);
+    [[nodiscard]] bool open_block_kept(std::uint32_t frontier) const noexcept;
+    // A round may write up to the verify width from the frontier, on any layer.
+    void open_round() noexcept;
+    void resolve_round(std::uint32_t count, std::uint32_t accept) noexcept;
 
     const QsaCache* cache_;
     PagedKVAllocation allocation_;
-    std::uint32_t frontier_   = 0;
+    std::uint32_t frontier_ = 0;
+    // Every slot in [ring_floor_, frontier_) still has its raw key and positions in the ring.
+    std::uint32_t ring_floor_ = 0;
     std::uint64_t generation_ = 0;
     bool healthy_             = true;
     bool busy_                = false;
@@ -155,11 +168,22 @@ public:
 
     [[nodiscard]] QsaLayerRead published_read(const QsaLane& lane, int layer) const;
 
+    [[nodiscard]] int layer_count() const noexcept { return static_cast<int>(layers_.size()); }
+
+    // For provisional single-layer writes past the frontier of an open round's lanes (the MTP
+    // draft chain). The verifying round rewrites every slot it can publish.
+    [[nodiscard]] const ops::QsaPagedLayer& provisional_layer(int layer) const {
+        return layers_.at(static_cast<std::size_t>(layer));
+    }
+
+    [[nodiscard]] const PagedKVPool& pool() const noexcept { return pool_; }
+
 private:
     friend class Program;
     friend class QsaLane;
     friend class QsaAppendBatch;
     PagedKVPool pool_;
+    DeviceSpan open_blocks_; // fixed for the life of the pool, indexed by table row
     std::vector<ops::QsaPagedLayer> layers_;
     std::uint32_t max_context_;
     hipStream_t stream_;
@@ -182,8 +206,8 @@ struct QsaAppendWorkspace {
     Tensor represented_k;
 };
 
-// Fixed-B, fixed-W append round. Opens one provisional append per lane, covering all ten
-// layers; the prepared row controls are populated only from checked allocation owners.
+// Fixed-B, fixed-W append round. Opens one provisional append per lane, covering all of the
+// pool's layers; the prepared row controls are populated only from checked allocation owners.
 // Open the round before writing slots and positions so their addresses are validated first.
 class QsaAppendBatch {
 public:
@@ -199,7 +223,8 @@ public:
     void select_layer(int layer, const Tensor& index_q, const Tensor& q_norm,
                       int max_visible_tokens, const Tensor& selected_ids,
                       const Tensor& selected_count, DeviceSpan scratch,
-                      ops::QsaSelectBudget budget = kQsaDefaultSelectBudget);
+                      ops::QsaSelectBudget budget = kQsaDefaultSelectBudget,
+                      ops::QsaBlockScore score    = ops::QsaBlockScore::Fp32);
     // Queue lane controls before the PLE dependency is ready. This does not start writes.
     void stage_graph_ingress();
     // Submit the exact executable and workspace verified at capture. No separate replay mark.
@@ -217,7 +242,8 @@ public:
 
 private:
     friend class QsaAppendGraph;
-    static constexpr unsigned kAllLayers = (1U << kQsaLayers) - 1U;
+
+    [[nodiscard]] unsigned all_layers() const noexcept { return (1U << cache_.layer_count()) - 1U; }
 
     struct Member {
         QsaLane* lane         = nullptr;

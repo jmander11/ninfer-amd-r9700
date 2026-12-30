@@ -128,6 +128,8 @@ int main(int argc, char** argv) {
                      << " mapped-host-experts=" << format_bytes(memory.mapped_host_expert_bytes);
         }
         ninfer::serve::write_console_log(ninfer::serve::ConsoleLogLevel::Info, capacity.str());
+        for (const auto& line : memory.runtime_memory_report)
+            ninfer::serve::write_console_log(ninfer::serve::ConsoleLogLevel::Info, line);
         if (target == ninfer::targets::TargetKind::Qwen3_8_27B) {
             const std::uint32_t forward = service.options().mixed_forward.value_or(0);
             ninfer::serve::write_console_log(

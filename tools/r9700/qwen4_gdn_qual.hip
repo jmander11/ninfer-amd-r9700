@@ -27,18 +27,21 @@
 namespace {
 using namespace ninfer;
 namespace op = ninfer::ops;
-using Bf = hip_bfloat16;
+using Bf     = hip_bfloat16;
 
 constexpr int D = 128, Hq = 16, Hv = 32, Q = Hq * D, V = Hv * D, C = 2 * Q + V;
 constexpr int Layers = 30, S = Hv * D * D;
-const float scale = 1.0F / std::sqrt(float(D));
+const float scale   = 1.0F / std::sqrt(float(D));
 constexpr float eps = 1.0e-6F;
 
 struct Stream {
     hipStream_t s = nullptr;
+
     Stream() { HIP_CHECK(hipStreamCreateWithFlags(&s, hipStreamNonBlocking)); }
+
     ~Stream() { (void)hipStreamDestroy(s); }
-    Stream(const Stream&) = delete;
+
+    Stream(const Stream&)            = delete;
     Stream& operator=(const Stream&) = delete;
 };
 
@@ -67,17 +70,18 @@ void poison(Tensor dst, hipStream_t stream) {
 
 void require_poison(const auto& buffer, const char* label) {
     if (!std::ranges::all_of(std::as_bytes(std::span(buffer)),
-                            [](std::byte b) { return b == std::byte{0xff}; })) {
+                             [](std::byte b) { return b == std::byte{0xff}; })) {
         throw std::runtime_error(label);
     }
 }
 
 struct Graph {
-    hipGraph_t graph = nullptr;
-    hipGraphExec_t exec = nullptr;
-    Graph() = default;
-    Graph(const Graph&) = delete;
+    hipGraph_t graph               = nullptr;
+    hipGraphExec_t exec            = nullptr;
+    Graph()                        = default;
+    Graph(const Graph&)            = delete;
     Graph& operator=(const Graph&) = delete;
+
     ~Graph() {
         if (exec != nullptr) (void)hipGraphExecDestroy(exec);
         if (graph != nullptr) (void)hipGraphDestroy(graph);
@@ -135,7 +139,7 @@ struct Inputs {
             for (int d = 0; d < D; ++d) {
                 for (int base : {Q - D, 2 * Q - D}) {
                     auto& w = taps[tap * C + base + d];
-                    w = Bf(float(w) * 0.0003F);
+                    w       = Bf(float(w) * 0.0003F);
                 }
             }
         }
@@ -156,6 +160,7 @@ struct Inputs {
 struct Mixer {
     Tensor x, taps, q, k, v, g, beta, out;
     int width, batch;
+
     Mixer(DeviceArena& arena, const Inputs& in, int w, int b, hipStream_t st)
         : x(arena.alloc(DType::BF16, {C, w, b})), taps(arena.alloc(DType::BF16, {C, 4})),
           q(arena.alloc(DType::BF16, {Q, w, b})), k(arena.alloc(DType::BF16, {Q, w, b})),
@@ -164,9 +169,9 @@ struct Mixer {
           width(w), batch(b) {
         upload(x, in.x, st);
         upload(taps, in.taps, st);
-        auto ab = arena.alloc(DType::FP32, {2 * Hv, w * b});
+        auto ab    = arena.alloc(DType::FP32, {2 * Hv, w * b});
         auto a_log = arena.alloc(DType::FP32, {Hv});
-        auto dt = arena.alloc(DType::FP32, {Hv});
+        auto dt    = arena.alloc(DType::FP32, {Hv});
         upload(ab, in.ab, st);
         upload(a_log, in.a_log, st);
         upload(dt, in.dt, st);
@@ -175,11 +180,11 @@ struct Mixer {
             std::vector<double> decay(Hv * w * b), update(Hv * w * b);
             for (int t = 0; t < w * b; ++t) {
                 for (int h = 0; h < Hv; ++h) {
-                    const float ar = in.ab[t * 2 * Hv + h];
-                    const float br = in.ab[t * 2 * Hv + Hv + h];
-                    const double a = double(packed ? ar : float(Bf(ar))) + in.dt[h];
-                    const double z = packed ? br : float(Bf(br));
-                    decay[t * Hv + h] = -std::exp(double(in.a_log[h])) * std::log1p(std::exp(a));
+                    const float ar     = in.ab[t * 2 * Hv + h];
+                    const float br     = in.ab[t * 2 * Hv + Hv + h];
+                    const double a     = double(packed ? ar : float(Bf(ar))) + in.dt[h];
+                    const double z     = packed ? br : float(Bf(br));
+                    decay[t * Hv + h]  = -std::exp(double(in.a_log[h])) * std::log1p(std::exp(a));
                     update[t * Hv + h] = 1.0 / (1.0 + std::exp(-z));
                 }
             }
@@ -205,7 +210,9 @@ struct Mixer {
     }
 
     Tensor query() const { return q.view({D, Hq, width, batch}); }
+
     Tensor key() const { return k.view({D, Hq, width, batch}); }
+
     Tensor value() const { return v.view({D, Hv, width, batch}); }
 };
 
@@ -219,8 +226,8 @@ struct Oracle {
           width(w) {}
 
     Oracle(const Inputs& in, const Mixer& m, std::span<const int> valid, hipStream_t st)
-        : q(read<Bf>(m.q, st)), k(read<Bf>(m.k, st)), v(read<Bf>(m.v, st)),
-          g(read<float>(m.g, st)), beta(read<float>(m.beta, st)), width(m.width) {
+        : q(read<Bf>(m.q, st)), k(read<Bf>(m.k, st)), v(read<Bf>(m.v, st)), g(read<float>(m.g, st)),
+          beta(read<float>(m.beta, st)), width(m.width) {
         std::vector<double> want_q(q.size()), want_k(k.size()), want_v(v.size());
         for (int row = 0; row < m.batch; ++row) {
             for (int t = 0; t < width; ++t) {
@@ -234,9 +241,12 @@ struct Oracle {
                         }
                     }
                     const double y = sum / (1.0 + std::exp(-sum));
-                    if (c < Q) want_q[col * Q + c] = y;
-                    else if (c < 2 * Q) want_k[col * Q + c - Q] = y;
-                    else want_v[col * V + c - 2 * Q] = y;
+                    if (c < Q)
+                        want_q[col * Q + c] = y;
+                    else if (c < 2 * Q)
+                        want_k[col * Q + c - Q] = y;
+                    else
+                        want_v[col * V + c - 2 * Q] = y;
                 }
             }
         }
@@ -249,8 +259,8 @@ struct Oracle {
     void advance(std::span<double> state, std::span<double> out, int col) const {
         for (int h = 0; h < Hv; ++h) {
             const int head = h / 2;
-            const Bf* qr = q.data() + col * Q + head * D;
-            const Bf* kr = k.data() + col * Q + head * D;
+            const Bf* qr   = q.data() + col * Q + head * D;
+            const Bf* kr   = k.data() + col * Q + head * D;
             std::array<double, D> qn{}, kn{};
             double qq = 0.0, kk = 0.0;
             for (int d = 0; d < D; ++d) {
@@ -265,13 +275,14 @@ struct Oracle {
             }
             const double alpha = std::exp(double(g[col * Hv + h]));
             for (int j = 0; j < D; ++j) {
-                double* s = state.data() + (h * D + j) * D;
+                double* s         = state.data() + (h * D + j) * D;
                 double prediction = 0.0, dot = 0.0;
                 for (int d = 0; d < D; ++d) {
                     s[d] *= alpha;
                     prediction += s[d] * kn[d];
                 }
-                const double delta = beta[col * Hv + h] * (float(v[col * V + h * D + j]) - prediction);
+                const double delta =
+                    beta[col * Hv + h] * (float(v[col * V + h * D + j]) - prediction);
                 for (int d = 0; d < D; ++d) {
                     s[d] += delta * kn[d];
                     dot += s[d] * qn[d];
@@ -295,7 +306,7 @@ void norm(const Mixer& m, const Inputs& in, DeviceArena& arena, hipStream_t st) 
         for (int d = 0; d < D; ++d) square += double(float(x[row * D + d])) * float(x[row * D + d]);
         const double inv = 1.0 / std::sqrt(square / D + 1e-6);
         for (int d = 0; d < D; ++d) {
-            const int i = row * D + d;
+            const int i          = row * D + d;
             const double z_value = float(in.z[i]);
             want[i] = float(x[i]) * inv * float(in.gamma[d]) / (1.0 + std::exp(-z_value));
         }
@@ -309,7 +320,7 @@ void prefill(hipStream_t st) {
     DeviceArena arena(12U << 20);
     Mixer m(arena, in, width, 1, st);
     auto history = arena.alloc(DType::BF16, {C, 3});
-    auto state = arena.alloc(DType::FP32, {D, D, Hv});
+    auto state   = arena.alloc(DType::FP32, {D, D, Hv});
     WorkspaceArena work(op::gated_delta_net_workspace_capacity_bytes(width, true, Hv));
 
     const auto run = [&](std::span<const int> splits, double state_tol) {
@@ -357,12 +368,12 @@ void query_overflow(hipStream_t st) {
             }
         }
         DeviceArena arena(8U << 20);
-        auto q = arena.alloc(DType::BF16, {D, Hq, width});
-        auto k = arena.alloc(DType::BF16, {D, Hq, width});
-        auto v = arena.alloc(DType::BF16, {D, Hv, width});
-        auto g = arena.alloc(DType::FP32, {Hv, width});
-        auto beta = arena.alloc(DType::FP32, {Hv, width});
-        auto out = arena.alloc(DType::BF16, {D, Hv, width});
+        auto q     = arena.alloc(DType::BF16, {D, Hq, width});
+        auto k     = arena.alloc(DType::BF16, {D, Hq, width});
+        auto v     = arena.alloc(DType::BF16, {D, Hv, width});
+        auto g     = arena.alloc(DType::FP32, {Hv, width});
+        auto beta  = arena.alloc(DType::FP32, {Hv, width});
+        auto out   = arena.alloc(DType::BF16, {D, Hv, width});
         auto state = arena.alloc(DType::FP32, {D, D, Hv});
         WorkspaceArena work(op::gated_delta_net_workspace_capacity_bytes(65, true, Hv));
         upload(q, ref.q, st);
@@ -386,15 +397,16 @@ void verify(int batch, int width, bool all_layers, hipStream_t st) {
     const Inputs in(width, batch);
     constexpr int layer = Layers - 1;
     LayoutBuilder layout;
-    const auto bank_layout = plan_gdn_replay_records(layout, {Layers, batch, width, C, Hq, Hv, D, D});
-    const auto pool_layout = plan_linear_attention_state_pool(
-        layout, {all_layers ? Layers : 1U, C, 3, Hv, D, D, batch});
+    const auto bank_layout =
+        plan_gdn_replay_records(layout, {Layers, batch, width, C, Hq, Hv, D, D});
+    const auto pool_layout =
+        plan_linear_attention_state_pool(layout, {all_layers ? Layers : 1U, C, 3, Hv, D, D, batch});
     const bool snapshots = width == 1 || (width == 8 && batch == 3);
     DeviceArena arena(layout.finish() + (snapshots ? 64U << 20 : 16U << 20));
     const auto storage = arena.alloc_bytes(layout.finish());
     LinearAttentionStatePool pool(storage, pool_layout);
     const GdnReplayRecords bank(storage, bank_layout);
-    auto& conv = pool.conv.back();
+    auto& conv  = pool.conv.back();
     auto& state = pool.recurrent.back();
     upload(conv, in.history, st);
     upload(state, in.initial, st);
@@ -403,10 +415,10 @@ void verify(int batch, int width, bool all_layers, hipStream_t st) {
     std::vector<op::GdnReplayFoldRow> rows(batch);
     op::GdnDeferredFoldRows descriptors{};
     for (int b = 0; b < batch; ++b) {
-        slots[b] = batch - 1 - b;
-        valid[b] = (b % 3 == 2) ? std::max(1, width - 1) : width;
-        accepted[b] = std::min(b == 0 ? width : (b - 1) % (width + 1), valid[b]);
-        rows[b] = {.linear_state_slot = slots[b], .commit_columns = accepted[b]};
+        slots[b]           = batch - 1 - b;
+        valid[b]           = (b % 3 == 2) ? std::max(1, width - 1) : width;
+        accepted[b]        = std::min(b == 0 ? width : (b - 1) % (width + 1), valid[b]);
+        rows[b]            = {.linear_state_slot = slots[b], .commit_columns = accepted[b]};
         descriptors.row[b] = {slots[b], accepted[b], b, width};
     }
     // Input histories are indexed by state slot, while projection/control columns use packed rows.
@@ -415,7 +427,7 @@ void verify(int batch, int width, bool all_layers, hipStream_t st) {
         std::copy_n(in.history.begin() + slots[b] * 3 * C, 3 * C,
                     logical.history.begin() + b * 3 * C);
     auto sel = arena.alloc(DType::I32, {batch}), lens = arena.alloc(DType::I32, {batch});
-    auto meta = arena.alloc(DType::I32, {4, static_cast<int>(kMaximumConcurrency)});
+    auto meta   = arena.alloc(DType::I32, {4, static_cast<int>(kMaximumConcurrency)});
     auto status = arena.alloc(DType::I32, {batch});
     HIP_CHECK(hipMemsetAsync(status.data, 0, status.bytes(), st));
     upload(sel, slots, st);
@@ -427,13 +439,14 @@ void verify(int batch, int width, bool all_layers, hipStream_t st) {
     }
     for (auto t : {m.q, m.k, m.v, m.out}) poison(t, st);
     op::causal_conv1d_silu_split_record(m.x, m.taps, conv, lens, sel, rec.conv, m.q, m.k, m.v, st);
-    op::gated_delta_net_replay_record(m.query(), m.key(), m.value(), m.g, m.beta, scale, state, lens,
-                                     sel, rec.key, rec.value, rec.gate, m.out, st);
+    op::gated_delta_net_replay_record(m.query(), m.key(), m.value(), m.g, m.beta, scale, state,
+                                      lens, sel, rec.key, rec.value, rec.gate, m.out, st);
     const Oracle ref(logical, m, valid, st);
     exact(in.history, read<Bf>(conv, st), "verify left conv unchanged");
     exact(in.initial, read<float>(state, st), "verify left FP32 state unchanged");
-    const auto rc = read<Bf>(rec.conv, st), rk = read<Bf>(rec.key, st), rv = read<Bf>(rec.value, st);
-    const auto rg = read<float>(rec.gate, st);
+    const auto rc = read<Bf>(rec.conv, st), rk = read<Bf>(rec.key, st),
+               rv   = read<Bf>(rec.value, st);
+    const auto rg   = read<float>(rec.gate, st);
     const auto core = read<Bf>(m.out, st);
     std::vector<double> committed(in.initial.begin(), in.initial.end()), expected_out(core.size());
     std::vector<double> working(S);
@@ -441,11 +454,12 @@ void verify(int batch, int width, bool all_layers, hipStream_t st) {
         auto boundary = std::span(committed).subspan(slots[b] * S, S);
         std::copy(boundary.begin(), boundary.end(), working.begin());
         for (int t = 0; t < width; ++t) {
-            const int col = b * width + t;
+            const int col    = b * width + t;
             const auto* gate = rg.data() + col * 2 * Hv;
             if (t < valid[b]) {
                 ref.advance(working, std::span(expected_out).subspan(col * V, V), col);
-                if (t + 1 == accepted[b]) std::copy(working.begin(), working.end(), boundary.begin());
+                if (t + 1 == accepted[b])
+                    std::copy(working.begin(), working.end(), boundary.begin());
                 exact(std::span(in.x).subspan(col * C, C), std::span(rc).subspan(col * C, C),
                       "raw conv record");
                 exact(std::span(ref.k).subspan(col * Q, Q), std::span(rk).subspan(col * Q, Q),
@@ -459,7 +473,8 @@ void verify(int batch, int width, bool all_layers, hipStream_t st) {
             } else {
                 const auto untouched = [](const auto& vals, int first, int n) {
                     const auto bytes = std::as_bytes(std::span(vals).subspan(first, n));
-                    return std::ranges::all_of(bytes, [](std::byte v) { return v == std::byte{0x55}; });
+                    return std::ranges::all_of(bytes,
+                                               [](std::byte v) { return v == std::byte{0x55}; });
                 };
                 if (!untouched(rc, col * C, C) || !untouched(rk, col * Q, Q) ||
                     !untouched(rv, col * V, V) || !untouched(rg, col * 2 * Hv, 2 * Hv)) {
@@ -472,17 +487,17 @@ void verify(int batch, int width, bool all_layers, hipStream_t st) {
     }
     near(expected_out, core, 0.002, 0.0002, "verify output");
 
-    const op::GdnLayerFold fold{&bank, state, conv, layer,
-                                static_cast<const op::GdnDeferredFoldRows*>(meta.data), batch,
-                                status};
+    const op::GdnLayerFold fold{
+        &bank, state, conv, layer, static_cast<const op::GdnDeferredFoldRows*>(meta.data),
+        batch, status};
     if (all_layers) {
         for (int i = 0; i < layer; ++i) {
             copy(pool.recurrent[i], state, st);
             copy(pool.conv[i], conv, st);
-            const auto dst = bank.layer(i, batch);
+            const auto dst  = bank.layer(i, batch);
             auto conv_words = rc, value_words = rv;
             for (int col = 0; col < width * batch; ++col) {
-                conv_words[col * C] = Bf(float(i + 1) / 32.0F);
+                conv_words[col * C]  = Bf(float(i + 1) / 32.0F);
                 value_words[col * V] = Bf(float(i + 1 + col % width) / 32.0F);
             }
             upload(dst.conv, conv_words, st);
@@ -492,7 +507,7 @@ void verify(int batch, int width, bool all_layers, hipStream_t st) {
         }
         op::gdn_replay_fold(bank, pool.all_layers_view(), rows, st);
         for (int i = 0; i < layer; ++i) {
-            const auto states = read<float>(pool.recurrent[i], st);
+            const auto states  = read<float>(pool.recurrent[i], st);
             const auto windows = read<Bf>(pool.conv[i], st);
             for (int b = 0; b < batch; ++b) {
                 auto want_conv = logical.window(b, width, accepted[b]);
@@ -517,7 +532,8 @@ void verify(int batch, int width, bool all_layers, hipStream_t st) {
                         want_state[d] *= std::exp(double(ref.g[col * Hv]));
                         dot += want_state[d] * key[d];
                     }
-                    const double delta = ref.beta[col * Hv] * (float(Bf(float(i + 1 + t) / 32.0F)) - dot);
+                    const double delta =
+                        ref.beta[col * Hv] * (float(Bf(float(i + 1 + t) / 32.0F)) - dot);
                     for (int d = 0; d < D; ++d) want_state[d] += delta * key[d];
                 }
                 near(want_state, std::span(states).subspan(slots[b] * S, D), 2e-6, 2e-7,
@@ -528,7 +544,7 @@ void verify(int batch, int width, bool all_layers, hipStream_t st) {
         op::gdn_replay_fold_layer(fold, st);
         exact(std::vector<int>(batch), read<int>(status, st), "standalone fold status");
     }
-    const auto folded = read<float>(state, st);
+    const auto folded    = read<float>(state, st);
     const auto histories = read<Bf>(conv, st);
     near(committed, folded, 2e-6, 2e-7, "accepted FP32 state");
     for (int b = 0; b < batch; ++b) {
@@ -543,8 +559,8 @@ void verify(int batch, int width, bool all_layers, hipStream_t st) {
         // Save distinct per-column state snapshots; keep source slots immutable.
         const int size = batch * (1 + width);
         auto conv_snap = arena.alloc(DType::BF16, {C, 3, size});
-        auto ssm_snap = arena.alloc(DType::FP32, {D, D, Hv, size});
-        auto bases = arena.alloc(DType::I32, {batch});
+        auto ssm_snap  = arena.alloc(DType::FP32, {D, D, Hv, size});
+        auto bases     = arena.alloc(DType::I32, {batch});
         std::vector<int> dst(batch);
         for (int b = 0; b < batch; ++b) dst[b] = batch + b * width;
         upload(bases, dst, st);
@@ -556,8 +572,8 @@ void verify(int batch, int width, bool all_layers, hipStream_t st) {
         upload(conv_snap.slice(2, 0, batch), in.history, st);
         upload(ssm_snap.slice(3, 0, batch), in.initial, st);
         poison_snapshot();
-        op::causal_conv1d_silu_split_snapshot(m.x, m.taps, conv_snap, lens, sel, bases,
-                                             m.q, m.k, m.v, st);
+        op::causal_conv1d_silu_split_snapshot(m.x, m.taps, conv_snap, lens, sel, bases, m.q, m.k,
+                                              m.v, st);
         op::gated_delta_net_snapshot(m.query(), m.key(), m.value(), m.g, m.beta, scale, true,
                                      ssm_snap, lens, sel, bases, m.out, st);
         near(expected_out, read<Bf>(m.out, st), 0.002, 0.0002, "snapshot output");
@@ -567,15 +583,15 @@ void verify(int batch, int width, bool all_layers, hipStream_t st) {
         for (int b = 0; b < batch; ++b) {
             std::copy_n(in.initial.begin() + slots[b] * S, S, working.begin());
             for (int t = 0; t < width; ++t) {
-                const int snap = dst[b] + t;
+                const int snap         = dst[b] + t;
                 const auto saved_state = read<float>(ssm_snap.slice(3, snap, 1), st);
-                const auto saved_conv = read<Bf>(conv_snap.slice(2, snap, 1), st);
+                const auto saved_conv  = read<Bf>(conv_snap.slice(2, snap, 1), st);
                 if (t < valid[b]) {
                     ref.advance(working, y, b * width + t);
                     near(working, saved_state, 2e-6, 2e-7, "snapshot prefix FP32 state");
                     exact(logical.window(b, width, t + 1), saved_conv, "snapshot prefix history");
-                    if (t == 0) std::copy(working.begin(), working.end(),
-                                          one_step.begin() + slots[b] * S);
+                    if (t == 0)
+                        std::copy(working.begin(), working.end(), one_step.begin() + slots[b] * S);
                 } else {
                     require_poison(saved_state, "invalid snapshot state overwritten");
                     require_poison(saved_conv, "invalid snapshot history overwritten");
@@ -584,8 +600,8 @@ void verify(int batch, int width, bool all_layers, hipStream_t st) {
         }
         if (width == 1) {
             poison_snapshot();
-            op::causal_conv1d_silu_split_snapshot(m.x, m.taps, conv_snap, {}, sel, sel,
-                                                 m.q, m.k, m.v, st);
+            op::causal_conv1d_silu_split_snapshot(m.x, m.taps, conv_snap, {}, sel, sel, m.q, m.k,
+                                                  m.v, st);
             op::gated_delta_net_snapshot(m.query(), m.key(), m.value(), m.g, m.beta, scale, true,
                                          ssm_snap, {}, sel, sel, m.out, st);
             near(expected_out, read<Bf>(m.out, st), 0.002, 0.0002, "in-place step output");
@@ -606,8 +622,8 @@ void verify(int batch, int width, bool all_layers, hipStream_t st) {
             // Distinguish an explicitly published invalid-row NaN from untouched output.
             for (auto t : {m.q, m.k, m.v, m.out})
                 HIP_CHECK(hipMemsetAsync(t.data, 0x55, t.bytes(), st));
-            op::causal_conv1d_silu_split_snapshot(m.x, m.taps, conv_snap, lens, sel, bases,
-                                                 m.q, m.k, m.v, st);
+            op::causal_conv1d_silu_split_snapshot(m.x, m.taps, conv_snap, lens, sel, bases, m.q,
+                                                  m.k, m.v, st);
             op::gated_delta_net_snapshot(m.query(), m.key(), m.value(), m.g, m.beta, scale, true,
                                          ssm_snap, lens, sel, bases, m.out, st);
             const auto nan = [](Bf v) { return std::isnan(float(v)); };
@@ -617,8 +633,10 @@ void verify(int batch, int width, bool all_layers, hipStream_t st) {
             }
             exact(in.initial, read<float>(ssm_snap.slice(3, 0, batch), st), "bad base state");
             exact(in.history, read<Bf>(conv_snap.slice(2, 0, batch), st), "bad base history");
-            require_poison(read<float>(ssm_snap.slice(3, batch, batch * width), st), "bad base state slots");
-            require_poison(read<Bf>(conv_snap.slice(2, batch, batch * width), st), "bad base conv slots");
+            require_poison(read<float>(ssm_snap.slice(3, batch, batch * width), st),
+                           "bad base state slots");
+            require_poison(read<Bf>(conv_snap.slice(2, batch, batch * width), st),
+                           "bad base conv slots");
         }
     }
 
@@ -632,31 +650,32 @@ void deferred_graph(int current_width, hipStream_t st) {
     DeviceArena arena(layout.finish() + (32U << 20));
     const GdnReplayRecords bank(arena.alloc_bytes(layout.finish()), plan);
     const auto packed_layer = [&](int width) {
-        auto packed = bank;
+        auto packed       = bank;
         packed.spec.width = width;
-        packed.conv = Tensor(bank.conv.data, DType::BF16, {C, width, Layers * batch});
-        packed.key = Tensor(bank.key.data, DType::BF16, {D, Hq, width, Layers * batch});
-        packed.value = Tensor(bank.value.data, DType::BF16, {D, Hv, width, Layers * batch});
-        packed.gate = Tensor(bank.gate.data, DType::FP32, {2, Hv, width, Layers * batch});
+        packed.conv       = Tensor(bank.conv.data, DType::BF16, {C, width, Layers * batch});
+        packed.key        = Tensor(bank.key.data, DType::BF16, {D, Hq, width, Layers * batch});
+        packed.value      = Tensor(bank.value.data, DType::BF16, {D, Hv, width, Layers * batch});
+        packed.gate       = Tensor(bank.gate.data, DType::FP32, {2, Hv, width, Layers * batch});
         return packed.layer(layer, batch);
     };
-    auto state = arena.alloc(DType::FP32, {D, D, Hv, batch});
-    auto conv = arena.alloc(DType::BF16, {C, 3, batch});
+    auto state          = arena.alloc(DType::FP32, {D, D, Hv, batch});
+    auto conv           = arena.alloc(DType::BF16, {C, 3, batch});
     auto previous_slots = arena.alloc(DType::I32, {batch});
-    auto slots = arena.alloc(DType::I32, {batch});
-    auto meta = arena.alloc(DType::I32, {4, static_cast<int>(kMaximumConcurrency)});
-    auto status = arena.alloc(DType::I32, {batch});
+    auto slots          = arena.alloc(DType::I32, {batch});
+    auto meta           = arena.alloc(DType::I32, {4, static_cast<int>(kMaximumConcurrency)});
+    auto status         = arena.alloc(DType::I32, {batch});
     constexpr std::array slot_by_source{2, 0, 1};
     constexpr std::array source_by_row{2, 0, 1};
     constexpr std::array current_slots{1, 2, 0};
     constexpr int invalid = std::numeric_limits<int>::max();
     upload(previous_slots, slot_by_source, st);
     upload(slots, current_slots, st);
-    const op::GdnLayerFold fold{&bank, state, conv, layer,
-                               static_cast<const op::GdnDeferredFoldRows*>(meta.data), batch, status};
-    op::GdnRecordFold stage{.key = arena.alloc(DType::BF16, {D, Hq, ceiling, batch}),
+    const op::GdnLayerFold fold{
+        &bank, state, conv, layer, static_cast<const op::GdnDeferredFoldRows*>(meta.data),
+        batch, status};
+    op::GdnRecordFold stage{.key   = arena.alloc(DType::BF16, {D, Hq, ceiling, batch}),
                             .value = arena.alloc(DType::BF16, {D, Hv, ceiling, batch}),
-                            .gate = arena.alloc(DType::FP32, {2, Hv, ceiling, batch}),
+                            .gate  = arena.alloc(DType::FP32, {2, Hv, ceiling, batch}),
                             .initial_state_slots = slots};
     Inputs next(current_width, batch);
     Mixer m(arena, next, current_width, batch, st);
@@ -665,10 +684,10 @@ void deferred_graph(int current_width, hipStream_t st) {
     HIP_CHECK(hipStreamBeginCapture(st, hipStreamCaptureModeGlobal));
     op::gdn_replay_prepare_layer(fold, stage, st);
     op::causal_conv1d_silu_split_record(m.x, m.taps, conv, {}, slots, current.conv, m.q, m.k, m.v,
-                                       st);
+                                        st);
     op::gated_delta_net_replay_record(m.query(), m.key(), m.value(), m.g, m.beta, scale, state, {},
-                                     slots, current.key, current.value, current.gate, m.out, st,
-                                     nullptr, nullptr, {}, &stage);
+                                      slots, current.key, current.value, current.gate, m.out, st,
+                                      nullptr, nullptr, {}, &stage);
     HIP_CHECK(hipStreamEndCapture(st, &graph.graph));
     HIP_CHECK(hipGraphInstantiate(&graph.exec, graph.graph, nullptr, nullptr, 0));
 
@@ -688,10 +707,10 @@ void deferred_graph(int current_width, hipStream_t st) {
         upload(state, old.initial, st);
         upload(conv, old.history, st);
         op::causal_conv1d_silu_split_record(writer.x, writer.taps, conv, {}, previous_slots,
-                                           previous.conv, writer.q, writer.k, writer.v, st);
-        op::gated_delta_net_replay_record(writer.query(), writer.key(), writer.value(), writer.g,
-                                         writer.beta, scale, state, {}, previous_slots, previous.key,
-                                         previous.value, previous.gate, writer.out, st);
+                                            previous.conv, writer.q, writer.k, writer.v, st);
+        op::gated_delta_net_replay_record(
+            writer.query(), writer.key(), writer.value(), writer.g, writer.beta, scale, state, {},
+            previous_slots, previous.key, previous.value, previous.gate, writer.out, st);
         Inputs logical = old;
         for (int r = 0; r < batch; ++r) {
             std::copy_n(old.history.begin() + slot_by_source[r] * 3 * C, 3 * C,
@@ -705,7 +724,7 @@ void deferred_graph(int current_width, hipStream_t st) {
         for (int b = 0; b < batch; ++b) {
             const int r = source_by_row[b], slot = current_slots[b];
             desc.row[b] = counts[b] == 0 ? op::GdnDeferredFoldRow{invalid, 0, invalid, invalid}
-                                        : op::GdnDeferredFoldRow{slot, counts[b], r, writer_width};
+                                         : op::GdnDeferredFoldRow{slot, counts[b], r, writer_width};
             for (int t = 0; t < counts[b]; ++t)
                 ref.advance(std::span(committed).subspan(slot * S, S), y, r * writer_width + t);
             const auto window = logical.window(r, writer_width, counts[b]);
@@ -717,7 +736,8 @@ void deferred_graph(int current_width, hipStream_t st) {
         const auto completed = read<float>(state, st);
         near(committed, completed, 2e-6, 2e-7, "captured deferred FP32 state");
         exact(std::span(old.initial).subspan(current_slots[1] * S, S),
-              std::span(completed).subspan(current_slots[1] * S, S), "deferred zero accept is exact");
+              std::span(completed).subspan(current_slots[1] * S, S),
+              "deferred zero accept is exact");
         exact(history, read<Bf>(conv, st), "captured deferred history");
         const Oracle after(next, m, std::array{current_width, current_width, current_width}, st);
         std::vector<double> expected(V * current_width * batch);
@@ -736,12 +756,12 @@ void deferred_graph(int current_width, hipStream_t st) {
                   << " reordered rows and zero accept OK\n";
     }
     const std::array bad{
-        op::GdnDeferredFoldRow{current_slots[0], 8, 2, 1},  // accept exceeds writer width
+        op::GdnDeferredFoldRow{current_slots[0], 8, 2, 1},     // accept exceeds writer width
         op::GdnDeferredFoldRow{current_slots[0], 1, batch, 1}, // out-of-range record row
-        op::GdnDeferredFoldRow{invalid, 1, 2, 1},            // out-of-range destination
-        op::GdnDeferredFoldRow{current_slots[1], 1, 2, 1},   // wrong in-range destination
-        op::GdnDeferredFoldRow{current_slots[0], 1, 2, 9},   // width exceeds backing capacity
-        op::GdnDeferredFoldRow{current_slots[0], -1, 2, 1},  // negative accept is not zero
+        op::GdnDeferredFoldRow{invalid, 1, 2, 1},              // out-of-range destination
+        op::GdnDeferredFoldRow{current_slots[1], 1, 2, 1},     // wrong in-range destination
+        op::GdnDeferredFoldRow{current_slots[0], 1, 2, 9},     // width exceeds backing capacity
+        op::GdnDeferredFoldRow{current_slots[0], -1, 2, 1},    // negative accept is not zero
     };
     const Inputs seed(current_width, batch);
     for (const auto& row : bad) {
@@ -758,7 +778,8 @@ void deferred_graph(int current_width, hipStream_t st) {
         require_poison(read<float>(stage.gate, st), "bad descriptor staged gate");
         require_poison(read<Bf>(m.out.slice(3, 0, 1), st), "bad deferred row ran record consumer");
     }
-    std::cout << "captured W" << current_width << " invalid descriptors reported before writes OK\n";
+    std::cout << "captured W" << current_width
+              << " invalid descriptors reported before writes OK\n";
 }
 } // namespace
 

@@ -133,8 +133,8 @@ bind_image(const Tensor& hidden, const Q4ActivationImageTarget* image) {
 void require_qwen4(const Tensor& hidden, const Tensor& base, const Tensor& dynamic,
                    const Tensor& output) {
     const auto matches = [](const Tensor& t, int a, int b, int c, int d) {
-        return t.dtype == DType::BF16 && t.data != nullptr && t.is_contiguous() &&
-               t.ne[0] == a && t.ne[1] == b && t.ne[2] == c && t.ne[3] == d;
+        return t.dtype == DType::BF16 && t.data != nullptr && t.is_contiguous() && t.ne[0] == a &&
+               t.ne[1] == b && t.ne[2] == c && t.ne[3] == d;
     };
     const int width = hidden.ne[1], batch = hidden.ne[2];
     if (width < 1 || width > 8 || batch < 1 || batch > 12 ||
@@ -157,10 +157,11 @@ void grouped_dynamic_conv_prepare(const Tensor& hidden, const Tensor& base, cons
                                   hipStream_t stream) {
     require_qwen4(hidden, base, dynamic, prepared);
     require_pairwise_disjoint({&hidden, &base, &prepared, &dynamic}, nullptr);
-    auto scope = workspace.scope();
+    auto scope      = workspace.scope();
     const int width = hidden.ne[1], columns = width * hidden.ne[2];
     Tensor projection = workspace.alloc(DType::BF16, {512, columns});
-    linear_packed_sequences(hidden.view({2048, columns}), weight, projection, workspace, stream, width);
+    linear_packed_sequences(hidden.view({2048, columns}), weight, projection, workspace, stream,
+                            width);
     detail::qwen4_conv_prepare_launch(hidden, base, projection, prepared, dynamic, stream);
 }
 
@@ -205,8 +206,8 @@ void grouped_dynamic_conv_finish(const Tensor& hidden, const Tensor& base_kernel
     if (hidden.ne[0] == 2048) {
         require_qwen4(hidden, base_kernel, finish_dynamic, residual);
         require_pairwise_disjoint({&hidden, &base_kernel, &finish_dynamic, &residual}, nullptr);
-        detail::qwen4_conv_finish_launch(hidden, base_kernel, finish_dynamic, residual, nullptr,
-                                         0, nullptr, stream);
+        detail::qwen4_conv_finish_launch(hidden, base_kernel, finish_dynamic, residual, nullptr, 0,
+                                         nullptr, stream);
         return;
     }
     require_hidden_layout(hidden, "hidden");

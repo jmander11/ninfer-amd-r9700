@@ -91,7 +91,8 @@ void grouped_dynamic_conv_finish_normalized(const Tensor& hidden, const Tensor& 
 // Qwen4 BF16 [2048,W,B], W=1..8, B=1..12. Same two-phase, group-16
 // convolution, with an NVFP4 [512,2048] projection computed in caller scratch.
 // Base [2048,2,2], finish_dynamic [128,2,W,B]. No Q4 activation image.
-[[nodiscard]] std::size_t grouped_dynamic_conv_prepare_workspace_capacity_bytes(int width, int batch);
+[[nodiscard]] std::size_t grouped_dynamic_conv_prepare_workspace_capacity_bytes(int width,
+                                                                                int batch);
 void grouped_dynamic_conv_prepare(const Tensor& hidden, const Tensor& base_kernel,
                                   const Weight& projection, Tensor& prepared,
                                   Tensor& finish_dynamic, WorkspaceArena& workspace,

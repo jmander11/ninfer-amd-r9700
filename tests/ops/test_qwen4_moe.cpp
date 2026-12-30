@@ -80,10 +80,11 @@ std::uint16_t bf16_rne(double x) {
 // Independent nearest-value search in the monotone decoded magnitude table.
 std::uint8_t fp8_rne(float x) {
     const double abs = std::abs(static_cast<double>(x));
-    const auto end = kFp8.begin() + 127;
-    const auto hi = std::lower_bound(kFp8.begin(), end, abs);
-    auto code = static_cast<unsigned>(hi - kFp8.begin());
-    if (hi == end) --code;
+    const auto end   = kFp8.begin() + 127;
+    const auto hi    = std::lower_bound(kFp8.begin(), end, abs);
+    auto code        = static_cast<unsigned>(hi - kFp8.begin());
+    if (hi == end)
+        --code;
     else if (code > 0) {
         const auto lo_dist = abs - hi[-1], hi_dist = *hi - abs;
         if (lo_dist < hi_dist || (lo_dist == hi_dist && (code & 1U))) --code;
@@ -97,7 +98,8 @@ float encode_row(std::array<double, KRow>& row, std::uint8_t* codes = nullptr) {
     for (double v : row) maximum = std::max(maximum, static_cast<float>(std::abs(v)));
     const float scale = maximum / 448.0F;
     for (std::size_t j = 0; j < KRow; ++j) {
-        const auto code = maximum == 0.0F ? std::uint8_t{0} : fp8_rne(static_cast<float>(row[j]) / scale);
+        const auto code =
+            maximum == 0.0F ? std::uint8_t{0} : fp8_rne(static_cast<float>(row[j]) / scale);
         if (codes != nullptr) codes[j] = code;
         row[j] = kFp8[code] * scale;
     }
@@ -106,9 +108,9 @@ float encode_row(std::array<double, KRow>& row, std::uint8_t* codes = nullptr) {
 
 void check_activation_codec(const DeviceContext& device) {
     constexpr int tokens = 9;
-    constexpr std::array ties{1.0625, 1.1875, -1.0625, 0x1.8p-9, 0x1p-10, -0x1p-10,
-                              0x1.4p-8, 0x1.ep-7, -0.0, -0x1p-12, 448.0, -448.0,
-                              240.0, 232.0, 248.0};
+    constexpr std::array ties{1.0625,   1.1875,   -1.0625,  0x1.8p-9, 0x1p-10,
+                              -0x1p-10, 0x1.4p-8, 0x1.ep-7, -0.0,     -0x1p-12,
+                              448.0,    -448.0,   240.0,    232.0,    248.0};
     Rng rng{0x123541dU};
     std::vector<std::uint16_t> input(tokens * H);
     std::vector<std::uint8_t> expected(tokens * H);
@@ -117,14 +119,14 @@ void check_activation_codec(const DeviceContext& device) {
         std::array<double, H> row{};
         for (int k = 0; k < H; ++k) {
             const double base = static_cast<double>(static_cast<int>(rng.next() % 4096) - 2048);
-            double value = std::ldexp(base, t - 15);
+            double value      = std::ldexp(base, t - 15);
             if (t == 0) value = k % 3 == 0 ? -0.0 : 0.0;
             if (t == 1) value = ties[k % ties.size()];
             if (t == 2) value = k == 7 ? 7.0 : std::ldexp(ties[k % 8], -6);
             if (t == 3) value = k == 159 ? 30000.0 : std::ldexp(base, -11);
             if (t == 4) value = std::ldexp(base, -138); // BF16 subnormals; subnormal FP32 scale.
             input[t * H + k] = bf16_rne(value);
-            row[k] = bf16(input[t * H + k]);
+            row[k]           = bf16(input[t * H + k]);
         }
         row_scales[t] = encode_row(row, expected.data() + t * H);
     }
@@ -147,8 +149,8 @@ void check_activation_codec(const DeviceContext& device) {
     const auto mismatch = std::mismatch(got.begin(), got.end(), expected.begin());
     if (mismatch.first != got.end()) {
         const auto at = mismatch.first - got.begin();
-        std::cerr << "A8 code at row " << at / H << " column " << at % H
-                  << ": got " << unsigned{*mismatch.first} << " want " << unsigned{*mismatch.second} << '\n';
+        std::cerr << "A8 code at row " << at / H << " column " << at % H << ": got "
+                  << unsigned{*mismatch.first} << " want " << unsigned{*mismatch.second} << '\n';
         throw std::runtime_error("MoE A8 codec: FP8 code bits differ");
     }
     std::cout << "MoE A8 codec: exact FP8 codes and FP32 scale bits\n";
@@ -241,7 +243,7 @@ struct SharedWeights {
         std::vector<float> scales(rows, 1.0F);
         for (auto [row, col, code] : terms) {
             codes[static_cast<std::size_t>(row) * cols + col] = code;
-            scales[row] = scale;
+            scales[row]                                       = scale;
         }
         upload(rows, cols, codes, scales);
     }
@@ -316,15 +318,15 @@ struct Bank {
         : records((reader == nullptr ? E : 2 * K) * kRecord), resident(records.size()),
           real_records(reader != nullptr) {
         if (reader != nullptr) {
-            const auto payload = reader->payload("text/routed_experts/records").data;
-            const auto multipliers = reader->payload("text/routed_experts/matrix_scales").data;
+            const auto payload         = reader->payload("text/routed_experts/records").data;
+            const auto multipliers     = reader->payload("text/routed_experts/matrix_scales").data;
             constexpr auto scale_bytes = 2 * K * 3 * sizeof(float);
             if (payload.size() < records.size() || multipliers.size() < scale_bytes)
                 throw std::runtime_error("MoE artifact: truncated routed payload");
             std::memcpy(records.data(), payload.data(), records.size());
             std::memcpy(scales.data(), multipliers.data(), scale_bytes);
             gate = SharedWeights(I, H, reader->payload("text/layers/0/moe/shared_gate").data);
-            up = SharedWeights(I, H, reader->payload("text/layers/0/moe/shared_up").data);
+            up   = SharedWeights(I, H, reader->payload("text/layers/0/moe/shared_up").data);
             down = SharedWeights(H, I, reader->payload("text/layers/0/moe/shared_down").data);
         } else {
             for (auto& s : scales)
@@ -348,7 +350,7 @@ struct Bank {
         if (host_tail && record < mapped_records) {
             if (tail == nullptr) {
                 const auto bytes = mapped_records * kRecord;
-                tail = std::make_unique<PinnedHostBuffer>(bytes);
+                tail             = std::make_unique<PinnedHostBuffer>(bytes);
                 std::memcpy(tail->data(), records.data(), bytes);
                 void* ptr = nullptr;
                 HIP_CHECK(hipHostGetDevicePointer(&ptr, tail->data(), 0));
@@ -400,11 +402,16 @@ enum class Routes { Repeated, Spread, Disjoint, SameLane, OneHotExpert };
 
 std::string_view route_name(Routes routes) {
     switch (routes) {
-    case Routes::Repeated: return "repeated";
-    case Routes::Spread: return "spread";
-    case Routes::Disjoint: return "disjoint";
-    case Routes::SameLane: return "same-lane";
-    case Routes::OneHotExpert: return "one-hot";
+    case Routes::Repeated:
+        return "repeated";
+    case Routes::Spread:
+        return "spread";
+    case Routes::Disjoint:
+        return "disjoint";
+    case Routes::SameLane:
+        return "same-lane";
+    case Routes::OneHotExpert:
+        return "one-hot";
     }
     throw std::logic_error("MoE: unknown route fixture");
 }
@@ -416,10 +423,10 @@ struct Case {
     int width;
     Routes routes;
     bool tail;
-    bool graph = false;
-    int capacity_end = 0;
+    bool graph                        = false;
+    int capacity_end                  = 0;
     ops::MoeActivationProfile profile = a16;
-    bool compare_placements = false;
+    bool compare_placements           = false;
 };
 
 int source_column(int t, int width, const std::vector<int>& valid) {
@@ -439,8 +446,9 @@ std::vector<float> control(const Case& c, Routes routes, const std::vector<int>&
             for (int j = 0; j < K; ++j) row[kSameLaneIds[j]] = static_cast<float>(K - j);
             row[255] = row[224]; // Boundary tie: 224 wins, 255 is excluded.
         } else {
-            const int group = routes == Routes::Repeated ? 0 :
-                              (t + shift) % (routes == Routes::Disjoint ? 2 : E / K);
+            const int group = routes == Routes::Repeated
+                                  ? 0
+                                  : (t + shift) % (routes == Routes::Disjoint ? 2 : E / K);
             const int first = K * group;
             for (int j = 0; j < K; ++j)
                 row[first + j] = j < 6 ? 1.5F - static_cast<float>((j + t) % 6) / 4.0F : -0.25F;
@@ -522,13 +530,17 @@ void run_sparse_case(const DeviceContext& device, int tokens, SparseProbe probe)
     constexpr float three_quarters_plus_ulp = 0.75F + 0x1p-23F;
     using Terms                             = std::initializer_list<Fp8Term>;
     const SharedWeights gate(I, H,
-                             split_k ? Terms{{other_mid, 0, 0x58}, {other_mid, other_k, 0x58},
-                                             {mid, 0, 0x58}, {mid, other_k, 0x58}}
+                             split_k ? Terms{{other_mid, 0, 0x58},
+                                             {other_mid, other_k, 0x58},
+                                             {mid, 0, 0x58},
+                                             {mid, other_k, 0x58}}
                                      : Terms{{mid, 0, 0x60}},
                              1.0F);
     const SharedWeights up(I, H,
-                           split_k ? Terms{{other_mid, 0, 0x40}, {other_mid, other_k, 0x05},
-                                           {mid, 0, 0x40}, {mid, other_k, 0x05}}
+                           split_k ? Terms{{other_mid, 0, 0x40},
+                                           {other_mid, other_k, 0x05},
+                                           {mid, 0, 0x40},
+                                           {mid, other_k, 0x05}}
                                    : Terms{{mid, 0, 0x10}},
                            split_k ? 0x1p-6F : 1.0F);
     const SharedWeights down(H, I,
@@ -542,12 +554,12 @@ void run_sparse_case(const DeviceContext& device, int tokens, SparseProbe probe)
         // Literal chunks for G/U rows 187 and 315, each with columns 0 and 139.
         // All nonzero E2M1 codes are 1; the E4M3 codes match the shared terms above.
         for (const int chunk : {176, 304}) {
-            const int first    = chunk * kChunk;
-            const int second   = first + kChunk;
-            bytes[first + 98]  = 0x58;
-            bytes[first + 452] = 0x02;
-            bytes[first + 102] = 0x40;
-            bytes[first + 460] = 0x02;
+            const int first     = chunk * kChunk;
+            const int second    = first + kChunk;
+            bytes[first + 98]   = 0x58;
+            bytes[first + 452]  = 0x02;
+            bytes[first + 102]  = 0x40;
+            bytes[first + 460]  = 0x02;
             bytes[second + 98]  = 0x58;
             bytes[second + 965] = 0x20;
             bytes[second + 102] = 0x05;
@@ -626,7 +638,7 @@ void run_sparse_case(const DeviceContext& device, int tokens, SparseProbe probe)
     // 1.7578125 (0x3fe1) with no gated rounding, or 1.75 if the up subnormal is lost.
     const char* name = split_k ? "split-K gated rounding and shared FP8 subnormal"
                                : (cancellation ? "shared FP32 cancellation" : "subnormal scale");
-    const auto got = readback<std::uint16_t>(out);
+    const auto got   = readback<std::uint16_t>(out);
     for (std::size_t i = 0; i < got.size(); ++i) {
         double expected = 0.0;
         if (split_k && (i % H == row || i % H == shared_row))
@@ -661,7 +673,7 @@ std::vector<int> oracle_tokens(int tokens) {
     constexpr int tail = 32;
     for (int t = 0; t < head; ++t) sampled.push_back(t);
     Rng rng{0x8367e579U};
-    const int interior = tokens - head - tail;
+    const int interior     = tokens - head - tail;
     const int strata_count = std::min(64, interior);
     for (int s = 0; s < strata_count; ++s) {
         const int lo = s * interior / strata_count;
@@ -692,9 +704,9 @@ void check_mixture(const Case& c, Routes pattern, int replay, const Bank& bank,
     // Even rows not selected for the dense FP64 oracle must be written.
     for (auto v : y)
         if (!std::isfinite(bf16(v))) throw std::runtime_error("MoE: nonfinite output");
-    const bool use_a8 = c.profile == a8;
+    const bool use_a8  = c.profile == a8;
     const auto sampled = oracle_tokens(c.tokens);
-    using Row = std::array<double, H>;
+    using Row          = std::array<double, H>;
     std::vector<Row> x(sampled.size()), x_a8(use_a8 ? sampled.size() : 0);
     constexpr int slots = K + 1;
     std::array<std::vector<std::size_t>, E + 1> assignments;
@@ -719,7 +731,7 @@ void check_mixture(const Case& c, Routes pattern, int replay, const Bank& bank,
         for (int e = worker; e <= E; e += kOracleThreads) {
             if (assignments[e].empty()) continue;
             const Expert decoded = e == E ? Expert{} : bank.decode(e, record_of[e]);
-            const Expert& w = e == E ? bank.shared : decoded;
+            const Expert& w      = e == E ? bank.shared : decoded;
             for (auto a : assignments[e]) {
                 math[a] = evaluate(w, x[a / slots], false);
                 if (use_a8) represented[a] = evaluate(w, x_a8[a / slots], true);
@@ -731,22 +743,22 @@ void check_mixture(const Case& c, Routes pattern, int replay, const Bank& bank,
     project(0);
     for (auto& worker : workers) worker.get();
 
-    const auto compare = [&](const auto& outputs, std::string_view oracle,
-                             double l2_limit, double gross_limit) {
+    const auto compare = [&](const auto& outputs, std::string_view oracle, double l2_limit,
+                             double gross_limit) {
         MixtureError error;
         for (std::size_t r = 0; r < sampled.size(); ++r) {
             const int t = sampled[r];
             for (int h = 0; h < H; ++h) {
                 double want = 0.0;
-                for (int j = 0; j < K; ++j)
-                    want += weights[t * K + j] * outputs[r * slots + j][h];
+                for (int j = 0; j < K; ++j) want += weights[t * K + j] * outputs[r * slots + j][h];
                 want += shared[t] * outputs[r * slots + K][h];
                 error.add(bf16(y[t * H + h]), want);
             }
         }
         const double l2    = std::sqrt(error.err2 / error.ref2);
         const double gross = error.max_err / error.max_abs;
-        std::cout << "T=" << c.tokens << " packed_width=" << c.width << " routes=" << route_name(pattern)
+        std::cout << "T=" << c.tokens << " packed_width=" << c.width
+                  << " routes=" << route_name(pattern)
                   << " records=" << (bank.real_records ? "artifact" : "synthetic")
                   << " mapped_tail=" << c.tail << " profile=" << (use_a8 ? "a8" : "a16")
                   << " graph=" << c.graph << " replay=" << replay << " sampled=" << sampled.size()
@@ -802,9 +814,11 @@ void run_case(const DeviceContext& device, Bank& bank, const Case& c,
                                       Tensor(bank.scale_storage.data(), DType::FP32, {3, E}),
                                       bank.gate.weight, bank.up.weight, bank.down.weight};
     std::optional<WorkspaceArena> owned_work;
-    auto& work = interval_work != nullptr ? *interval_work :
-        owned_work.emplace(ops::moe_experts_workspace_capacity_bytes(
-            ops::kQwen4Moe, c.tokens, std::max(c.tokens, c.capacity_end), c.profile));
+    auto& work =
+        interval_work != nullptr
+            ? *interval_work
+            : owned_work.emplace(ops::moe_experts_workspace_capacity_bytes(
+                  ops::kQwen4Moe, c.tokens, std::max(c.tokens, c.capacity_end), c.profile));
 
     const auto x_words = make_activations(c.tokens);
     input.copy_from_host(x_words.data(), input.size());
@@ -819,7 +833,7 @@ void run_case(const DeviceContext& device, Bank& bank, const Case& c,
         ops::moe_route_count(i, histogram, 1, device.stream);
     };
     const auto poison = [&] {
-        out.fill_async(255, device.stream); // Missing output writes surface as NaNs.
+        out.fill_async(255, device.stream);    // Missing output writes surface as NaNs.
         counts.fill_async(255, device.stream); // Selected counters must wrap.
         if (c.graph) {
             HIP_CHECK(hipMemsetAsync(work.base(), 255, work.capacity(), device.stream));
@@ -831,7 +845,7 @@ void run_case(const DeviceContext& device, Bank& bank, const Case& c,
     DecodeGraphDefinition graph;
     DecodeGraphExecutable executable;
     std::size_t distinct_records = 0;
-    Routes pattern = c.routes;
+    Routes pattern               = c.routes;
     std::array<int, E> initial_bins{};
     const bool regroup = c.graph && c.routes == Routes::Repeated;
     for (int replay = 0; replay < (c.graph ? 2 : 1); ++replay) {
@@ -904,41 +918,46 @@ void run_case(const DeviceContext& device, Bank& bank, const Case& c,
                                            [](int n, int count) { return n + (count + 15) / 16; });
                 };
                 int newly_active = 0;
-                for (int e = 0; e < E; ++e)
-                    newly_active += initial_bins[e] == 0 && bins[e] != 0;
+                for (int e = 0; e < E; ++e) newly_active += initial_bins[e] == 0 && bins[e] != 0;
                 if (newly_active == 0 || jobs(initial_bins) == jobs(bins))
                     throw std::runtime_error("MoE: graph fixture did not change grouping schedule");
-                std::cout << "prefill graph routed jobs " << jobs(initial_bins) << " -> " << jobs(bins)
-                          << ", newly active experts=" << newly_active << '\n';
+                std::cout << "prefill graph routed jobs " << jobs(initial_bins) << " -> "
+                          << jobs(bins) << ", newly active experts=" << newly_active << '\n';
             }
         }
-        check_mixture(c, pattern, replay, bank, record_of, x_words, want, got_weights, got_shared, got_y);
+        check_mixture(c, pattern, replay, bank, record_of, x_words, want, got_weights, got_shared,
+                      got_y);
         const auto same_result = [&] {
-            return same_bits(out, got_y) && same_bits(ids, got_ids) && same_bits(weights, got_weights) &&
-                   same_bits(shared, got_shared) && same_bits(counts, got_counts);
+            return same_bits(out, got_y) && same_bits(ids, got_ids) &&
+                   same_bits(weights, got_weights) && same_bits(shared, got_shared) &&
+                   same_bits(counts, got_counts);
         };
         if (c.graph && replay != 0) {
             poison();
             executable.launch(device.stream);
             device.synchronize();
             if (!same_result())
-                throw std::runtime_error("MoE: identical graph replay did not reproduce output bits");
+                throw std::runtime_error(
+                    "MoE: identical graph replay did not reproduce output bits");
         }
         if (c.compare_placements) {
             for (int e = 0; e < E; ++e) {
                 const auto mapped = bank.address(record_of[e], true);
                 if (bins[e] != 0 && (mapped == 0 || mapped == addresses[e]))
-                    throw std::runtime_error("MoE: placement fixture did not remap a selected record");
+                    throw std::runtime_error(
+                        "MoE: placement fixture did not remap a selected record");
                 addresses[e] = mapped;
             }
             table.copy_from_host(addresses.data(), table.size());
             poison();
             call();
             device.synchronize();
-            if (!same_result()) throw std::runtime_error("MoE: VRAM and mapped record output bits differ");
+            if (!same_result())
+                throw std::runtime_error("MoE: VRAM and mapped record output bits differ");
             std::cout << "artifact T=" << c.tokens << " routes=" << route_name(pattern)
                       << " profile=" << (c.profile == a8 ? "a8" : "a16")
-                      << " VRAM/mapped bitwise identical across " << distinct_records << " records\n";
+                      << " VRAM/mapped bitwise identical across " << distinct_records
+                      << " records\n";
         }
     }
     if (timing_guard != nullptr) {
@@ -946,11 +965,10 @@ void run_case(const DeviceContext& device, Bank& bank, const Case& c,
         const auto route_us  = time_op(device, c.tokens, route);
         const auto expert_us = time_op(device, c.tokens, experts);
         timing_guard("after-moe-case-timing");
-        std::cout << "timing cache=warm-fixed-address T=" << c.tokens
-                  << " packed_width=" << c.width << " routes=" << route_name(pattern)
-                  << " profile=" << (c.profile == a8 ? "a8" : "a16")
-                  << " mapped_tail=" << c.tail << " route_median_us=" << route_us
-                  << " experts_median_us=" << expert_us
+        std::cout << "timing cache=warm-fixed-address T=" << c.tokens << " packed_width=" << c.width
+                  << " routes=" << route_name(pattern)
+                  << " profile=" << (c.profile == a8 ? "a8" : "a16") << " mapped_tail=" << c.tail
+                  << " route_median_us=" << route_us << " experts_median_us=" << expert_us
                   << " distinct_record_bytes=" << distinct_records * kRecord
                   << " minimum_weight_bytes=" << distinct_records * kRecord + 3 * H * I
                   << " effective_TFLOPs="
@@ -965,7 +983,7 @@ void run_case(const DeviceContext& device, Bank& bank, const Case& c,
 } // namespace
 
 void qwen4_moe_panel(const DeviceContext& device, bool full_chunk, const char* artifact_path,
-                    void (*timing_guard)(std::string_view)) {
+                     void (*timing_guard)(std::string_view)) {
     check_activation_codec(device);
     run_sparse_case(device, 1, SparseProbe::Cancellation);
     run_sparse_case(device, 1, SparseProbe::Subnormal);
@@ -975,16 +993,16 @@ void qwen4_moe_panel(const DeviceContext& device, bool full_chunk, const char* a
     Bank bank;
     run_case(device, bank, {1, 1, Routes::SameLane, false}, nullptr);
     run_case(device, bank, {4, 4, Routes::Spread, true, true}, nullptr);
-    constexpr Case cases[] = {{1, 1, Routes::Spread, false},       {2, 1, Routes::Spread, false},
-                              {2, 1, Routes::Repeated, true},      {3, 1, Routes::Spread, false},
-                              {4, 1, Routes::Spread, false},       {5, 1, Routes::Spread, false},
-                              {8, 1, Routes::Spread, false},       {12, 1, Routes::Spread, false},
-                              {24, 1, Routes::Spread, false},
-                              {47, 1, Routes::Repeated, false},    {48, 1, Routes::Spread, false},
-                              {49, 1, Routes::Repeated, false},   {96, 8, Routes::Spread, false},
-                              {96, 1, Routes::Spread, false, false, 97},
-                              {512, 1, Routes::Spread, false},    {1000, 1, Routes::Spread, false},
-                              {4096, 1, Routes::Spread, false},    {4096, 1, Routes::Repeated, false}};
+    constexpr Case cases[] = {
+        {1, 1, Routes::Spread, false},    {2, 1, Routes::Spread, false},
+        {2, 1, Routes::Repeated, true},   {3, 1, Routes::Spread, false},
+        {4, 1, Routes::Spread, false},    {5, 1, Routes::Spread, false},
+        {8, 1, Routes::Spread, false},    {12, 1, Routes::Spread, false},
+        {24, 1, Routes::Spread, false},   {47, 1, Routes::Repeated, false},
+        {48, 1, Routes::Spread, false},   {49, 1, Routes::Repeated, false},
+        {96, 8, Routes::Spread, false},   {96, 1, Routes::Spread, false, false, 97},
+        {512, 1, Routes::Spread, false},  {1000, 1, Routes::Spread, false},
+        {4096, 1, Routes::Spread, false}, {4096, 1, Routes::Repeated, false}};
     for (const auto& c : cases) run_case(device, bank, c, timing_guard);
     // Twelve packed lanes exercise all three 256-route stripes in the verify planner.
     run_case(device, bank, {96, 8, Routes::Spread, true, true}, nullptr);
@@ -1000,15 +1018,18 @@ void qwen4_moe_panel(const DeviceContext& device, bool full_chunk, const char* a
                 run_case(device, bank, {t, 1, Routes::Spread, false, false, 0, a8}, nullptr,
                          &interval_work);
             for (int t : {512, 1000, 4096})
-                run_case(device, bank, {t, 1, Routes::Spread, false, false, t, profile}, timing_guard);
+                run_case(device, bank, {t, 1, Routes::Spread, false, false, t, profile},
+                         timing_guard);
         }
         if (full_chunk)
-            run_case(device, bank, {16384, 1, Routes::Spread, false, false, 16384, profile}, timing_guard);
+            run_case(device, bank, {16384, 1, Routes::Spread, false, false, 16384, profile},
+                     timing_guard);
     }
     if (artifact_path != nullptr) {
         const artifact::Reader reader(artifact_path);
         Bank real(&reader);
-        std::cout << "MoE artifact layer 0: two disjoint top-eight record sets plus shared weights\n";
+        std::cout
+            << "MoE artifact layer 0: two disjoint top-eight record sets plus shared weights\n";
         for (auto routes : {Routes::Repeated, Routes::Disjoint})
             for (auto profile : {a16, a8})
                 run_case(device, real, {128, 1, routes, false, false, 128, profile, true}, nullptr);

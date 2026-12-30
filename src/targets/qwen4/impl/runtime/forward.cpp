@@ -2,6 +2,7 @@
 #include "targets/qwen4/impl/runtime/expert_route_profile.h"
 
 #include "core/device.h"
+#include "ninfer/ops/a8_projection.h"
 #include "ninfer/ops/attn_input_proj.h"
 #include "ninfer/ops/bf16_projection.h"
 #include "ninfer/ops/embedding.h"
@@ -13,6 +14,7 @@
 #include "ninfer/ops/moe_route.h"
 #include "ninfer/ops/sigmoid_mul.h"
 #include "ninfer/ops/token_logprobs.h"
+#include "ops/r9700/linear/fitq_dense.h"
 #include "targets/qwen4/impl/runtime/resident_experts.h"
 #include "targets/qwen4/impl/runtime/speculation.h"
 #include "targets/qwen4/impl/runtime/stream_safety.h"
@@ -42,7 +44,15 @@ Forward::Forward(const ModelView& model, const ResidentExperts& experts, State& 
       append_results_(layout_.append_result.bytes),
       positions_stage_(layout_.qsa_positions.region.bytes),
       decode_ingress_(state.lanes_ * 3 * sizeof(std::int32_t)),
-      decode_ple_rows_(state.lanes_ * kNgramTokenBytes), uploads_(max_chunk) {
+      decode_ple_rows_(state.lanes_ * kNgramTokenBytes), uploads_(max_chunk),
+      hc_chain_(ops::kHyperConnectionChainBytes) {
+    if (model_.fitq_dense != nullptr) {
+        const auto tokens = static_cast<unsigned>(std::max(max_chunk_, 128));
+        fitq_scratch_     = DeviceBuffer(ops::r9700::linear::FitqDenseFile::scratch_bytes(tokens));
+        model_.fitq_dense->bind_scratch({fitq_scratch_.data(), fitq_scratch_.size()}, tokens);
+    }
+    check_hip(hipMemsetAsync(hc_chain_.data(), 0, hc_chain_.size(), stream_),
+              "clear Qwen4 hyper-connection counters");
     if (draft_tokens) {
         spec_ = std::make_unique<Speculation>(model_, state.lanes_, state.context_, max_chunk_,
                                               *draft_tokens + 1, stream_, capture_proposal_q,
@@ -52,9 +62,84 @@ Forward::Forward(const ModelView& model, const ResidentExperts& experts, State& 
         model_.layers.at(static_cast<std::size_t>(layer)).experts.expert_table =
             experts.layer_table(layer);
     }
+    if (model_.mtp) {
+        // The MTP experts are dense device weights: their address table never changes.
+        auto& m           = *model_.mtp;
+        const auto base   = reinterpret_cast<std::uintptr_t>(m.expert_records.data);
+        const auto record = m.expert_records.bytes / kMoeExperts;
+        if (base % 256 != 0 || record % 256 != 0 || m.expert_records.bytes % kMoeExperts != 0)
+            throw std::logic_error("Qwen4 MTP expert records are not 256-byte aligned");
+        std::array<std::uint64_t, kMoeExperts> table{};
+        for (std::size_t i = 0; i < table.size(); ++i) table[i] = base + i * record;
+        mtp_expert_table_ = std::make_unique<DeviceBuffer>(sizeof(table));
+        check_hip(hipMemcpy(mtp_expert_table_->data(), table.data(), sizeof(table),
+                            hipMemcpyHostToDevice),
+                  "upload Qwen4 MTP expert table");
+        m.layer.experts.expert_table = Tensor(mtp_expert_table_->data(), DType::I64, {kMoeExperts});
+    }
 }
 
-Forward::~Forward() noexcept { drain_or_abort(stream_); }
+void Forward::mtp_stem(const Tensor& ids, const Weight& table, const Tensor& residual,
+                       const Tensor& lead, const Tensor* lead_slots, int width, int first,
+                       Tensor& out) {
+    const auto& m = *model_.mtp;
+    const int t   = out.ne[2];
+    auto scope    = work_.scope();
+    auto s        = allocate_mtp_stem(work_, t);
+    ops::embedding(ids, table, s.embedding, stream_);
+    ops::qwen4_mtp_embedding_norm(s.embedding, m.embedding_norm, kRmsEpsilon, s.normed_embedding,
+                                  stream_);
+    ops::linear(s.normed_embedding, m.embedding_projection, s.projected_embedding, stream_);
+    ops::qwen4_mtp_hidden_norm(residual, lead, lead_slots, m.hidden_norm, width, first, kRmsEpsilon,
+                               s.normed_hidden, stream_);
+    // One projection for all four streams.
+    auto streams = out.view({kHidden, ops::kHyperConnectionStreams * t});
+    ops::linear(s.normed_hidden.view({kHidden, ops::kHyperConnectionStreams * t}),
+                m.hidden_projection, streams, stream_);
+    ops::qwen4_mtp_stem_add(out, s.projected_embedding, out, stream_);
+}
+
+void Forward::mtp_history(const Chunk& c, const Tensor& ids, const Weight& table,
+                          const Tensor& lead, const Tensor* lead_slots, QsaAppendBatch& append) {
+    const auto& m = *model_.mtp;
+    const int t   = c.tokens();
+    auto k        = layout_.mtp_k.bind(storage()).slice(1, 0, t);
+    auto v        = layout_.mtp_v.bind(storage()).slice(1, 0, t);
+    auto index_k  = layout_.mtp_index_k.bind(storage()).slice(1, 0, t);
+    // Only K, V and the index key are stored: no attention readout, MoE or head.
+    const int group = t <= kMtpHistoryColumns ? t : kMtpHistoryColumns;
+    for (int first = 0; first < t; first += group) {
+        const int n = std::min(group, t - first);
+        auto scope  = work_.scope();
+        auto s      = allocate_mtp_history(work_, n);
+        mtp_stem(ids.slice(0, first, n), table, c.residual, lead, lead_slots, c.width, first,
+                 s.residual);
+        ops::hyper_connection_read(s.residual, m.layer.mixer_connection, s.input, s.write_scale,
+                                   work_, stream_);
+        auto k_part = k.slice(1, first, n), v_part = v.slice(1, first, n);
+        auto index = index_k.slice(1, first, n);
+        ops::attn_input_proj(s.input, m.attention.query_key_gate_value, s.q, s.gate, k_part, v_part,
+                             stream_);
+        ops::bf16_projection(s.input, m.attention.index_key, index, stream_);
+    }
+    const auto kv_shape = {kQsaHeadDim, kQsaKvHeads, c.width, c.rows};
+    append.append_layer(kMtpQsaLayer, k.view(kv_shape), v.view(kv_shape),
+                        index_k.view({kQsaIndexHeadDim, c.width, c.rows}), m.attention.key_norm,
+                        m.attention.index_key_norm);
+    mark("MTP history");
+}
+
+void Forward::retain_mtp_hidden(const Tensor& residual_column, int lane) {
+    const auto dst = state_.mtp_hidden_.slice(2, lane, 1);
+    check_hip(hipMemcpyAsync(dst.data, residual_column.data, dst.bytes(), hipMemcpyDeviceToDevice,
+                             stream_),
+              "retain Qwen4 MTP hidden");
+}
+
+Forward::~Forward() noexcept {
+    drain_or_abort(stream_);
+    if (model_.fitq_dense != nullptr) model_.fitq_dense->bind_scratch({}, 0);
+}
 
 Forward::Chunk Forward::chunk(int width, int rows, int prefill_lane) const {
     const int t = width * rows;
@@ -199,6 +284,11 @@ void Forward::run_chunk(int lane, std::span<const std::int32_t> tokens, const Pr
         uploads_.upload(feeder_, 0, ple_rows, stream_);
         static_cast<void>(feeder_.begin_part_forward(0));
         enqueue_layers(c, kPleLayer, kLayers, ple_rows, &append, panel, max_visible, first, trace);
+        if (model_.mtp) {
+            mtp_history(c, staged.slots, staged.table, state_.mtp_hidden_.slice(2, lane, 1),
+                        nullptr, append);
+            retain_mtp_hidden(c.residual.slice(2, t - 1, 1), lane);
+        }
         append.enqueue_results();
         if (!targets.empty()) {
             score_chunk(c.residual, targets, logprobs, first, trace, argmax);
@@ -240,6 +330,10 @@ void Forward::enqueue_decode(int rows, QsaAppendBatch& append, const ops::QsaApp
     mark("embedding+broadcast");
     const auto ple_rows = layout_.ple_rows.bind(storage()).slice(2, 0, rows);
     enqueue_layers(c, 0, kLayers, ple_rows, &append, panel, state_.context_, 0, nullptr);
+    if (model_.mtp) {
+        const auto slots = state_slots(rows);
+        mtp_history(c, ids, model_.embedding, state_.mtp_hidden_, &slots, append);
+    }
     static_cast<void>(head(c.residual, 0, rows));
 }
 
@@ -357,6 +451,8 @@ DecodeResult Forward::decode(std::span<const DecodeRow> rows, DecodeExecution ex
             check_hip(
                 hipMemcpyAsync(dst.data, src.data, src.bytes(), hipMemcpyDeviceToDevice, stream_),
                 "retain decode tail");
+            if (model_.mtp)
+                retain_mtp_hidden(layout_.residual.bind(storage()).slice(2, i, 1), lanes[i]);
         }
         mark("tail copy");
         append->enqueue_results();
@@ -396,6 +492,7 @@ void Forward::enqueue_layers(Chunk& c, int begin, int end, const Tensor& ple_row
                              int trace_first, const PrefillTrace* trace) {
     for (int layer = begin; layer < end; ++layer) {
         if (layer == kPleLayer) {
+            settle_inject(c); // PLE updates the residual itself
             ple(c, ple_rows);
             mark("PLE projections/inject");
             if (trace != nullptr && trace->after_ple) {
@@ -403,22 +500,39 @@ void Forward::enqueue_layers(Chunk& c, int begin, int end, const Tensor& ple_row
             }
         }
         const auto& weights = model_.layers.at(static_cast<std::size_t>(layer));
-        ops::hyper_connection_read(c.residual, weights.mixer_connection, c.input, c.write_scale,
-                                   work_, stream_);
-        mark("hyper-connection");
+        connect(c, weights.mixer_connection);
         capture_tap(layer, c);
         if (is_qsa_layer(layer)) {
             qsa_mixer(layer, c, *qsa, panel, max_visible);
         } else {
             gdn_mixer(layer, c);
         }
-        ops::hyper_connection_inject(c.residual, c.output, c.write_scale, c.residual, stream_);
-        mark("hyper-connection");
+        c.inject_pending = true;
         moe(layer, c);
+        if (trace != nullptr) settle_inject(c);
         if (trace != nullptr && trace->after_layer) {
             trace->after_layer(layer, c.residual, trace_first, stream_);
         }
     }
+    settle_inject(c); // the residual is complete at every segment boundary
+}
+
+void Forward::connect(Chunk& c, const ops::HyperConnectionWeights& weights) {
+    if (c.inject_pending) {
+        c.inject_pending = false;
+        ops::hyper_connection_inject_read(c.residual, c.output, weights, c.input, c.write_scale,
+                                          {hc_chain_.data(), hc_chain_.size()}, work_, stream_);
+    } else {
+        ops::hyper_connection_read(c.residual, weights, c.input, c.write_scale, work_, stream_);
+    }
+    mark("hyper-connection");
+}
+
+void Forward::settle_inject(Chunk& c) {
+    if (!c.inject_pending) return;
+    c.inject_pending = false;
+    ops::hyper_connection_inject(c.residual, c.output, c.write_scale, c.residual, stream_);
+    mark("hyper-connection");
 }
 
 void Forward::ple(Chunk& c, const Tensor& rows) {
@@ -439,6 +553,19 @@ void Forward::ple(Chunk& c, const Tensor& rows) {
         ops::ple_inject(residual, key, value, weights, state_.ple_history_, {},
                         c.ple_slots.data ? c.ple_slots : state_slots(c.rows), work_, stream_);
     }
+}
+
+bool Forward::dense_a8(const Chunk& c) const {
+    return dense_a8_ && !c.decode() && !c.valid.data && c.tokens() >= ops::kA8ProjectionMinTokens;
+}
+
+void Forward::mixer_output(Chunk& c, const Tensor& x, const Weight& w) {
+    if (!dense_a8(c)) return ops::linear(x, w, c.output, stream_);
+    auto encoded = work_.scope();
+    ops::a8_projection(
+        x, w, std::span{&c.output, 1U},
+        work_.alloc_bytes(ops::a8_projection_workspace_bytes(c.tokens(), kMixerOutputColumns)),
+        stream_);
 }
 
 void Forward::gdn_mixer(int layer, Chunk& c) {
@@ -470,8 +597,12 @@ void Forward::gdn_mixer(int layer, Chunk& c) {
     } else {
         auto history = state_.gdn_.conv_slot(static_cast<std::uint32_t>(index), c.prefill_lane);
         if (c.writes_possible) *c.writes_possible = true;
-        ops::gdn_input_proj_conv(c.input, w.query_key_value_z, w.convolution, history, s.q, s.k,
-                                 s.v, s.z, work_, stream_);
+        auto encoded = work_.scope();
+        ops::gdn_input_proj_conv(
+            c.input, w.query_key_value_z, w.convolution, history, s.q, s.k, s.v, s.z, work_,
+            stream_,
+            dense_a8(c) ? work_.alloc_bytes(ops::a8_projection_workspace_bytes(t, kHidden))
+                        : DeviceSpan{});
     }
     mark("GDN input projection/conv");
     ops::bf16_projection(c.input, w.gate_projection, s.gates, stream_);
@@ -502,7 +633,7 @@ void Forward::gdn_mixer(int layer, Chunk& c) {
     ops::gated_rmsnorm(s.core, w.norm, s.z.view({kGdnHeadDim, kGdnValueHeads, t}),
                        ops::RmsNormGate::Sigmoid, kRmsEpsilon, s.normed, stream_);
     mark("GDN gates/recurrence/norm");
-    ops::linear(s.normed.view({kMixerOutputColumns, t}), w.output, c.output, stream_);
+    mixer_output(c, s.normed.view({kMixerOutputColumns, t}), w.output);
     mark("GDN output projection");
 }
 
@@ -512,7 +643,15 @@ void Forward::qsa_mixer(int layer, Chunk& c, QsaAppendBatch& append,
     const auto& w   = model_.qsa.at(static_cast<std::size_t>(index));
     auto scope      = work_.scope();
     auto s          = allocate_qsa(work_, c.tokens(), select_budget_);
-    ops::attn_input_proj(c.input, w.query_key_gate_value, s.q, s.gate, s.k, s.v, stream_);
+    if (dense_a8(c)) {
+        auto encoded = work_.scope();
+        const Tensor outputs[]{s.q, s.k, s.gate, s.v};
+        ops::a8_projection(
+            c.input, w.query_key_gate_value, outputs,
+            work_.alloc_bytes(ops::a8_projection_workspace_bytes(c.tokens(), kHidden)), stream_);
+    } else {
+        ops::attn_input_proj(c.input, w.query_key_gate_value, s.q, s.gate, s.k, s.v, stream_);
+    }
     mark("QSA input projection");
     ops::bf16_projection(c.input, w.index_key, s.index_k, stream_);
     // The append Op owns core K's norm/RoPE/codec and seals the BF16 index key sidecar.
@@ -532,7 +671,8 @@ void Forward::qsa_mixer(int layer, Chunk& c, QsaAppendBatch& append,
         const auto scratch = bytes != 0 ? work_.alloc_bytes(bytes) : DeviceSpan{};
         append.select_layer(
             index, s.index_q.view({kQsaIndexHeadDim, ops::kQsaIndexQueryHeads, c.width, c.rows}),
-            w.index_query_norm, max_visible_tokens, ids, counts, scratch, select_budget_);
+            w.index_query_norm, max_visible_tokens, ids, counts, scratch, select_budget_,
+            block_score_bf16_ ? ops::QsaBlockScore::Bf16 : ops::QsaBlockScore::Fp32);
     }
     mark("QSA index query/select");
     {
@@ -548,15 +688,13 @@ void Forward::qsa_mixer(int layer, Chunk& c, QsaAppendBatch& append,
     }
     ops::sigmoid_mul(s.gate, s.attention, stream_);
     mark("QSA selected attention/gate");
-    ops::linear(s.attention, w.output, c.output, stream_);
+    mixer_output(c, s.attention, w.output);
     mark("QSA output projection");
 }
 
 void Forward::moe(int layer, Chunk& c) {
     const auto& w = model_.layers.at(static_cast<std::size_t>(layer));
-    ops::hyper_connection_read(c.residual, w.moe_connection, c.input, c.write_scale, work_,
-                               stream_);
-    mark("hyper-connection");
+    connect(c, w.moe_connection);
     auto scope = work_.scope();
     auto s     = allocate_moe(work_, c.tokens());
     ops::bf16_projection(c.input, w.moe_control, s.control, stream_);
@@ -568,8 +706,7 @@ void Forward::moe(int layer, Chunk& c) {
                      c.decode() ? ops::MoeActivationProfile::A16 : profile_, c.output, work_,
                      stream_);
     mark("MoE routed+shared");
-    ops::hyper_connection_inject(c.residual, c.output, c.write_scale, c.residual, stream_);
-    mark("hyper-connection");
+    c.inject_pending = true;
 }
 
 Tensor Forward::head(const Tensor& residual, int first, int count) {

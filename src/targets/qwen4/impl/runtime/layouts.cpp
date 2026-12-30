@@ -3,6 +3,7 @@
 #include "ninfer/ops/embedding.h"
 #include "ninfer/ops/gated_delta_net.h"
 #include "ninfer/ops/gdn_input_proj.h"
+#include "ninfer/ops/a8_projection.h"
 #include "ninfer/ops/hyper_connection.h"
 #include "ninfer/ops/moe_experts.h"
 
@@ -56,32 +57,40 @@ int qsa_prefill_envelope(int visible, int context, ops::QsaSelectBudget budget) 
                                  kQsaPrefillEnvelopeStep);
 }
 
-StateLayout plan_state(int lanes, int ple_slots) {
+StateLayout plan_state(int lanes, int ple_slots, bool mtp, bool gdn_state_bf16) {
     if (lanes < 1 || lanes > kMaxLanes) throw std::invalid_argument("Qwen4: invalid lane count");
     LayoutBuilder l;
     StateLayout out;
-    out.gdn         = plan_linear_attention_state_pool(l, {.layers         = kGdnLayers,
-                                                           .conv_channels  = kGdnConvChannels,
-                                                           .conv_width     = kGdnConvKernel - 1,
-                                                           .value_heads    = kGdnValueHeads,
-                                                           .value_head_dim = kGdnHeadDim,
-                                                           .key_head_dim   = kGdnHeadDim,
-                                                           .slot_count     = lanes});
+    l.record(out.parts);
+    out.gdn = plan_linear_attention_state_pool(
+        l, {.layers          = kGdnLayers,
+            .conv_channels   = kGdnConvChannels,
+            .conv_width      = kGdnConvKernel - 1,
+            .value_heads     = kGdnValueHeads,
+            .value_head_dim  = kGdnHeadDim,
+            .key_head_dim    = kGdnHeadDim,
+            .slot_count      = lanes,
+            .recurrent_dtype = gdn_state_bf16 ? DType::BF16 : DType::FP32});
     out.ple_history = l.add_tensor(DType::BF16, {ops::kPleHistory, kPleChannels, lanes * ple_slots},
                                    256, "PLE history");
     out.tail_logits = l.add_tensor(DType::BF16, {kVocabRows, lanes}, 256, "retained tail logits");
-    out.bytes       = l.finish(256);
+    if (mtp)
+        out.mtp_hidden = l.add_tensor(DType::BF16, {kHidden, ops::kHyperConnectionStreams, lanes},
+                                      256, "committed MTP hidden");
+    out.bytes = l.finish(256);
     return out;
 }
 
-std::size_t qsa_pool_bytes(int context, KvCacheFormat codec, int lanes, std::uint32_t pages) {
+std::size_t qsa_pool_bytes(int context, KvCacheFormat codec, int lanes, std::uint32_t pages,
+                           int layers) {
     LayoutBuilder layout;
-    static_cast<void>(plan_qsa_cache(layout, codec, context, pages, lanes));
+    static_cast<void>(plan_qsa_cache(layout, codec, context, pages, lanes, layers));
     return layout.finish(256);
 }
 
 ForwardLayout plan_forward(int max_chunk, ops::MoeActivationProfile profile, int qsa_context,
-                           ops::QsaSelectBudget budget, int lanes, int verify_width) {
+                           ops::QsaSelectBudget budget, int lanes, int verify_width, bool dense_a8,
+                           bool mtp) {
     if (max_chunk < 1 || max_chunk > kMaxPrefillChunk) {
         throw std::invalid_argument("Qwen4 prefill: chunk outside [1, 16384]");
     }
@@ -94,29 +103,45 @@ ForwardLayout plan_forward(int max_chunk, ops::MoeActivationProfile profile, int
     }
     const int verify_tokens = lanes * verify_width;
     const int t             = std::max(max_chunk, verify_tokens);
+    // The rounded input of one lossy dense projection, live only around that projection.
+    const auto encoded = [&](int columns) {
+        return dense_a8 && max_chunk >= ops::kA8ProjectionMinTokens
+                   ? ops::a8_projection_workspace_bytes(max_chunk, columns) + 256
+                   : std::size_t{0};
+    };
     WorkspaceLayoutBuilder work;
+    std::vector<LayoutPart> phases;
+    const auto phase = [&](const char* label) {
+        phases.push_back({label, work.take_phase_peak()});
+    };
     {
         auto scope = work.scope();
         static_cast<void>(
             work.alloc_bytes(ops::hyper_connection_read_workspace_bytes(kHyperConnection, t)));
     }
+    phase("HC read");
     {
         auto scope = work.scope();
         static_cast<void>(allocate_gdn(work, t));
         static_cast<void>(work.alloc_bytes(
-            std::max(ops::gdn_input_proj_conv_workspace_capacity_bytes(t),
-                     ops::gated_delta_net_workspace_capacity_bytes(t, true, kGdnValueHeads))));
+            std::max({ops::gdn_input_proj_conv_workspace_capacity_bytes(t) + encoded(kHidden),
+                      ops::gated_delta_net_workspace_capacity_bytes(t, true, kGdnValueHeads),
+                      encoded(kMixerOutputColumns)})));
     }
+    phase("GDN mixer");
     {
         auto scope = work.scope();
         static_cast<void>(allocate_ple(work, t));
         static_cast<void>(work.alloc_bytes(ops::ple_inject_workspace_bytes(t)));
     }
+    phase("PLE");
     {
         auto scope = work.scope();
         static_cast<void>(allocate_qsa(work, max_chunk, budget));
-        static_cast<void>(work.alloc_bytes(qsa_scratch_capacity(max_chunk, qsa_context, budget)));
+        static_cast<void>(work.alloc_bytes(std::max(
+            qsa_scratch_capacity(max_chunk, qsa_context, budget), encoded(kMixerOutputColumns))));
     }
+    phase("QSA prefill");
     // Attention split/skew and index slab counts change at compact-shape boundaries.
     // Adaptive capture can need more bytes for a narrower arm than at maximum K.
     for (int width = 1; width <= verify_width; ++width) {
@@ -128,28 +153,56 @@ ForwardLayout plan_forward(int max_chunk, ops::MoeActivationProfile profile, int
                 ops::qsa_selected_attention_workspace_bytes(width, rows, qsa_context, budget))));
         }
     }
+    phase("QSA decode/verify");
     {
         auto scope = work.scope();
         static_cast<void>(allocate_moe(work, t));
         static_cast<void>(work.alloc_bytes(
             ops::moe_experts_workspace_capacity_bytes(kMoe, 1, max_chunk, profile)));
     }
+    phase("MoE prefill");
     {
         auto scope = work.scope();
         static_cast<void>(allocate_moe(work, verify_tokens));
         static_cast<void>(work.alloc_bytes(ops::moe_experts_workspace_capacity_bytes(
             kMoe, 1, verify_tokens, ops::MoeActivationProfile::A16)));
     }
+    phase("MoE decode/verify");
+    if (mtp) {
+        // History groups, then one draft step over the compact rows.
+        const int group = std::min(t, std::max(kMtpHistoryColumns, verify_tokens));
+        auto scope      = work.scope();
+        static_cast<void>(allocate_mtp_stem(work, group));
+        static_cast<void>(allocate_mtp_history(work, group));
+        static_cast<void>(
+            work.alloc_bytes(ops::hyper_connection_read_workspace_bytes(kHyperConnection, group)));
+    }
+    if (mtp) phase("MTP history");
+    if (mtp) {
+        auto scope = work.scope();
+        static_cast<void>(allocate_mtp_stem(work, lanes));
+        static_cast<void>(allocate_qsa(work, lanes, budget));
+        static_cast<void>(allocate_moe(work, lanes));
+        static_cast<void>(work.alloc_bytes(
+            std::max({ops::hyper_connection_read_workspace_bytes(kHyperConnection, lanes),
+                      ops::qsa_index_select_workspace_bytes(1, lanes, qsa_context, budget),
+                      ops::qsa_selected_attention_workspace_bytes(1, lanes, qsa_context, budget),
+                      ops::moe_experts_workspace_capacity_bytes(kMoe, 1, lanes,
+                                                                ops::MoeActivationProfile::A16)})));
+    }
+    if (mtp) phase("MTP draft step");
     LayoutBuilder l;
     const auto buf = [&](DType type, std::initializer_list<std::int32_t> dims, const char* label) {
         return l.add_tensor(type, dims, 256, label);
     };
     const int group = std::min(t, kScoreLogitColumns);
     ForwardLayout out;
-    out.embedding_image = l.add(ops::embedding_stage_capacity_bytes(QType::BF16_CTRL, kHidden, t),
-                                256, "embedding image");
-    out.scratch         = l.add(work.peak_bytes(), 256, "forward workspace");
-    out.ple_rows        = buf(DType::U8, {ops::kPleRecordBytes, kNgramHeads, t}, "PLE row panel");
+    l.record(out.parts);
+    out.workspace_phases = std::move(phases);
+    out.embedding_image  = l.add(ops::embedding_stage_capacity_bytes(QType::BF16_CTRL, kHidden, t),
+                                 256, "embedding image");
+    out.scratch          = l.add(work.peak_bytes(), 256, "forward workspace");
+    out.ple_rows         = buf(DType::U8, {ops::kPleRecordBytes, kNgramHeads, t}, "PLE row panel");
     out.residual = buf(DType::BF16, {kHidden, ops::kHyperConnectionStreams, t}, "residual streams");
     out.input    = buf(DType::BF16, {kHidden, t}, "block input");
     out.output   = buf(DType::BF16, {kHidden, t}, "block output");
@@ -166,7 +219,12 @@ ForwardLayout plan_forward(int max_chunk, ops::MoeActivationProfile profile, int
     out.qsa_slots         = buf(DType::I32, {t}, "QSA slots");
     out.qsa_positions     = buf(DType::I32, {t, 3}, "QSA positions");
     out.represented_k     = buf(DType::BF16, {kQsaHeadDim, kQsaKvHeads, t}, "represented QSA K");
-    out.bytes             = l.finish(256);
+    if (mtp) {
+        out.mtp_k       = buf(DType::BF16, {kQsaKvDim, t}, "MTP key panel");
+        out.mtp_v       = buf(DType::BF16, {kQsaKvDim, t}, "MTP value panel");
+        out.mtp_index_k = buf(DType::BF16, {kQsaIndexHeadDim, t}, "MTP index key panel");
+    }
+    out.bytes = l.finish(256);
     return out;
 }
 

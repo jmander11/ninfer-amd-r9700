@@ -11,18 +11,21 @@ State::State(int context, int lanes, hipStream_t stream, const StateLayout& layo
     : context_(context), lanes_(lanes), stream_(stream), backing_(layout.bytes),
       gdn_({backing_.data(), backing_.size()}, layout.gdn),
       ple_history_(layout.ple_history.bind({backing_.data(), backing_.size()})),
-      tail_logits_(layout.tail_logits.bind({backing_.data(), backing_.size()})) {}
+      tail_logits_(layout.tail_logits.bind({backing_.data(), backing_.size()})),
+      mtp_hidden_(layout.mtp_hidden.region.bytes
+                      ? layout.mtp_hidden.bind({backing_.data(), backing_.size()})
+                      : Tensor()) {}
 
 State::~State() noexcept { drain_or_abort(stream_); }
 
-void State::attach_pool(KvCacheFormat codec, std::uint32_t pages) {
+void State::attach_pool(KvCacheFormat codec, std::uint32_t pages, int layers) {
     if (qsa_) throw std::logic_error("Qwen4 QSA pool already attached");
     LayoutBuilder layout;
-    const auto qsa = plan_qsa_cache(layout, codec, context_, pages, lanes_);
+    const auto qsa   = plan_qsa_cache(layout, codec, context_, pages, lanes_, layers);
     const auto bytes = layout.finish(256);
-    void* storage = nullptr;
+    void* storage    = nullptr;
     check_hip(hipMalloc(&storage, bytes), "allocate Qwen4 QSA sizing pool");
-    qsa_backing_.p = storage;
+    qsa_backing_.p     = storage;
     qsa_backing_.bytes = bytes;
     qsa_.emplace(DeviceSpan{qsa_backing_.data(), qsa_backing_.size()}, qsa, stream_);
 }
@@ -51,6 +54,12 @@ void State::open(int lane, int reserve_tokens, bool reset_state, std::uint32_t m
             gdn_.zero_slot(lane, stream_);
             auto history = ple_history_.slice(2, lane * (ple_history_.ne[2] / lanes_), 1);
             check_hip(hipMemsetAsync(history.data, 0, history.bytes(), stream_), "reset PLE lane");
+            if (mtp_hidden_.data) {
+                // Slot zero of the MTP layer pairs the first token with this zero state.
+                auto hidden = mtp_hidden_.slice(2, lane, 1);
+                check_hip(hipMemsetAsync(hidden.data, 0, hidden.bytes(), stream_),
+                          "reset MTP lane");
+            }
         }
     } catch (...) {
         drain_or_abort(stream_);
@@ -58,9 +67,9 @@ void State::open(int lane, int reserve_tokens, bool reset_state, std::uint32_t m
         throw;
     }
     member.reserve_tokens = reserve_tokens;
-    member.draft_pending = 0;
-    member.tail_ready = false;
-    member.healthy = true;
+    member.draft_pending  = 0;
+    member.tail_ready     = false;
+    member.healthy        = true;
 }
 
 void State::close(int lane) {
@@ -99,7 +108,7 @@ void State::check_append(int lane, int count) const {
 }
 
 void State::materialize_append(int lane, int count) {
-    auto& qsa = active(lane);
+    auto& qsa        = active(lane);
     const auto pages = pages_for_tokens(qsa.frontier() + count);
     if (pages > qsa.page_ids().size()) qsa.materialize_pages(pages);
 }

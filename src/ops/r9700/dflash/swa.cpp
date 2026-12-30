@@ -108,10 +108,10 @@ std::size_t swa_workspace_capacity_bytes(SwaContextExecutionEnvelope envelope,
 }
 
 namespace {
-void run_swa(bool causal, const Tensor& q, const Tensor& query_k, const Tensor& query_v, const Tensor& positions,
-         const Tensor& valid_columns, const Tensor& lanes, float scale,
-         const CyclicKVCacheLayerView& context, SwaContextExecutionEnvelope envelope,
-         WorkspaceArena& workspace, Tensor& out, hipStream_t stream) {
+void run_swa(bool causal, const Tensor& q, const Tensor& query_k, const Tensor& query_v,
+             const Tensor& positions, const Tensor& valid_columns, const Tensor& lanes, float scale,
+             const CyclicKVCacheLayerView& context, SwaContextExecutionEnvelope envelope,
+             WorkspaceArena& workspace, Tensor& out, hipStream_t stream) {
     const std::int32_t tokens = q.ne[2];
     const std::int32_t batch  = q.ne[3];
     validate_profile(envelope, tokens, tokens, batch);
@@ -122,7 +122,7 @@ void run_swa(bool causal, const Tensor& q, const Tensor& query_k, const Tensor& 
     require_tensor(valid_columns, DType::I32, "valid columns");
     require_tensor(lanes, DType::I32, "lanes");
     require_tensor(out, DType::BF16, "output");
-    const int q_heads = causal ? 16 : kQHeads;
+    const int q_heads  = causal ? 16 : kQHeads;
     const int kv_heads = causal ? 2 : kKvHeads;
     if (causal && tokens > 8) throw std::invalid_argument("causal_swa: W must be 1..8");
     require_shape(q, kHeadDim, q_heads, tokens, batch, "q");
@@ -139,8 +139,8 @@ void run_swa(bool causal, const Tensor& q, const Tensor& query_k, const Tensor& 
             throw std::invalid_argument("causal_swa: invalid Qwen4 execution envelope");
         }
         const auto output = reinterpret_cast<std::uintptr_t>(out.data);
-        for (const auto* operand : {&q, &query_k, &query_v, &positions, &valid_columns,
-                                    &lanes, &context.k, &context.v}) {
+        for (const auto* operand :
+             {&q, &query_k, &query_v, &positions, &valid_columns, &lanes, &context.k, &context.v}) {
             const auto input = reinterpret_cast<std::uintptr_t>(operand->data);
             if (operand->dtype == DType::BF16 && input % 16 != 0)
                 throw std::invalid_argument("causal_swa: BF16 input is not 16-byte aligned");
@@ -167,8 +167,8 @@ void run_swa(bool causal, const Tensor& q, const Tensor& query_k, const Tensor& 
 } // namespace
 
 std::size_t causal_swa_workspace_capacity_bytes(SwaContextExecutionEnvelope envelope,
-                                               std::int32_t min_tokens, std::int32_t max_tokens,
-                                               std::int32_t batch_size) {
+                                                std::int32_t min_tokens, std::int32_t max_tokens,
+                                                std::int32_t batch_size) {
     validate_profile(envelope, min_tokens, max_tokens, batch_size);
     if (max_tokens > 8 || envelope.max_context > 1048576U)
         throw std::invalid_argument("causal_swa: invalid Qwen4 execution envelope");

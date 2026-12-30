@@ -138,7 +138,9 @@ def preflight(plans: tuple[ObjectPlan, ...], reader: ShardReader) -> None:
     for name, item in reader.metadata(names).items():
         dtype, shape = expected[name]
         if (item.dtype, item.shape) != (dtype, shape):
-            raise ValidationError(f"{name}: expected {dtype} {shape}, got {item.dtype} {item.shape}")
+            raise ValidationError(
+                f"{name}: expected {dtype} {shape}, got {item.dtype} {item.shape}"
+            )
 
 
 def _bits(tensor: torch.Tensor) -> torch.Tensor:

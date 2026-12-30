@@ -10,15 +10,15 @@
 
 namespace ninfer::ops {
 
-inline constexpr int kPleHeads = 16;
-inline constexpr int kPleRowWidth = 128;
+inline constexpr int kPleHeads       = 16;
+inline constexpr int kPleRowWidth    = 128;
 inline constexpr int kPleRecordBytes = 2 + kPleRowWidth;
-inline constexpr int kPleHidden = kPleHeads * kPleRowWidth;
-inline constexpr int kPleStreams = 4;
-inline constexpr int kPleChannels = kPleStreams * kPleHidden;
-inline constexpr int kPleTaps = 4;
-inline constexpr int kPleDilation = 3;
-inline constexpr int kPleHistory = (kPleTaps - 1) * kPleDilation;
+inline constexpr int kPleHidden      = kPleHeads * kPleRowWidth;
+inline constexpr int kPleStreams     = 4;
+inline constexpr int kPleChannels    = kPleStreams * kPleHidden;
+inline constexpr int kPleTaps        = 4;
+inline constexpr int kPleDilation    = 3;
+inline constexpr int kPleHistory     = (kPleTaps - 1) * kPleDilation;
 
 // U8 [130,16,T] (little-endian binary16 scale then 128 signed int8 codes per record) to
 // BF16 [2048,T] in head order: BF16_rne(scale * code). Contiguous, disjoint; rows aligned
@@ -36,7 +36,7 @@ struct PleWeights {
 
 /**
  * Inject PLE into BF16 residual [2048,4,W,B], with FP32 key [8192,W,B] and value [2048,W,B]
- * from the decoded embedding's BF16 projections. W >= 1, 1 <= B <= 12. Inside each stream
+ * from the decoded embedding's BF16 projections. W >= 1, 1 <= B <= 16. Inside each stream
  * (width 2048), apply independent offset RMSNorm (epsilon 1e-6) to key and residual. Let s be
  * their dot / sqrt(2048), g = sign(s) * sqrt(max(abs(s),1e-6)), G = sigmoid(g) * value.
  * The represented convolution input C is BF16_rne(offset_RMSNorm(G)). Compute the depthwise

@@ -7,10 +7,10 @@
 
 namespace ninfer::ops::r9700::gdn {
 
-inline constexpr int kInputRows = 2048;
-inline constexpr int kKeyRows = 16 * 128;
-inline constexpr int kValueRows = 32 * 128;
-inline constexpr int kChannels = 2 * kKeyRows + kValueRows;
+inline constexpr int kInputRows  = 2048;
+inline constexpr int kKeyRows    = 16 * 128;
+inline constexpr int kValueRows  = 32 * 128;
+inline constexpr int kChannels   = 2 * kKeyRows + kValueRows;
 inline constexpr int kParentRows = kChannels + kValueRows;
 
 // Prevalidated convolution operands for a single physical column. Snapshot writes to
@@ -27,7 +27,7 @@ struct ProjectedDecode {
 };
 
 void fp8_projected_decode(const Tensor& x, const Weight& weight, const Tensor& q, const Tensor& k,
-                           const Tensor& v, const Tensor& z, ProjectedDecode conv,
-                           hipStream_t stream);
+                          const Tensor& v, const Tensor& z, ProjectedDecode conv,
+                          hipStream_t stream);
 
 } // namespace ninfer::ops::r9700::gdn

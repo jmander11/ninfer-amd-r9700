@@ -2,6 +2,7 @@
 
 #include "runtime/contract/types.h"
 #include "runtime/generation/adaptive_draft.h"
+#include "ninfer/ops/qwen4_mtp.h"
 #include "ninfer/ops/sampling.h"
 #include "targets/qwen4/impl/model_view.h"
 #include "targets/qwen4/impl/runtime/ple_feeder_upload.h"
@@ -101,17 +102,27 @@ public:
     [[nodiscard]] SpecResult speculate(std::span<const SpecRow> rows, int width,
                                        std::span<const std::uint32_t> draft_caps,
                                        DeviceEventTimer* timer);
-    void resolve_speculation(std::span<const std::uint32_t> counts);
+    // settle=false leaves the commit queued on the compute stream: the next round, and every
+    // consumer that uses or is ordered after that stream, follows it.
+    void resolve_speculation(std::span<const std::uint32_t> counts, bool settle = true);
     // Fatal shutdown/abort only: detach the owning transaction before any lane is closed.
     void abandon_speculation();
     [[nodiscard]] std::size_t dflash_state_bytes() const;
     [[nodiscard]] std::size_t dflash_workspace_bytes() const;
+
+    [[nodiscard]] std::size_t fitq_scratch_bytes() const noexcept { return fitq_scratch_.size(); }
+
+    // Memory report only: the speculation regions counted in the runtime figure, and the
+    // device buffers that are not.
+    void memory_parts(std::vector<LayoutPart>& runtime, std::vector<LayoutPart>& uncounted) const;
 
 private:
     friend class ProgramParityAccess;
     friend class Program;
     void flush_prefill_taps(int lane);
     struct Speculation;
+    void enable_low_bit_draft_head(int bits); // 4 or 2; no effect without a drafter
+    int draft_head_bits_ = 0;
     void capture_spec_graphs(std::span<const QsaAppendRequest> members);
     void enqueue_proposal(int width, int rows);
     void enqueue_verify(int width, int rows, QsaAppendBatch& append,
@@ -121,6 +132,18 @@ private:
                            std::span<int> safe);
     struct Chunk;
     void capture_tap(int layer, const Chunk& c);
+    // With the MTP companion (model_.mtp). The stem pairs each token with the residual one
+    // position earlier: `lead` supplies it for a row's first column (indexed through
+    // lead_slots when given), the panel's own residual for the others.
+    void mtp_stem(const Tensor& ids, const Weight& table, const Tensor& residual,
+                  const Tensor& lead, const Tensor* lead_slots, int width, int first, Tensor& out);
+    // Appends the MTP layer's K/V and index keys of every column of a finished trunk panel.
+    void mtp_history(const Chunk& c, const Tensor& ids, const Weight& table, const Tensor& lead,
+                     const Tensor* lead_slots, QsaAppendBatch& append);
+    // K serial greedy draft steps from the lanes' committed residuals; drafts is I32 [K,B].
+    void enqueue_mtp_drafts(const Tensor& anchors, const Tensor& frontiers, Tensor& drafts,
+                            Tensor& selector_ids, Tensor& selector_q);
+    void retain_mtp_hidden(const Tensor& residual_column, int lane);
     void append_prefill_taps(int first, int count);
 
     struct Chunk {
@@ -129,6 +152,7 @@ private:
         Tensor residual, input, output, write_scale;
         Tensor valid, ple_slots, taps;
         bool* writes_possible = nullptr;
+        bool inject_pending   = false; // output and write_scale still belong in the residual
 
         [[nodiscard]] int tokens() const { return width * rows; }
 
@@ -146,10 +170,15 @@ private:
                         QsaAppendBatch* qsa, const ops::QsaAppendPanel& panel,
                         int max_visible_tokens, int trace_first, const PrefillTrace* trace);
     void ple(Chunk& chunk, const Tensor& rows);
+    [[nodiscard]] bool dense_a8(const Chunk& c) const;
+    void mixer_output(Chunk& c, const Tensor& x, const Weight& w);
     void gdn_mixer(int layer, Chunk& chunk);
     void qsa_mixer(int layer, Chunk& chunk, QsaAppendBatch& append,
                    const ops::QsaAppendPanel& panel, int max_visible_tokens);
     void moe(int layer, Chunk& chunk);
+    // Hyper-connection read of the next block, together with the previous block's inject.
+    void connect(Chunk& chunk, const ops::HyperConnectionWeights& weights);
+    void settle_inject(Chunk& chunk);
     Tensor head(const Tensor& residual, int first, int count);
     void score_chunk(const Tensor& residual, std::span<const std::int32_t> targets,
                      std::span<float> logprobs, int position, const PrefillTrace* trace,
@@ -170,6 +199,8 @@ private:
     hipStream_t stream_;
     int max_chunk_;
     ops::MoeActivationProfile profile_;
+    bool dense_a8_         = false;
+    bool block_score_bf16_ = false;
     ops::QsaSelectBudget select_budget_;
     ForwardLayout layout_;
     DeviceBuffer backing_;
@@ -177,6 +208,9 @@ private:
     PinnedHostBuffer embedding_stage_, append_lanes_, append_results_, positions_stage_;
     PinnedHostBuffer decode_ingress_, decode_ple_rows_;
     PleRowUploads uploads_;
+    DeviceBuffer hc_chain_;
+    DeviceBuffer fitq_scratch_; // for the model's FITQ dense matrices, lent to them
+    std::unique_ptr<DeviceBuffer> mtp_expert_table_;
     std::unique_ptr<ExpertRouteProfile> route_profile_;
     std::vector<std::unique_ptr<QsaAppendGraph>> decode_graphs_;
     std::unique_ptr<Speculation> spec_;

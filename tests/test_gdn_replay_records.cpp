@@ -210,6 +210,39 @@ int main() {
     failures += expect_size(static_cast<std::size_t>(records.spec.record_capacity), 5,
                             "independent record capacity");
 
+    // A BF16 recurrent pool has the same geometry at half the bytes; convolution is unchanged.
+    ninfer::LayoutBuilder bf16_builder;
+    auto bf16_spec            = state_layout.spec;
+    bf16_spec.recurrent_dtype = ninfer::DType::BF16;
+    const auto bf16_layout    = ninfer::plan_linear_attention_state_pool(bf16_builder, bf16_spec);
+    const std::size_t bf16_bytes = bf16_builder.finish(256);
+    auto bf16_backing            = make_backing(bf16_bytes);
+    ninfer::LinearAttentionStatePool bf16_state({bf16_backing.get(), bf16_bytes}, bf16_layout);
+    const auto bf16_all = bf16_state.all_layers_view();
+    failures += expect(bf16_all.recurrent_layer0.dtype == ninfer::DType::BF16 &&
+                           bf16_state.recurrent_slot(2, 6).dtype == ninfer::DType::BF16 &&
+                           state.recurrent_slot(2, 6).dtype == ninfer::DType::FP32,
+                       "recurrent pool dtype differs from its spec");
+    failures += expect_size(bf16_state.recurrent_slot_bytes() * 2, state.recurrent_slot_bytes(),
+                            "BF16 recurrent slot bytes");
+    failures += expect_size(bf16_state.recurrent_host_image_bytes() * 2,
+                            state.recurrent_host_image_bytes(), "BF16 recurrent image bytes");
+    failures += expect_size(bf16_state.conv_host_image_bytes(), state.conv_host_image_bytes(),
+                            "BF16-state conv image bytes");
+    failures += expect_size(bf16_state.recurrent[0].bytes() * 2, state.recurrent[0].bytes(),
+                            "BF16 recurrent layer bytes");
+    failures += expect_size(static_cast<std::size_t>(bf16_all.recurrent_layer_stride_bytes),
+                            static_cast<std::byte*>(bf16_state.recurrent[1].data) -
+                                static_cast<std::byte*>(bf16_state.recurrent[0].data),
+                            "BF16 recurrent layer stride");
+    bf16_spec.recurrent_dtype = ninfer::DType::I32;
+    failures += expect_throw(
+        [&] {
+            ninfer::LayoutBuilder invalid;
+            (void)ninfer::plan_linear_attention_state_pool(invalid, bf16_spec);
+        },
+        "unsupported recurrent dtype");
+
     const ninfer::Tensor saved = state.conv[1];
     state.conv[1].data         = state.conv[0].data;
     failures += expect_throw([&] { (void)state.all_layers_view(); }, "invalid layer stride");

@@ -143,7 +143,7 @@ void CyclicKVCache::copy_lane_to_host(std::int32_t lane, void* dst, hipStream_t 
 }
 
 void CyclicKVCache::pack_lane(std::int32_t lane, void* dst, hipMemcpyKind kind,
-                             hipStream_t stream) const {
+                              hipStream_t stream) const {
     if (lane < 0 || lane >= lane_capacity_) {
         throw std::out_of_range("Cyclic KV lane is out of range");
     }
@@ -154,11 +154,9 @@ void CyclicKVCache::pack_lane(std::int32_t lane, void* dst, hipMemcpyKind kind,
     for (std::size_t layer = 0; layer < k_.size(); ++layer) {
         Tensor source_k = k_[layer].slice(3, lane, 1);
         Tensor source_v = v_[layer].slice(3, lane, 1);
-        HIP_CHECK(
-            hipMemcpyAsync(out, source_k.data, source_k.bytes(), kind, stream));
+        HIP_CHECK(hipMemcpyAsync(out, source_k.data, source_k.bytes(), kind, stream));
         out += source_k.bytes();
-        HIP_CHECK(
-            hipMemcpyAsync(out, source_v.data, source_v.bytes(), kind, stream));
+        HIP_CHECK(hipMemcpyAsync(out, source_v.data, source_v.bytes(), kind, stream));
         out += source_v.bytes();
     }
 }
@@ -168,7 +166,7 @@ void CyclicKVCache::copy_lane_from_host(const void* src, std::int32_t lane, hipS
 }
 
 void CyclicKVCache::unpack_lane(const void* src, std::int32_t lane, hipMemcpyKind kind,
-                               hipStream_t stream) {
+                                hipStream_t stream) {
     if (lane < 0 || lane >= lane_capacity_) {
         throw std::out_of_range("Cyclic KV lane is out of range");
     }

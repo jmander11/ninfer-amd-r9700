@@ -12,6 +12,8 @@ The engine source is distributed under Apache-2.0; see the root `LICENSE` and ex
 
 LQ4 is this port's quantized artifact format. It is not an official Qwen release. A distributed artifact should carry its source model/draft notices, conversion receipt, checksum and recipe description alongside the weights. Engine licensing does not replace those notices. See `model-artifact.md` for the selected file.
 
+- [FITQ](https://github.com/Morrowmake/fitq) and [Morrowmake/Qwen4-35B-A3B-FITQ2-3.75bpw](https://huggingface.co/Morrowmake/Qwen4-35B-A3B-FITQ2-3.75bpw): the weight format and the checkpoint behind the optional FITQ 2.0 weights of Qwen4-35B-A3B.
+
 ## Included and build-time dependencies
 
 Vendored code retains its notices in the following files:

@@ -16,7 +16,8 @@ inline ninfer::targets::qwen4::NgramHashConstants artifact_constants(const char*
     using ninfer::artifact::Reader;
     using ninfer::targets::qwen4::NgramHashConstants;
     const Reader reader(path);
-    check(reader.identity().model_id == "qwen4-35b-a3b" && reader.identity().weights_id == "nvfp4-fp8",
+    check(reader.identity().model_id == "qwen4-35b-a3b" &&
+              reader.identity().weights_id == "nvfp4-fp8",
           "wrong Qwen4 PLE artifact");
     NgramHashConstants result;
     const auto read = [&](const char* name, auto& out) {

@@ -73,8 +73,9 @@ void causal_swa(const Tensor& q, const Tensor& query_k, const Tensor& query_v,
                 SwaContextExecutionEnvelope envelope, WorkspaceArena& workspace, Tensor& out,
                 hipStream_t stream);
 
-[[nodiscard]] std::size_t causal_swa_workspace_capacity_bytes(
-    SwaContextExecutionEnvelope envelope, std::int32_t min_tokens, std::int32_t max_tokens,
-    std::int32_t batch_size);
+[[nodiscard]] std::size_t causal_swa_workspace_capacity_bytes(SwaContextExecutionEnvelope envelope,
+                                                              std::int32_t min_tokens,
+                                                              std::int32_t max_tokens,
+                                                              std::int32_t batch_size);
 
 } // namespace ninfer::ops

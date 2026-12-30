@@ -98,7 +98,7 @@ int qwen4_startup_matrix() {
     errors += check(
         rejects(true, {"--spec", "dflash", "--draft-tokens", "0", "--adaptive-draft"},
                 "adaptive ceiling") &&
-            rejects(true, {"--spec", "none", "--draft-tokens", "0"}, "require DFlash2") &&
+            rejects(true, {"--spec", "none", "--draft-tokens", "0"}, "require --spec dflash") &&
             rejects(false, {"--kv-cache", "fp8-int4"}, "nvfp4 or tq-k4-v3") &&
             rejects(false, {"--max-context", "64", "--max-concurrency", "2", "--kv-capacity", "64"},
                     "one page per lane") &&
@@ -121,8 +121,36 @@ int qwen4_startup_matrix() {
         rejects(false, {"--spec", "dflash"}, "requires an artifact with a DFlash2 companion") &&
             rejects(true, {"--lm-head-draft"}, "full DFlash head") &&
             rejects(true, {"--dflash-verify-width", "8"}, "does not expose verify width") &&
-            rejects(true, {"--spec", "mtp"}, "MTP is not supported"),
+            rejects(true, {"--spec", "mtp", "--draft-tokens", "6"}, "fixed --draft-tokens") &&
+            rejects(true, {"--spec", "mtp", "--adaptive-draft"}, "fixed --draft-tokens") &&
+            rejects(true, {"--spec", "mtp", "--dflash-p-less-draft-temperature", "0.4"},
+                    "requires --spec dflash") &&
+            rejects(false, {"--draft-head", "q4"}, "requires --spec dflash or --spec mtp") &&
+            rejects(true, {"--spec", "none", "--draft-head", "q4"}, "requires --spec dflash"),
         "Qwen4 accepted missing companion or an unsupported head/width");
+    errors += check(
+        !cli(false, {}).qwen4.prefix_checkpoint_memory &&
+            cli(false, {"--prefix-checkpoint-memory", "host"}).qwen4.prefix_checkpoint_memory ==
+                PrefixCheckpointMemory::Host &&
+            cli(false, {"--prefix-checkpoint-memory", "device"}).qwen4.prefix_checkpoint_memory ==
+                PrefixCheckpointMemory::Device &&
+            rejects(false, {"--prefix-checkpoint-memory", "ram"}, "must be device or host"),
+        "Qwen4 --prefix-checkpoint-memory did not parse as device or host");
+    errors +=
+        check(!cli(false, {}).qwen4.gdn_state &&
+                  cli(false, {"--gdn-state", "fp32"}).qwen4.gdn_state == GdnStateFormat::FP32 &&
+                  cli(false, {"--gdn-state", "bf16"}).qwen4.gdn_state == GdnStateFormat::BF16 &&
+                  rejects(false, {"--gdn-state", "fp16"}, "must be fp32 or bf16"),
+              "Qwen4 --gdn-state did not parse as fp32 or bf16");
+    const auto mtp    = cli(true, {"--spec", "mtp"});
+    const auto mtp_k5 = cli(false, {"--spec", "mtp", "--draft-tokens", "5", "--draft-head", "q4"});
+    errors += check(mtp.speculative.backend == SpeculativeBackend::Mtp &&
+                        mtp.speculative.draft_tokens == 3 && !mtp.speculative.adaptive_draft &&
+                        mtp_k5.speculative.draft_tokens == 5 &&
+                        mtp_k5.qwen4.draft_head == DraftHead::Q4 &&
+                        cli(true, {"--draft-head", "q4"}).qwen4.draft_head == DraftHead::Q4 &&
+                        cli(true, {"--draft-head", "q2"}).qwen4.draft_head == DraftHead::Q2,
+                    "Qwen4 MTP did not resolve to fixed K");
     return errors;
 }
 

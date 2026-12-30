@@ -34,8 +34,7 @@ void require_hidden(const Tensor& hidden, std::int32_t tokens, std::int32_t batc
         throw std::invalid_argument("dflash2_path_select: hidden must be contiguous BF16");
     }
     if ((hidden.ne[0] != kDflash2PathSelectHidden && hidden.ne[0] != 2048) ||
-        hidden.ne[1] != tokens ||
-        hidden.ne[2] != batch || hidden.ne[3] != 1) {
+        hidden.ne[1] != tokens || hidden.ne[2] != batch || hidden.ne[3] != 1) {
         throw std::invalid_argument(
             "dflash2_path_select: hidden must have a registered [D,T,B] geometry");
     }
@@ -273,8 +272,8 @@ void dflash2_path_select(const Tensor& logits, const Tensor& hidden,
     const DeviceSpan proj_span = workspace.alloc_bytes(hidden_proj_bytes(tokens, batch));
     Tensor hidden_proj(proj_span.data, DType::BF16, {kDflash2PathSelectRank, tokens * batch});
     if (qwen4) {
-        linear_packed_sequences(hidden.view({2048, tokens * batch}), hidden_projection,
-                                 hidden_proj, workspace, stream, tokens);
+        linear_packed_sequences(hidden.view({2048, tokens * batch}), hidden_projection, hidden_proj,
+                                workspace, stream, tokens);
     } else {
         project_hidden(hidden, hidden_projection, hidden_proj, tokens, batch, workspace, stream);
     }
@@ -282,10 +281,10 @@ void dflash2_path_select(const Tensor& logits, const Tensor& hidden,
     if (qwen4) {
         auto partial = workspace.alloc_bytes(qwen4_partial_bytes(tokens, batch));
         detail::qwen4_dflash2_column_topk_launch(logits, static_cast<unsigned*>(partial.data),
-                                                topk.cand_val, topk.cand_idx, stream);
+                                                 topk.cand_val, topk.cand_idx, stream);
     } else {
         detail::dflash2_column_topk_launch(logits, topk.cand_val, topk.cand_idx, logit_token_ids,
-                                          stream);
+                                           stream);
     }
     detail::dflash2_path_select_launch(topk.cand_val, topk.cand_idx, hidden_proj, pred_code,
                                        succ_code, anchors, logical_positions, path, tokens, batch,

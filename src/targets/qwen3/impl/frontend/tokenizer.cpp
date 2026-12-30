@@ -611,9 +611,7 @@ void for_each_unicode_qwen_word(std::string_view text, TokenizerMode mode, Emit&
             punctuation(cp)) {
             std::size_t end = i;
             if (spans[end].value == ' ') { ++end; }
-            while (end < spans.size() && punctuation(spans[end].value)) {
-                ++end;
-            }
+            while (end < spans.size() && punctuation(spans[end].value)) { ++end; }
             while (end < spans.size() && is_newline(spans[end].value)) { ++end; }
             emit(text.substr(begin_offset, span_end_offset(text, spans, end) - begin_offset));
             i = end;
@@ -817,7 +815,10 @@ void append_bpe_ids(std::vector<int>& ids, std::string_view text, bool has_bpe_m
     for_each_qwen_word(normalized, mode, [&](std::string_view word) {
         if (!exceptions.empty()) {
             const auto it = exceptions.find(word);
-            if (it != exceptions.end()) { ids.push_back(it->second); return; }
+            if (it != exceptions.end()) {
+                ids.push_back(it->second);
+                return;
+            }
         }
         append_bpe_word(ids, word, pair_table, byte_to_intern_id, intern_emit_ids, scratch);
     });
@@ -1106,9 +1107,12 @@ EncodedText Tokenizer::encode(std::string_view text, std::optional<std::size_t> 
     }
 
     validate_literal_spans(text, literal_spans);
-    std::size_t literal = 0;
+    std::size_t literal         = 0;
     const auto append_unmatched = [&](std::size_t begin, std::size_t end) {
-        if (mode_ == TokenizerMode::Qwen3) { append_bpe(begin, end); return; }
+        if (mode_ == TokenizerMode::Qwen3) {
+            append_bpe(begin, end);
+            return;
+        }
         while (begin < end) {
             while (literal < literal_spans.size() && literal_spans[literal].end <= begin) {
                 ++literal;
@@ -1116,7 +1120,7 @@ EncodedText Tokenizer::encode(std::string_view text, std::optional<std::size_t> 
             std::size_t cut = end;
             if (literal < literal_spans.size()) {
                 const auto span = literal_spans[literal];
-                cut = std::min(end, span.begin > begin ? span.begin : span.end);
+                cut             = std::min(end, span.begin > begin ? span.begin : span.end);
             }
             append_bpe(begin, cut);
             begin = cut;
@@ -1132,9 +1136,7 @@ EncodedText Tokenizer::encode(std::string_view text, std::optional<std::size_t> 
         const std::size_t match_pos   = match->first;
         const int match_index         = match->second;
         const AddedToken& match_token = added_tokens_[static_cast<std::size_t>(match_index)];
-        if (match_pos > pos) {
-            append_unmatched(pos, match_pos);
-        }
+        if (match_pos > pos) { append_unmatched(pos, match_pos); }
 
         encoded.ids.push_back(match_token.id);
         pos = match_pos + match_token.content.size();
@@ -1161,8 +1163,8 @@ std::string Tokenizer::decode(std::span<const int> ids, DecodeOptions options) c
 std::string_view Tokenizer::decode_token_bytes(int id, bool skip_special_tokens) const {
     if (skip_special_tokens && is_special_token(id)) {
         // These checkpoint-special tokens are parsed by the output session, not discarded.
-        constexpr std::array<std::string_view, 4> framing{
-            "<think>", "</think>", "<tool_call>", "</tool_call>"};
+        constexpr std::array<std::string_view, 4> framing{"<think>", "</think>", "<tool_call>",
+                                                          "</tool_call>"};
         if (mode_ != TokenizerMode::Qwen4 ||
             std::find(framing.begin(), framing.end(), id_to_decoded_bytes_[id]) == framing.end()) {
             return {};

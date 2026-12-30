@@ -43,16 +43,16 @@ std::uint64_t HostMemoryBudget::bytes() const noexcept {
                     cgroup_headroom_bytes.value_or(std::numeric_limits<std::uint64_t>::max()));
 }
 
-void require_host_memory(const HostMemoryBudget& budget, std::uint64_t bytes,
-                         std::uint64_t reserve, std::string_view purpose) {
+void require_host_memory(const HostMemoryBudget& budget, std::uint64_t bytes, std::uint64_t reserve,
+                         std::string_view purpose) {
     if (bytes <= budget.bytes() && reserve <= budget.bytes() - bytes) { return; }
-    throw std::runtime_error(std::string(purpose) + ": " + std::to_string(bytes) +
-                             " bytes plus " + std::to_string(reserve) +
-                             " bytes reserve exceed available host memory (MemAvailable " +
-                             std::to_string(budget.mem_available_bytes) + ", cgroup headroom " +
-                             (budget.cgroup_headroom_bytes
-                                  ? std::to_string(*budget.cgroup_headroom_bytes)
-                                  : std::string("unlimited")) + ")");
+    throw std::runtime_error(
+        std::string(purpose) + ": " + std::to_string(bytes) + " bytes plus " +
+        std::to_string(reserve) + " bytes reserve exceed available host memory (MemAvailable " +
+        std::to_string(budget.mem_available_bytes) + ", cgroup headroom " +
+        (budget.cgroup_headroom_bytes ? std::to_string(*budget.cgroup_headroom_bytes)
+                                      : std::string("unlimited")) +
+        ")");
 }
 
 std::optional<std::string> cgroup_v2_group(std::string_view proc_self_cgroup) {
@@ -105,12 +105,12 @@ HostMemoryBudget host_memory_budget() {
             if (group) {
                 const std::filesystem::path root("/sys/fs/cgroup");
                 auto directory = root / std::filesystem::path(*group).relative_path();
-                directory = directory.lexically_normal();
+                directory      = directory.lexically_normal();
                 for (; directory == root || directory.string().starts_with("/sys/fs/cgroup/");
                      directory = directory.parent_path()) {
-                    const auto max = read_text(directory / "memory.max");
+                    const auto max     = read_text(directory / "memory.max");
                     const auto current = read_text(directory / "memory.current");
-                    const auto stat = read_text(directory / "memory.stat");
+                    const auto stat    = read_text(directory / "memory.stat");
                     if (max && current && stat) {
                         const auto remaining =
                             cgroup_memory_headroom(*max, *current, *stat, directory.string());

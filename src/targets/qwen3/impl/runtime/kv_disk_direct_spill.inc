@@ -14,6 +14,7 @@ bool KVDiskCache::begin_device_spill(const ExactDiskSource& source) {
     direct.session.emergency = true; // queue priority only; a restore claim still wins
     direct.session.direct_branch = source.branch;
     direct.state = source.state;
+    direct.host_state = source.host_state;
     for (std::size_t i = 0; i < source.heads.size(); ++i) {
         if (!source.heads[i].frontier) continue;
         if (source.headers[i].size() + source.state[i].size() != config_.fingerprint.qwen4->image_bytes)
@@ -97,13 +98,21 @@ void KVDiskCache::start_device_spill(std::unique_lock<std::mutex>& lock) {
             if (pending.headers[i].empty()) continue;
             auto* dst = static_cast<std::byte*>(direct_states_->data()) + i * bytes;
             std::ranges::copy(pending.headers[i], dst);
-            check_hip(hipMemcpyAsync(dst + pending.headers[i].size(), pending.state[i].data(),
-                                     pending.state[i].size(), hipMemcpyDeviceToHost,
-                                     direct_stream_),
-                      "copy direct KV spill state");
+            if (!pending.host_state[i])
+                check_hip(hipMemcpyAsync(dst + pending.headers[i].size(), pending.state[i].data(),
+                                         pending.state[i].size(), hipMemcpyDeviceToHost,
+                                         direct_stream_),
+                          "copy direct KV spill state");
             session.exact_images[i] = {dst, bytes};
         }
         check_hip(hipStreamSynchronize(direct_stream_), "complete direct KV state spill");
+        // Host images were complete at begin_device_spill and are immutable like the rest.
+        for (std::size_t i = 0; i < pending.headers.size(); ++i) {
+            if (pending.headers[i].empty() || !pending.host_state[i]) continue;
+            std::memcpy(static_cast<std::byte*>(direct_states_->data()) + i * bytes +
+                            pending.headers[i].size(),
+                        pending.state[i].data(), pending.state[i].size());
+        }
         transfer.finish();
         lock.lock();
         if (!worker_prepare_cancelled_.load(std::memory_order_acquire)) {

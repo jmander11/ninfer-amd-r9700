@@ -37,7 +37,7 @@ Tensor kernel(const artifact::MaterializedArtifact& materialized, artifact::Obje
 } // namespace
 
 std::optional<DflashCompanionPlan> bind_dflash_companion(artifact::Binder& binder,
-                                                       artifact::TensorPlacement placement) {
+                                                         artifact::TensorPlacement placement) {
     if (!binder.contains("dflash/feature_projection")) { return std::nullopt; }
     const auto bind_bf16 = [&](std::string_view name, std::initializer_list<std::uint64_t> shape) {
         return artifact::bind_tensor(binder, name, NumericFormat::BF16, shape, placement);
@@ -45,36 +45,40 @@ std::optional<DflashCompanionPlan> bind_dflash_companion(artifact::Binder& binde
     const auto bind_matrix = [&](std::string_view name, int rows, int columns) {
         const auto object = artifact::bind_tensor(binder, name, NumericFormat::NVFP4,
                                                   {u64(rows), u64(columns)}, placement);
-        return DflashMatrixPlan{object, rows, columns, artifact::nvfp4_weight_divisor(binder, object)};
+        return DflashMatrixPlan{object, rows, columns,
+                                artifact::nvfp4_weight_divisor(binder, object)};
     };
     DflashCompanionPlan plan;
     plan.feature_projection = bind_matrix("dflash/feature_projection", kHidden, kDflashFeatures);
-    plan.context_norm = bind_bf16("dflash/context_norm", {u64(kHidden)});
+    plan.context_norm       = bind_bf16("dflash/context_norm", {u64(kHidden)});
     for (std::size_t layer = 0; layer < plan.layers.size(); ++layer) {
         const std::string prefix = "dflash/layers/" + std::to_string(layer) + "/";
-        DflashLayerPlan& target = plan.layers.at(layer);
-        target.input_norm = bind_bf16(prefix + "input_norm", {u64(kHidden)});
-        target.query_key_value = bind_matrix(prefix + "attention/query_key_value",
-                                             kDflashQueryDim + 2 * kDflashKvDim, kHidden);
+        DflashLayerPlan& target  = plan.layers.at(layer);
+        target.input_norm        = bind_bf16(prefix + "input_norm", {u64(kHidden)});
+        target.query_key_value   = bind_matrix(prefix + "attention/query_key_value",
+                                               kDflashQueryDim + 2 * kDflashKvDim, kHidden);
         target.query_norm = bind_bf16(prefix + "attention/query_norm", {u64(kDflashHeadDim)});
-        target.key_norm = bind_bf16(prefix + "attention/key_norm", {u64(kDflashHeadDim)});
-        target.attention_output = bind_matrix(prefix + "attention/output", kHidden, kDflashQueryDim);
-        target.attention_kernel = bind_bf16(prefix + "attention_conv/base_kernel", {u64(kHidden), 2, 2});
+        target.key_norm   = bind_bf16(prefix + "attention/key_norm", {u64(kDflashHeadDim)});
+        target.attention_output =
+            bind_matrix(prefix + "attention/output", kHidden, kDflashQueryDim);
+        target.attention_kernel =
+            bind_bf16(prefix + "attention_conv/base_kernel", {u64(kHidden), 2, 2});
         target.attention_kernel_projection =
             bind_matrix(prefix + "attention_conv/kernel_projection", kKernelRows, kHidden);
         target.post_attention_norm = bind_bf16(prefix + "post_attention_norm", {u64(kHidden)});
-        target.gate_up = bind_matrix(prefix + "mlp/gate_up", 2 * kDflashIntermediate, kHidden);
-        target.down = bind_matrix(prefix + "mlp/down", kHidden, kDflashIntermediate);
+        target.gate_up    = bind_matrix(prefix + "mlp/gate_up", 2 * kDflashIntermediate, kHidden);
+        target.down       = bind_matrix(prefix + "mlp/down", kHidden, kDflashIntermediate);
         target.mlp_kernel = bind_bf16(prefix + "mlp_conv/base_kernel", {u64(kHidden), 2, 2});
         target.mlp_kernel_projection =
             bind_matrix(prefix + "mlp_conv/kernel_projection", kKernelRows, kHidden);
     }
     plan.final_norm = bind_bf16("dflash/final_norm", {u64(kHidden)});
-    plan.hidden_projection = bind_matrix("dflash/selector/hidden_projection", kSelectorRank, kHidden);
-    plan.predecessor_codebook = bind_bf16("dflash/selector/predecessor_codebook",
-                                          {u64(kSelectorRank), u64(kVocabRows)});
-    plan.successor_codebook = bind_bf16("dflash/selector/successor_codebook",
-                                        {u64(kSelectorRank), u64(kVocabRows)});
+    plan.hidden_projection =
+        bind_matrix("dflash/selector/hidden_projection", kSelectorRank, kHidden);
+    plan.predecessor_codebook =
+        bind_bf16("dflash/selector/predecessor_codebook", {u64(kSelectorRank), u64(kVocabRows)});
+    plan.successor_codebook =
+        bind_bf16("dflash/selector/successor_codebook", {u64(kSelectorRank), u64(kVocabRows)});
     return plan;
 }
 

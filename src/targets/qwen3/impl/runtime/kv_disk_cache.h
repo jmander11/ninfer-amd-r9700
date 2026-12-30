@@ -184,6 +184,8 @@ struct ExactDiskSource {
     std::span<const TokenId> ledger;
     std::array<ExactRamImage, 3> heads;
     std::array<std::span<const std::byte>, 3> state;
+    // The image is pinned host memory, already complete, instead of device memory.
+    std::array<bool, 3> host_state{};
     std::array<std::span<const std::byte>, 3> headers;
     const PagedKVAllocation* pages = nullptr;
     hipStream_t stream             = nullptr;
@@ -1544,6 +1546,7 @@ private:
         Phase phase = Phase::Requested;
         SpillSession session;
         std::array<std::span<const std::byte>, 3> state;
+        std::array<bool, 3> host_state{};
         std::array<std::vector<std::byte>, 3> headers;
         DeviceSpillResult result;
     };

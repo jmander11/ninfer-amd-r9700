@@ -48,21 +48,26 @@ __device__ __forceinline__ float wave_sum(float value) {
     return value;
 }
 
-__device__ __forceinline__ void load_state_row(const float* state, std::size_t base, int value_row,
+// `State` is the stored element of the persistent recurrent state: float, or hip_bfloat16 for a
+// BF16 pool (Qwen4 --gdn-state bf16). The recurrence itself always runs in FP32: a BF16 element
+// widens exactly on load and rounds to nearest even on store. With float both casts are no-ops.
+template <class State>
+__device__ __forceinline__ void load_state_row(const State* state, std::size_t base, int value_row,
                                                int sublane, float (&local)[kKeysPerThread]) {
 #pragma unroll
     for (int item = 0; item < kKeysPerThread; ++item) {
-        local[item] = state[base + static_cast<std::size_t>(value_row) * kDim + sublane +
-                            item * kThreadsPerRow];
+        local[item] = static_cast<float>(state[base + static_cast<std::size_t>(value_row) * kDim +
+                                               sublane + item * kThreadsPerRow]);
     }
 }
 
-__device__ __forceinline__ void store_state_row(float* state, std::size_t base, int value_row,
+template <class State>
+__device__ __forceinline__ void store_state_row(State* state, std::size_t base, int value_row,
                                                 int sublane, const float (&local)[kKeysPerThread]) {
 #pragma unroll
     for (int item = 0; item < kKeysPerThread; ++item) {
         state[base + static_cast<std::size_t>(value_row) * kDim + sublane + item * kThreadsPerRow] =
-            local[item];
+            static_cast<State>(local[item]);
     }
 }
 
@@ -151,10 +156,10 @@ struct RecordShared {
     float controls[kMaximumVerifyWidth][2];
 };
 
-template <bool Tree, bool Fold = false, int kValueHeads = 48, class Cta>
+template <bool Tree, bool Fold = false, int kValueHeads = 48, class Cta, class State>
 __device__ __forceinline__ void
 record_body(const Cta& cta, RecordShared& shared, const hip_bfloat16* q, const hip_bfloat16* k,
-            const hip_bfloat16* v, const float* g, const float* beta, const float* states,
+            const hip_bfloat16* v, const float* g, const float* beta, const State* states,
             const std::int32_t* valid_columns, const std::int32_t* initial_slots,
             const std::int32_t* parent_index, float* tree_states, hip_bfloat16* key_record,
             hip_bfloat16* value_record, float* gate_record, hip_bfloat16* output, int width,
@@ -233,7 +238,7 @@ record_body(const Cta& cta, RecordShared& shared, const hip_bfloat16* q, const h
                                    alpha * local[item]);
         }
         if (source.columns > 0)
-            store_state_row(const_cast<float*>(states),
+            store_state_row(const_cast<State*>(states),
                             static_cast<std::size_t>(initial) * slot_stride + state_head, value_row,
                             sublane, local);
         // Reuse the same LDS for the current round only after all waves finish folding.
@@ -399,10 +404,10 @@ record_head_body(const Cta& cta, RecordHeadShared<Threads, MaxWidth>& shared, co
     }
 }
 
-template <bool Tree, int kValueHeads = 48>
+template <bool Tree, int kValueHeads = 48, class State = float>
 __global__ __launch_bounds__(kOrdinaryBlock, 1) void record_kernel(
     const hip_bfloat16* q, const hip_bfloat16* k, const hip_bfloat16* v, const float* g,
-    const float* beta, const float* states, const std::int32_t* valid_columns,
+    const float* beta, const State* states, const std::int32_t* valid_columns,
     const std::int32_t* initial_slots, const std::int32_t* parent_index, float* tree_states,
     hip_bfloat16* key_record, hip_bfloat16* value_record, float* gate_record, hip_bfloat16* output,
     int width, int slots, float scale, CacheWarm warm, unsigned work_ctas) {

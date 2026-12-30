@@ -553,17 +553,17 @@ __global__ __launch_bounds__(kBlock) void gated_rmsnorm_sigmoid_kernel(
     const hip_bfloat16* input, const hip_bfloat16* weight, const hip_bfloat16* gate,
     hip_bfloat16* output, std::uint32_t features, std::uint32_t rows, float eps) {
     const std::uint32_t lane = threadIdx.x & 31U;
-    const std::uint32_t row = blockIdx.x * (kBlock / 32U) + threadIdx.x / 32U;
+    const std::uint32_t row  = blockIdx.x * (kBlock / 32U) + threadIdx.x / 32U;
     if (row >= rows) return;
     const std::size_t base = static_cast<std::size_t>(row) * features;
-    float sum = 0.0F;
+    float sum              = 0.0F;
     for (std::uint32_t d = lane; d < features; d += 32U) {
         const float x = float(input[base + d]);
-        sum = fmaf(x, x, sum);
+        sum           = fmaf(x, x, sum);
     }
     const float inv = rsqrtf(wave_sum(sum) / static_cast<float>(features) + eps);
     for (std::uint32_t d = lane; d < features; d += 32U) {
-        const float z = float(gate[base + d]);
+        const float z       = float(gate[base + d]);
         const float sigmoid = 1.0F / (1.0F + expf(-z));
         output[base + d] = hip_bfloat16(float(input[base + d]) * inv * float(weight[d]) * sigmoid);
     }

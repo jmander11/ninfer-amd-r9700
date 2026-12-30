@@ -261,7 +261,10 @@ class ConversionTest(unittest.TestCase):
                     convert.validate_only(model, artifact)
                     # The old fusion produced these same all-zero words despite a shifted
                     # partition (and a dropped V row for QSA), or a non-BF16 source.
-                    for counts, dtype in ((bad_counts, torch.bfloat16), (row_counts, torch.float32)):
+                    for counts, dtype in (
+                        (bad_counts, torch.bfloat16),
+                        (row_counts, torch.float32),
+                    ):
                         tensors = {
                             name: torch.zeros((rows, 4), dtype=dtype if i == 0 else torch.bfloat16)
                             for i, (name, rows) in enumerate(zip(plan.sources, counts, strict=True))

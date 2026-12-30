@@ -16,6 +16,8 @@
 #include <string_view>
 #include <vector>
 
+#include <unistd.h>
+
 namespace {
 
 using ninfer::artifact::NumericFormat;
@@ -157,7 +159,7 @@ void test_registered_sizes() {
 void test_expert_and_companion_layouts() {
     using namespace ninfer::artifact;
     // tools.artifact.layouts.expert_tiles_geometry / block_scale_geometry on these shapes.
-    const auto bank = expert_tiles_geometry(std::array<std::uint64_t, 3>{10240, 2048, 512});
+    const auto bank      = expert_tiles_geometry(std::array<std::uint64_t, 3>{10240, 2048, 512});
     const auto companion = block_scale_geometry(std::array<std::uint64_t, 2>{256, 128});
     if (bank.gate_up_chunks != 512 || bank.down_chunks != 256 || bank.record_bytes != 1769472 ||
         bank.encoded_bytes != 18119393280ULL || companion.code_plane_bytes != 16384 ||
@@ -171,23 +173,32 @@ void test_expert_and_companion_layouts() {
     expect_artifact_error(
         [&] { (void)block_scale_geometry(std::array<std::uint64_t, 2>{128, 96}); },
         "partial NVFP4 K tile");
-    expect_artifact_error([&] {
-        (void)expert_tiles_geometry(
-            std::array{std::numeric_limits<std::uint64_t>::max(), std::uint64_t{128},
-                       std::uint64_t{128}});
-    }, "overflowing expert bank");
+    expect_artifact_error(
+        [&] {
+            (void)expert_tiles_geometry(std::array{std::numeric_limits<std::uint64_t>::max(),
+                                                   std::uint64_t{128}, std::uint64_t{128}});
+        },
+        "overflowing expert bank");
 
-    auto directory = normative_directory();
+    auto directory       = normative_directory();
     directory["objects"] = Json::array({
-        {{"name", "records"}, {"kind", "tensor"}, {"shape", {2, 256, 128}},
-         {"format", "E2M1G16_E4M3FN"}, {"layout", "moe-expert-tiles-v1"},
-         {"offset", 0}, {"bytes", 110592}},
-        {{"name", "companion"}, {"kind", "tensor"}, {"shape", {256, 128}},
-         {"format", "NVFP4"}, {"layout", "blockscale-k16-m128x4-v1"},
-         {"offset", 110592}, {"bytes", 18436}},
+        {{"name", "records"},
+         {"kind", "tensor"},
+         {"shape", {2, 256, 128}},
+         {"format", "E2M1G16_E4M3FN"},
+         {"layout", "moe-expert-tiles-v1"},
+         {"offset", 0},
+         {"bytes", 110592}},
+        {{"name", "companion"},
+         {"kind", "tensor"},
+         {"shape", {256, 128}},
+         {"format", "NVFP4"},
+         {"layout", "blockscale-k16-m128x4-v1"},
+         {"offset", 110592},
+         {"bytes", 18436}},
     });
-    auto fixture = write_fixture(directory, "qwen4_layouts");
-    const auto patch = [&](std::uint64_t offset, std::span<const char> raw) {
+    auto fixture         = write_fixture(directory, "qwen4_layouts");
+    const auto patch     = [&](std::uint64_t offset, std::span<const char> raw) {
         std::fstream file(fixture.path, std::ios::binary | std::ios::in | std::ios::out);
         file.seekp(static_cast<std::streamoff>(4096 + 110592 + offset));
         file.write(raw.data(), static_cast<std::streamsize>(raw.size()));
@@ -196,8 +207,8 @@ void test_expert_and_companion_layouts() {
     const auto divisor = [&] {
         const Reader reader(fixture.path);
         Binder binder(reader);
-        const auto handle = bind_device_tensor(binder, "companion", NumericFormat::NVFP4,
-                                               {256, 128});
+        const auto handle =
+            bind_device_tensor(binder, "companion", NumericFormat::NVFP4, {256, 128});
         return nvfp4_weight_divisor(binder, handle);
     };
     patch(18432, std::array{'\0', '\0', '\xc0', '\x3f'}); // FP32 1.5
@@ -206,15 +217,18 @@ void test_expert_and_companion_layouts() {
         const Reader reader(fixture.path);
         // Normative SHA-256 inputs from Python json.dumps and hashlib, including the divisor
         // in the partial N128 selection. The bank has no matrix row selection.
-        const auto whole_records = std::array{TensorContentSelection{"records", std::nullopt}};
+        const auto whole_records   = std::array{TensorContentSelection{"records", std::nullopt}};
         const auto whole_companion = std::array{TensorContentSelection{"companion", std::nullopt}};
-        const auto last_tile = std::array{TensorContentSelection{"companion", {{128, 128}}}};
+        const auto last_tile       = std::array{TensorContentSelection{"companion", {{128, 128}}}};
         if (reader.tensor_content_identity(whole_records) !=
-                "tensor-sha256-v1:e6044998f3246ba3417fc2b2b46de01dac46abbfce951e21da49ca39b71ab1c0" ||
+                "tensor-sha256-v1:"
+                "e6044998f3246ba3417fc2b2b46de01dac46abbfce951e21da49ca39b71ab1c0" ||
             reader.tensor_content_identity(whole_companion) !=
-                "tensor-sha256-v1:625dfa805f35d2d406d90370787eeb869bc0b728fac70f85885c0970052ef220" ||
+                "tensor-sha256-v1:"
+                "625dfa805f35d2d406d90370787eeb869bc0b728fac70f85885c0970052ef220" ||
             reader.tensor_content_identity(last_tile) !=
-                "tensor-sha256-v1:350ab0210b734e5143132264a10f20b71c4e723c9c5a1f99f45da8eea74bf392") {
+                "tensor-sha256-v1:"
+                "350ab0210b734e5143132264a10f20b71c4e723c9c5a1f99f45da8eea74bf392") {
             throw std::runtime_error("Qwen4 tensor content identity mismatch");
         }
         for (const auto selection : {TensorContentSelection{"records", {{0, 1}}},
@@ -233,25 +247,25 @@ void test_expert_and_companion_layouts() {
     expect_artifact_error([&] { (void)divisor(); }, "zero NVFP4 matrix divisor");
 
     directory["objects"][1]["format"] = "E2M1G16_E4M3FN";
-    auto invalid = write_fixture(directory, "wrong_companion_format");
+    auto invalid                      = write_fixture(directory, "wrong_companion_format");
     expect_artifact_error([&] { Reader reader(invalid.path); }, "expert format in NVFP4 layout");
 }
 
 void test_retained_direct_file() {
     using ninfer::test::artifact_fixture::TemporaryArtifact;
-    auto directory = normative_directory();
-    directory["objects"] = Json::array({directory["objects"][0]});
+    auto directory                    = normative_directory();
+    directory["objects"]              = Json::array({directory["objects"][0]});
     directory["objects"][0]["offset"] = 256;
-    directory["objects"][0]["bytes"] = 4096 - 256;
-    const auto original = write_fixture(directory, "direct_original");
+    directory["objects"][0]["bytes"]  = 4096 - 256;
+    const auto original               = write_fixture(directory, "direct_original");
     // Same identity and file size; the old offset lands on different bytes in this file.
     directory["objects"][0]["offset"] = 0;
-    directory["objects"][0]["bytes"] = 4096;
-    auto prefix = directory["objects"][0];
-    prefix["bytes"] = 256;
-    prefix["name"] = "prefix";
+    directory["objects"][0]["bytes"]  = 4096;
+    auto prefix                       = directory["objects"][0];
+    prefix["bytes"]                   = 256;
+    prefix["name"]                    = "prefix";
     directory["objects"][0]["offset"] = 256;
-    directory["objects"][0]["bytes"] = 4096 - 256;
+    directory["objects"][0]["bytes"]  = 4096 - 256;
     directory["objects"].insert(directory["objects"].begin(), prefix);
     const auto replacement = write_fixture(directory, "direct_replacement");
     const TemporaryArtifact link{original.path.string() + ".link"};
@@ -360,11 +374,36 @@ void test_common_validation() {
     }
 }
 
+void test_file_content_identity() {
+    const auto dir =
+        std::filesystem::temp_directory_path() / ("ninfer-content-" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    const auto write = [&](const char* name, std::string_view bytes) {
+        std::ofstream(dir / name, std::ios::binary) << bytes;
+        return dir / name;
+    };
+    using Files   = std::vector<std::filesystem::path>;
+    const auto id = [](const Files& files) {
+        return ninfer::artifact::Reader::file_content_identity(files);
+    };
+    const auto a = write("a", "header|weights one"), b = write("b", "header|weights two"),
+               copy = write("copy", "header|weights one");
+    const bool ok =
+        id({a}) == id({copy}) && id({a}) != id({b}) && id({a}) != id({a, b}) &&
+        id({a, b}) != id({b, a}) &&
+        id({write("ab", "ab"), write("c", "c")}) != id({write("a1", "a"), write("bc", "bc")});
+    std::filesystem::remove_all(dir);
+    if (!ok) {
+        throw std::runtime_error("file content identity ignores contents, order or bounds");
+    }
+}
+
 } // namespace
 
 int main() {
     try {
         test_registered_sizes();
+        test_file_content_identity();
         test_expert_and_companion_layouts();
         test_normative_fixture();
         test_retained_direct_file();

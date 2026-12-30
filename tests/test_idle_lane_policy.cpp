@@ -11,7 +11,9 @@ using namespace std::chrono_literals;
 
 int main() try {
     using Clock = IdleLanePolicy::Clock;
-    auto check = [](bool ok) { if (!ok) throw std::runtime_error("idle policy ownership or deadline"); };
+    auto check  = [](bool ok) {
+        if (!ok) throw std::runtime_error("idle policy ownership or deadline");
+    };
     const auto now = Clock::now();
     IdleLanePolicy policy(3s);
     policy.idle(0, now);
@@ -45,6 +47,7 @@ int main() try {
     check(!disabled.deadline() && !disabled.due(now + 1s, true));
     return 0;
 } catch (const std::exception& error) {
+
     std::cerr << error.what() << '\n';
     return 1;
 }

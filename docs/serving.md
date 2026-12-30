@@ -22,14 +22,16 @@ and its matching external INT8 row table:
   --host 127.0.0.1 --port 8081 --max-context 8192 --max-concurrency 1
 ```
 
-Qwen4 supports 1–12 resident requests, prefill chunks of 1–16,384 (default 2048), and G16
+Qwen4 supports 1–16 resident requests (1–12 with DFlash), prefill chunks of 1–16,384 (default 2048), and G16
 `nvfp4` (default) or `tq-k4-v3` KV. The server sizes the pool automatically by default, keeping
 all routed experts in VRAM. The native 1,048,576-token per-request limit does not imply that
 all lanes fit that context. See [measured capacity](performance.md#qwen4-capacity-table-io-and-tiers). `--spec auto` is the Qwen4 default: adaptive full-head DFlash2
 through K7 on a companion bundle, or ordinary generation on a base artifact. Use `--spec none`
-to disable speculation or `--spec dflash --draft-tokens N` for fixed K in 0–7. Qwen4 uses
+to disable speculation or `--spec dflash --draft-tokens N` for fixed K in 0–7. `--spec mtp
+--draft-tokens N` (K in 1–5) drafts with the checkpoint's MTP layer on an artifact with the `mtp/`
+companion; it is the faster backend from four requests up. Qwen4 uses
 whole prefill chunks, not mixed forwards. It supports exact prefix reuse and the optional KV RAM
-and disk tiers, including idle expiry; it does not support Vision, MTP, or public context
+and disk tiers, including idle expiry; it does not support Vision or public context
 checkpoint ladders or capture. A public capture request returns `context_checkpoint_unavailable`.
 With the server above, a client can use the same Chat endpoint as 27B:
 
@@ -567,7 +569,7 @@ curl http://127.0.0.1:8080/v1/models \
 | `--kv-disk-capacity off\|N` | SSD KV prefix-cache capacity in MiB of allocated pack extents; `off` disables the tier | `off` |
 | `--kv-disk-location PATH` | directory for the SSD page store; required iff `--kv-disk-capacity` is enabled | unset |
 | `--kv-disk-compress off\|zstd` | zstd-1 on new GDN/hidden/cyclic writes; KV pages stay uncompressed | `off` |
-| `--max-concurrency N` | maximum resident requests; logical lifetime count remains bounded by concurrency plus pending capacity; 27B `1..16` with `none` or `mtp`, `1..12` with DFlash; Qwen4 `1..12` on all routes | `1` |
+| `--max-concurrency N` | maximum resident requests; logical lifetime count remains bounded by concurrency plus pending capacity; 27B `1..16` with `none` or `mtp`, `1..12` with DFlash; Qwen4 `1..16` with `none` or `mtp`, `1..12` with DFlash | `1` |
 | `--max-pending-requests N` | additional requests allowed to wait for admission | `16` |
 | `--pending-timeout-ms N` | maximum preparation-plus-admission wait | `300000` |
 | `--prefill-chunk N` | 27B: a multiple of 128 in [128,8192]; Qwen4: [1,16384] | `2048` |
@@ -580,17 +582,22 @@ curl http://127.0.0.1:8080/v1/models \
 | `--response-store-location DIR` | optional directory for restart-persistent Responses history | unset (process-local) |
 | `--response-store-max-records N` | maximum locally retained Responses objects | `1024` |
 | `--response-store-max-mib N` | total local Response envelope/Item/context budget | `256` |
-| `--spec auto\|none\|mtp\|dflash` | speculative backend (`auto` Qwen4-only; `mtp` 27B-only) | 27B `dflash`; Qwen4 `auto` |
+| `--spec auto\|none\|mtp\|dflash` | speculative backend (`auto` Qwen4-only; `mtp` on Qwen4 needs the `mtp/` companion) | 27B `dflash`; Qwen4 `auto` |
 | `--draft-tokens N` | 27B MTP `1..5`, DFlash2 `1..7`; Qwen4 DFlash fixed `0..7`, adaptive ceiling `1..7` | `7` with DFlash; required with MTP |
 | `--adaptive-draft` | 27B: DFlash `{3..N}` with `N>=5` and MTP `{3,4,5}`; Qwen4: selects a captured K0–K7 arm against measured yield and time, with the configured ceiling. An explicit Qwen4 `--draft-tokens N` is fixed unless `--adaptive-draft` is supplied | on with default DFlash; off with MTP |
 | `--no-adaptive-draft` | use the fixed `--draft-tokens` length instead of adapting | off |
 | `--dflash-verify-width N` | 27B-only DFlash2 chain verify width `W=k+1`, `2..8` | auto |
 | `--dflash-p-less-draft-temperature T` | Pins the DFlash2 draft temperature `0..2` for p-less requests: drafts are drawn from the 16-candidate path-select softmax at `T` and verified against that proposal, so output stays exactly the p-less target distribution. `0` drafts greedily. Unset, the engine calibrates it online per p-less `--temperature` and draft length: every chain round scores eight candidate temperatures against the verified target distribution and the next round uses the best ([model §8](maintainer/qwen3.8-27b-model.md#8-dflash2-block-diffusion-draft-model)) | calibrated |
-| `--lm-head-draft` / `--no-lm-head-draft` | toggle the 27B optimized proposal head; Qwen4 requires full head | on with 27B DFlash |
+| `--lm-head-draft` / `--no-lm-head-draft` | toggle the 27B optimized proposal head; Qwen4 uses `--draft-head` instead | on with 27B DFlash |
 | `--ngram-table FILE` | required matching external INT8 n-gram table on Qwen4 | unset |
 | `--ngram-ram-capacity off\|MiB` | Qwen4 scale-ranked n-gram subset in ordinary RAM, separate from KV RAM | `off` |
 | `--qsa-select-budget 512\|1024\|2048` | Qwen4 selection budget in complete four-token blocks | `512` |
 | `--expert-prefill-activation a16\|a8` | Qwen4 routed-expert prefill activation; decode and verify use A16 | `a16` |
+| `--dense-prefill-activation a16\|a8` | Qwen4 mixer projections in prefill chunks of 1,024 or more tokens; `a8` is lossy and faster | `a16` |
+| `--prefill-block-score fp32\|bf16` | Qwen4 block-score products in prefill panels wider than eight tokens; `bf16` is lossy and faster | `fp32` |
+| `--draft-head full\|q4\|q2` | Qwen4 proposal head for DFlash and MTP drafts; `q4` and `q2` are a 4-bit and a 2-bit copy with exact re-scoring of the leading candidates (rounds of at most 16 draft columns, 243 or 122 MiB more VRAM) | `full` |
+| `--prefix-checkpoint-memory host\|device` | Qwen4 prefix checkpoint images (two per request slot, about 62 MiB each): pinned host memory, or VRAM; same results | `host` |
+| `--gdn-state fp32\|bf16` | Qwen4 storage of the GDN recurrent state; `bf16` is lossy, halves the state (60 to 30 MiB per request slot) and takes 30 MiB off every prefix checkpoint and cached state image | `fp32` |
 | `--kv-idle-timeout SECONDS` | Qwen4 retained-lane expiry under whole-extent pressure; `0` disables; positive requires KV RAM | `30` with KV RAM, `0` otherwise |
 | `--kv-idle-headroom TOKENS` | Qwen4 idle-expiry free headroom, rounded up to whole extents | `200000` |
 | `--speculation-log FILE` | Qwen4 DFlash versioned round/request/timing trace | off |

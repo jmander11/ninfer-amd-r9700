@@ -12,7 +12,7 @@ namespace ninfer {
 
 // Host memory a startup check leaves available after the regions it admits, so that pinned or
 // prefaulted allocations do not drive the host into swap or the OOM killer.
-inline constexpr std::uint64_t kHostMemoryHeadroomBytes = std::uint64_t{4} << 30;
+inline constexpr std::uint64_t kHostMemoryHeadroomBytes = std::uint64_t{2} << 30;
 
 struct HostMemoryBudget {
     // MemAvailable from /proc/meminfo (host-wide, also inside a container).
@@ -34,8 +34,8 @@ struct HostMemoryBudget {
 [[nodiscard]] HostMemoryBudget host_memory_budget();
 
 // Rejects a startup allocation that would exhaust either host or cgroup headroom.
-void require_host_memory(const HostMemoryBudget& budget, std::uint64_t bytes,
-                         std::uint64_t reserve, std::string_view purpose);
+void require_host_memory(const HostMemoryBudget& budget, std::uint64_t bytes, std::uint64_t reserve,
+                         std::string_view purpose);
 
 // The cgroup v2 group path of a /proc/self/cgroup text (its "0::" line), or nullopt for a cgroup
 // v1-only process.

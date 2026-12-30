@@ -7,6 +7,7 @@
 #include "ninfer/ops/scalar.h"
 #include "ninfer/ops/token_logprobs.h"
 #include "runtime/contract/typical_cycle.h"
+#include "targets/qwen3/impl/frontend/tokenizer.h"
 #include "targets/qwen3/impl/runtime/score_index.h"
 #include "targets/qwen3/impl/runtime/kv_disk_cache.h"
 #include "runtime/engine/idle_lane_policy.h"
@@ -20,7 +21,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <functional>
 #include <unordered_map>
 #include <utility>
 
@@ -72,6 +75,37 @@ ProgramOptions sampler_already_allocated(ProgramOptions options) {
     return options;
 }
 
+// Startup memory report. Labels are summed, sorted largest first and printed in MiB.
+std::vector<LayoutPart> merged(const std::vector<LayoutPart>& parts) {
+    std::vector<LayoutPart> out;
+    for (const auto& part : parts) {
+        const auto same = std::ranges::find(out, part.label, &LayoutPart::label);
+        if (same == out.end())
+            out.push_back(part);
+        else
+            same->bytes += part.bytes;
+    }
+    std::ranges::stable_sort(out, std::greater{}, &LayoutPart::bytes);
+    return out;
+}
+
+std::string mib(std::size_t bytes) {
+    char text[32];
+    std::snprintf(text, sizeof(text), "%.1f", static_cast<double>(bytes) / (1U << 20));
+    return text;
+}
+
+// `floor`: smaller parts are left to the caller's remainder.
+std::string listed(const std::vector<LayoutPart>& parts, std::size_t floor, std::size_t& sum) {
+    std::string out;
+    for (const auto& part : merged(parts)) {
+        if (part.bytes < floor || part.bytes == 0) continue;
+        out += (out.empty() ? "" : ", ") + part.label + "=" + mib(part.bytes);
+        sum += part.bytes;
+    }
+    return out;
+}
+
 std::uint32_t window_end(std::uint32_t prompt, std::uint32_t output) {
     return prompt + std::max(output, 1U) - 1;
 }
@@ -109,7 +143,7 @@ struct EngineProgram::Impl {
         std::vector<std::uint64_t> hashes;
         std::vector<std::uint32_t> closures;
         std::optional<qwen3::RewriteCheckpointSpec> rewrite_spec, capture_rewrite;
-        std::optional<std::uint32_t> capture_system;
+        std::optional<std::uint32_t> capture_system, capture_reply;
         ContinuationHeader rewrite, rollback, staged;
         BeginSummary begin;
         std::uint32_t output_limit = 0, window_output = 0;
@@ -160,13 +194,20 @@ struct EngineProgram::Impl {
             numeric.emplace(opts.speculation_log, opts.draft_tokens.value_or(0),
                             opts.adaptive_draft);
         }
-        if (opts.reserve_kv_ram_bytes)
+        if (opts.reserve_kv_ram_bytes) {
             ram.emplace(opts.reserve_kv_ram_bytes, opts.system_prompt_limit);
+            ram->set_exact_geometry(
+                program.page_image_bytes(1), image_bytes(),
+                static_cast<std::size_t>(opts.context_tokens) * sizeof(TokenId) + kCountBytes);
+        }
         if (opts.disk_capacity) {
             auto computation =
                 "qsa-r9700-v1/" + std::to_string(static_cast<int>(opts.codec)) + "/g16/blocks4/" +
                 std::to_string(static_cast<int>(opts.select_budget)) + "/" +
                 std::to_string(static_cast<int>(opts.prefill_activation)) +
+                (opts.dense_prefill_a8 ? "/dense-a8" : "") +
+                (opts.block_score_bf16 ? "/score-bf16" : "") +
+                (opts.gdn_state_bf16 ? "/gdn-state-bf16" : "") + (opts.mtp ? "/mtp" : "") +
                 "/image/taps-next-read-v1/" + std::to_string(ContinuationHeader::kVersion) + "/" +
                 std::to_string(opts.draft_tokens.value_or(-1)) + "/" +
                 program.ngram_content_identity() + "/" + identity.frontend;
@@ -213,9 +254,8 @@ struct EngineProgram::Impl {
 
     void snapshot(std::uint32_t lane, int index, ContinuationHeader& header) {
         check_ledger(lane);
-        const auto image = program.checkpoint_storage(lane, index);
-        const auto next  = program.continuation_header(lane);
-        program.pack_continuation(lane, image, hipMemcpyDeviceToDevice, device.stream);
+        const auto next = program.continuation_header(lane);
+        program.save_checkpoint(lane, index);
         // Same-stream consumers are ordered; RAM readers wait on the compute frontier.
         header = next;
     }
@@ -770,7 +810,20 @@ PrefillStepResult EngineProgram::start_prefill_lane(std::uint32_t lane,
     }
     const bool cache_writable = entry.retain_resident && entry.execution.cache_write;
     entry.rollback            = {};
-    if (plan.captures_rollback()) self.snapshot(lane, 1, entry.rollback);
+    entry.capture_reply.reset();
+    if (plan.captures_rollback()) {
+        self.snapshot(lane, 1, entry.rollback);
+        // Within a tool turn the rewrite checkpoint stays at the turn's first reply. A client may
+        // send this reply back in other tokens, so the rollback moves up to its opener once the
+        // prompt is read: only the reply is read again then, not the prompt before it.
+        // The frontend lists no closure at the very end, where a prompt with thinking on stops.
+        const auto opener = data.token_ids.back() == qwen3::frontend_internal::kQwen4ThinkOpenId
+                                ? static_cast<std::uint32_t>(data.token_ids.size())
+                            : entry.closures.empty() ? 0U
+                                                     : entry.closures.back();
+        if (opener > reuse && (!plan.rewrite || opener > plan.rewrite->frontier))
+            entry.capture_reply = opener;
+    }
     entry.capture_system.reset();
     if (cache_writable && self.ram && self.options.system_prompt_limit &&
         data.system_prompt_frontier && *data.system_prompt_frontier > reuse &&
@@ -782,8 +835,10 @@ PrefillStepResult EngineProgram::start_prefill_lane(std::uint32_t lane,
     entry.prompt = std::move(data.token_ids);
     if (self.options.draft_tokens) {
         const auto k      = static_cast<std::uint32_t>(*self.options.draft_tokens);
-        entry.speculative = {
-            .backend = SpeculativeBackend::DFlash, .enabled = true, .draft_window = k};
+        entry.speculative = {.backend      = self.options.mtp ? SpeculativeBackend::Mtp
+                                                              : SpeculativeBackend::DFlash,
+                             .enabled      = true,
+                             .draft_window = k};
         entry.speculative.accepted_per_position.resize(k);
         entry.speculative.rounds_per_draft.resize(k + 1);
         entry.serial = request_id;
@@ -809,13 +864,18 @@ PrefillStepResult EngineProgram::advance_prefill_lane(std::uint32_t lane, bool) 
         if (split != entry.closures.end()) stop = std::min(stop, static_cast<std::size_t>(*split));
         const bool rewrite = entry.capture_rewrite && entry.capture_rewrite->frontier == stop;
         const bool system  = entry.capture_system == stop;
+        const bool reply   = entry.capture_reply == stop;
         const auto tokens  = std::span(entry.prompt).subspan(begin, stop - begin);
         static_cast<void>(self.program.prefill_chunk(
-            lane, tokens, rewrite || system || stop == entry.prompt.size()));
+            lane, tokens, rewrite || system || reply || stop == entry.prompt.size()));
         self.append_ledger(lane, tokens);
         if (rewrite) {
             self.snapshot(lane, 0, entry.rewrite);
             entry.rewrite_spec = std::exchange(entry.capture_rewrite, {});
+        }
+        if (reply) {
+            self.snapshot(lane, 1, entry.rollback);
+            entry.capture_reply.reset();
         }
         if (system) {
             const auto id = self.capture(lane, true, false, {});
@@ -868,8 +928,12 @@ BatchedGeneratedRound EngineProgram::decode_batch(std::span<const std::uint32_t>
             auto config =
                 self.make_config(lane, static_cast<int>(row), round.cycle_exclusions[row], false);
             if (config.p_less && config.temperature > 0)
+                // MTP keeps greedy drafts for p-less requests: measured, a sampled MTP draft
+                // accepts no more under the p-less law.
                 config.draft_temperature =
-                    self.options.draft_temperature.value_or(entry.draft_temperature);
+                    self.options.mtp
+                        ? 0.0F
+                        : self.options.draft_temperature.value_or(entry.draft_temperature);
             self.spec_rows[row] = {static_cast<int>(lane),
                                    entry.next_input,
                                    budgets[row].generated_tokens_remaining,
@@ -1027,7 +1091,11 @@ void EngineProgram::Impl::resolve_speculation(std::span<const std::uint32_t> mem
             (*log_rows)[row].prior = program.draft_evidence(members[row]);
         }
     }
-    program.resolve_speculation(accepted, spec_timing.timing_sample);
+    // A row that leaves the batch may have its state captured or its lane reused: settle first.
+    bool settle = false;
+    for (std::size_t row = 0; row < members.size(); ++row)
+        settle |= terminal[row] || accepted[row] == 0;
+    program.resolve_speculation(accepted, spec_timing.timing_sample, settle);
     for (std::size_t row = 0; row < members.size(); ++row) {
         const auto lane  = members[row];
         auto& entry      = lanes[lane];
@@ -1275,6 +1343,7 @@ EngineProgram::Impl::CaptureImage EngineProgram::Impl::capture_image(std::uint32
                            entry.hashes[entry.rollback.frontier]};
     }
     const auto mapped     = owner ? program.mapped_pages(lane) : pages_for_tokens(current.frontier);
+    exact.pages           = mapped;
     exact.page_bytes      = program.page_image_bytes(mapped);
     exact.image_bytes     = image_bytes();
     exact.live_tail_bytes = owner && tracks_counts(entry.execution.sampling) ? kCountBytes : 0;
@@ -1289,27 +1358,23 @@ std::uint64_t EngineProgram::Impl::capture(std::uint32_t lane, bool system, bool
         !program.continuation_ready(lane))
         return 0;
     const auto [current, exact, cut] = capture_image(lane, system, full, owner);
-    const auto mapped = owner ? program.mapped_pages(lane) : pages_for_tokens(current.frontier);
     device.order_copy_after_compute();
-    const auto enqueue = [&](auto pages, auto images, auto live_tail) {
-        program.pack_pages(lane, mapped, pages, device.copy_stream);
+    const auto enqueue = [&](const tier::ExactRamTarget& to) {
+        program.pack_pages(lane, to.pages, device.copy_stream);
         const std::array headers{current, entry.rewrite, entry.rollback};
         for (std::size_t i = 0; i < headers.size(); ++i) {
             if (!exact.images[i].frontier) continue;
-            auto image =
-                images.subspan(exact.image_count(i) * exact.image_bytes, exact.image_bytes);
+            const auto image = to.images[i];
             std::memset(image.data(), 0, ContinuationHeader::kStorageBytes);
             std::memcpy(image.data(), &headers[i], sizeof(ContinuationHeader));
             const auto payload = image.subspan(ContinuationHeader::kStorageBytes);
             if (i == 0 && !cut)
                 program.pack_continuation(lane, payload, hipMemcpyDeviceToHost, device.copy_stream);
             else
-                HIP_CHECK(hipMemcpyAsync(
-                    payload.data(), program.checkpoint_storage(lane, i == 2 ? 1 : 0).data(),
-                    payload.size(), hipMemcpyDeviceToHost, device.copy_stream));
+                program.read_checkpoint(lane, i == 2 ? 1 : 0, payload, device.copy_stream);
         }
-        if (!live_tail.empty()) {
-            HIP_CHECK(hipMemcpyAsync(live_tail.data(), counts(lane).data, live_tail.size(),
+        if (!to.live_tail.empty()) {
+            HIP_CHECK(hipMemcpyAsync(to.live_tail.data(), counts(lane).data, to.live_tail.size(),
                                      hipMemcpyDeviceToHost, device.copy_stream));
         }
     };
@@ -1461,9 +1526,7 @@ void EngineProgram::restore_ram_entry(std::uint32_t lane, std::uint64_t id,
                                        header, payload, view.pages, self.device);
         if (keep_rewrite) {
             const auto rewrite = view.image(1).subspan(ContinuationHeader::kStorageBytes);
-            HIP_CHECK(hipMemcpyAsync(self.program.checkpoint_storage(lane, 0).data(),
-                                     rewrite.data(), rewrite.size(), hipMemcpyHostToDevice,
-                                     self.device.copy_stream));
+            self.program.write_checkpoint(lane, 0, rewrite, self.device.copy_stream);
             entry.rewrite_spec = plan.rewrite;
         }
         entry.staged = header;
@@ -1663,8 +1726,49 @@ MemorySummary EngineProgram::memory_summary() const {
         out.kv_disk_entry_count = disk->entry_count;
     }
     out.kv_payload_bytes = plan_qsa_cache(layout, self.options.codec, mem.context_tokens, mem.pages,
-                                          self.options.lanes)
+                                          self.options.lanes, self.options.qsa_layers())
                                .storage.payload_bytes();
+
+    // The same terms as capacity_resolution()'s runtime reservation, by name.
+    constexpr std::size_t kListFloor = 8U << 20;
+    auto parts                       = mem.parts;
+    parts.push_back({"QSA page pool", mem.pool_bytes});
+    parts.push_back({"decode graphs (observed)", out.device_graph_observed_bytes});
+    parts.push_back({"driver allowance (reserved)", mem.startup.driver_allowance_bytes});
+    parts.push_back({"sampler (reserved)", mem.startup.sampler_bytes});
+    parts.push_back({"KV RAM registration (reserved)", mem.startup.ram_registration_bytes});
+    parts.push_back(
+        {"prefix checkpoint registration (reserved)", mem.startup.checkpoint_registration_bytes});
+    parts.push_back({"disk staging (reserved)", mem.startup.disk_staging_bytes});
+    parts.push_back({"sampler token counts", self.layout.counts.region.bytes});
+    parts.push_back({"sampler masks", self.layout.masks.region.bytes});
+    parts.push_back({"sampler logits", self.layout.logits.region.bytes});
+    parts.push_back({"sampler workspace", self.layout.workspace.bytes});
+    const auto runtime = mem.state_bytes + mem.forward_bytes + self.layout.bytes +
+                         out.device_graph_observed_bytes + mem.startup.device_reservation_bytes() +
+                         mem.pool_bytes;
+    std::size_t sum = 0, pool_sum = 0, phase_sum = 0, uncounted_sum = 0;
+    auto line = listed(parts, kListFloor, sum);
+    out.runtime_memory_report.push_back(
+        "runtime memory " + mib(runtime) +
+        " MiB by component (MiB; lanes=" + std::to_string(self.options.lanes) + "): " + line +
+        ", other=" + mib(runtime - std::min(runtime, sum)) + " (regions under " + mib(kListFloor) +
+        " MiB and padding)");
+    out.runtime_memory_report.push_back("QSA page pool by plane (MiB): " +
+                                        listed(mem.pool_parts, 0, pool_sum));
+    out.runtime_memory_report.push_back("forward workspace is the largest of its phases (MiB): " +
+                                        listed(mem.workspace_phases, 0, phase_sum));
+    line = listed(mem.uncounted, 0, uncounted_sum);
+    if (!line.empty())
+        out.runtime_memory_report.push_back("device buffers outside the runtime figure " +
+                                            mib(uncounted_sum) + " MiB (MiB): " + line);
+    std::size_t pinned_sum = 0;
+    line                   = listed(mem.pinned_host, 0, pinned_sum);
+    if (!line.empty())
+        out.runtime_memory_report.push_back(
+            "pinned host memory instead of VRAM " + mib(pinned_sum) + " MiB (MiB; 2 images x " +
+            std::to_string(self.options.lanes) + " lanes x " +
+            mib(self.program.continuation_layout().bytes) + "): " + line);
     return out;
 }
 
@@ -1675,10 +1779,10 @@ KvCapacityResolution EngineProgram::capacity_resolution(KvCapacityMode mode) con
     const auto min_pages  = std::max(lane_pages, static_cast<std::uint32_t>(self.options.lanes));
     const auto graph_bytes =
         mem.free_before_graphs - std::min(mem.free_before_graphs, mem.free_after_graphs);
-    const auto fixed = mem.state_bytes + mem.forward_bytes + self.layout.bytes + graph_bytes +
-                       mem.startup.device_reservation_bytes();
-    const auto min_pool =
-        qsa_pool_bytes(mem.context_tokens, self.options.codec, self.options.lanes, min_pages);
+    const auto fixed    = mem.state_bytes + mem.forward_bytes + self.layout.bytes + graph_bytes +
+                          mem.startup.device_reservation_bytes();
+    const auto min_pool = qsa_pool_bytes(mem.context_tokens, self.options.codec, self.options.lanes,
+                                         min_pages, self.options.qsa_layers());
     // Same decomposition for either placement order: charge only the resident portion
     // of the routed weights to the pre-runtime free budget, then charge every runtime cost.
     const auto after_weights = self.free_after_dense - mem.resident_expert_bytes;

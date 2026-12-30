@@ -43,8 +43,13 @@ def load_panel(path):
         if mode not in ("diagnostic", "nll", "needle"):
             raise ValueError(f"{seq['name']}: unsupported evidence mode {mode}")
         tokens = np.load(path.parent / seq["tokens"], allow_pickle=False)
-        if (tokens.dtype != np.dtype("<i4") or tokens.shape != (seq["length"],)
-                or len(tokens) < 2 or tokens.min() < 0 or tokens.max() >= DOMAIN):
+        if (
+            tokens.dtype != np.dtype("<i4")
+            or tokens.shape != (seq["length"],)
+            or len(tokens) < 2
+            or tokens.min() < 0
+            or tokens.max() >= DOMAIN
+        ):
             raise ValueError(f"{seq['name']}: expected domain-valid little-endian I32 token vector")
         frontiers = seq["draft_frontiers"]
         if (frontiers and mode != "diagnostic") or any(not 0 <= f < len(tokens) for f in frontiers):
@@ -52,8 +57,12 @@ def load_panel(path):
         if mode == "diagnostic":
             rows = seq["kl_positions"]
             if not rows or rows != sorted(set(rows)) or rows[0] < 0 or rows[-1] >= len(tokens) - 1:
-                raise ValueError(f"{seq['name']}: KL positions must be sorted unique scored head rows")
-        if mode == "needle" and (len(seq["expected_ids"]) != 1 or not 0 <= seq["expected_ids"][0] < DOMAIN):
+                raise ValueError(
+                    f"{seq['name']}: KL positions must be sorted unique scored head rows"
+                )
+        if mode == "needle" and (
+            len(seq["expected_ids"]) != 1 or not 0 <= seq["expected_ids"][0] < DOMAIN
+        ):
             raise ValueError(f"{seq['name']}: expected one in-domain answer token")
         yield seq, tokens
 
@@ -68,7 +77,7 @@ def stable_topk(values, k):
     tied = values == cutoff
     for row in torch.where(tied.sum(-1) > (scores == cutoff).sum(-1))[0].tolist():
         n = int((scores[row] > cutoff[row]).sum())
-        ids[row, n:] = torch.where(tied[row])[0][:k - n]
+        ids[row, n:] = torch.where(tied[row])[0][: k - n]
     by_id = ids.argsort(dim=-1)
     ids = ids.gather(-1, by_id)
     scores = values.gather(-1, ids)

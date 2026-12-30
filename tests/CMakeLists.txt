@@ -618,3 +618,15 @@ set_tests_properties(ninfer_r9700_engine_cache_write_real_test PROPERTIES
 add_test(NAME ninfer_r9700_nonfinite_batch_qual COMMAND ninfer_r9700_nonfinite_batch_qual)
 set_tests_properties(ninfer_r9700_nonfinite_batch_qual PROPERTIES
   LABELS "r9700;real" SKIP_RETURN_CODE 77 TIMEOUT 600 RESOURCE_LOCK r9700_device)
+
+add_executable(ninfer_r9700_draft_head_q4_test ops/test_draft_head_q4.cpp)
+target_include_directories(ninfer_r9700_draft_head_q4_test PRIVATE
+  ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src)
+target_compile_options(ninfer_r9700_draft_head_q4_test PRIVATE -fno-fast-math -ffp-contract=off)
+target_link_libraries(ninfer_r9700_draft_head_q4_test PRIVATE ninfer_r9700_core)
+
+add_executable(ninfer_r9700_qwen4_mtp_test ops/test_qwen4_mtp.cpp)
+target_include_directories(ninfer_r9700_qwen4_mtp_test PRIVATE
+  ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src)
+target_compile_options(ninfer_r9700_qwen4_mtp_test PRIVATE -fno-fast-math -ffp-contract=off)
+target_link_libraries(ninfer_r9700_qwen4_mtp_test PRIVATE ninfer_r9700_core)

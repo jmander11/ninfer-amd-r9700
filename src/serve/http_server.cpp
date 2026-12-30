@@ -199,6 +199,9 @@ HttpServer::HttpServer(ServeOptions options)
         return new httplib::ThreadPool(worker_count, worker_count);
     };
     server_.set_payload_max_length(options_.max_request_bytes);
+    // A request body that pauses for longer is answered with an empty 400; the default is 5 s,
+    // which a poor network link exceeds.
+    server_.set_read_timeout(std::chrono::seconds(60));
     register_routes();
 }
 

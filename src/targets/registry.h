@@ -58,8 +58,8 @@ struct Qwen3_8_27BInstance {
 
 void validate_target_startup(const EngineOptions& options, TargetKind kind);
 
-using ActiveTarget = std::variant<std::unique_ptr<Qwen3_8_27BInstance>,
-                                  std::unique_ptr<qwen4_35b_a3b::Instance>>;
+using ActiveTarget =
+    std::variant<std::unique_ptr<Qwen3_8_27BInstance>, std::unique_ptr<qwen4_35b_a3b::Instance>>;
 
 struct ConstructedTarget {
     ActiveTarget active;

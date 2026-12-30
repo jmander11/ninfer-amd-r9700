@@ -5448,6 +5448,119 @@ int drive_scripted_recovery<CancellationProbe>(ConcurrentExecutor<CancellationPr
 
 } // namespace ninfer::runtime
 
+namespace {
+
+// Lane 0 keeps a finished conversation, lane 1 is empty. The request shares a prefix with lane 0
+// that the RAM tier may hold as well.
+class SharedPrefixProgram : public ProbeProgram {
+public:
+    static constexpr bool exact_continuation_admission = true;
+    std::uint32_t resident_reuse                       = 0;
+    std::uint32_t host_reuse                           = 0;
+    bool room                                          = true;
+
+    [[nodiscard]] AdmissionResources admission_capacity() const noexcept override {
+        return {2, 2, 0};
+    }
+
+    [[nodiscard]] ProbePlan plan_request_for_lane(std::uint32_t lane, const PreparedPrompt&,
+                                                  const ProbePlan& base) override {
+        auto plan                          = base;
+        plan.fields.reusable_prompt_tokens = lane == 0 ? resident_reuse : 0;
+        return plan;
+    }
+
+    [[nodiscard]] ProbePlan plan_ram_reuse(const PreparedPrompt&, const ProbePlan& base) override {
+        auto plan                          = base;
+        plan.fields.reusable_prompt_tokens = host_reuse;
+        plan.fields.reuse_source           = PrefixReuseSource::HostRam;
+        plan.fields.ram_entry_id           = host_reuse ? 7 : 0;
+        return plan;
+    }
+
+    [[nodiscard]] bool has_retained_lane(std::uint32_t lane) const noexcept override {
+        return lane == 0;
+    }
+
+    [[nodiscard]] bool can_admit_lane(std::uint32_t lane,
+                                      const ProbePlan&) const noexcept override {
+        return lane == 0 || room;
+    }
+
+    [[nodiscard]] bool
+    can_admit_lane_after_retained_eviction(std::uint32_t,
+                                           const ProbePlan&) const noexcept override {
+        return true;
+    }
+
+    void retire_lane(std::uint32_t) noexcept {}
+};
+
+struct SharedPrefixProbe {
+    struct Package : ProbePackage {
+        using Program = SharedPrefixProgram;
+    };
+
+    SharedPrefixProgram* program;
+    ProbeLoaded* loaded;
+    ProbeMemory request_memory;
+};
+
+} // namespace
+
+namespace ninfer::runtime {
+
+template <>
+int drive_scripted_recovery<SharedPrefixProbe>(ConcurrentExecutor<SharedPrefixProbe>& executor) {
+    using Executor = ConcurrentExecutor<SharedPrefixProbe>;
+    auto& program  = *executor.instance_.program;
+    auto& frontend = executor.instance_.loaded->frontend;
+    std::unique_lock lock(executor.execution_mutex_);
+    const auto choose = [&](std::uint32_t resident, std::uint32_t host, bool room) {
+        program.resident_reuse = resident;
+        program.host_reuse     = host;
+        program.room           = room;
+        auto prompt            = frontend.prepare(thinking_input());
+        auto output            = frontend.make_output_session(prompt, {});
+        auto summary           = prompt.summary();
+        ResolvedRequestOptions options;
+        options.execution.allow_prefix_reuse = true;
+        options.execution.cache_write        = true;
+        const auto execution                 = options.execution;
+        const auto now                       = Executor::Clock::now();
+        auto request                         = std::make_shared<Executor::Request>(
+            1, std::move(prompt), std::move(output), summary, 0, std::move(options),
+            OutputDelivery::TerminalOnly, now + std::chrono::seconds(5), now, HostInputLease{},
+            false);
+        request->base_plan.emplace(program.plan_request_base(request->prompt, execution));
+        const auto choice = executor.find_admission_lane(request);
+        return choice ? std::pair(choice->lane, choice->ram_entry_id != 0) : std::pair(~0U, false);
+    };
+    using Choice = std::pair<std::uint32_t, bool>;
+    int failures = check(choose(5, 5, true) == Choice(1, true),
+                         "a prefix RAM also holds displaced a resident conversation");
+    failures += check(choose(9, 5, true) == Choice(0, false),
+                      "a longer resident prefix lost to a shorter one in RAM");
+    failures += check(choose(5, 0, true) == Choice(0, false),
+                      "a resident prefix RAM does not hold was not reused");
+    failures += check(choose(5, 5, false) == Choice(0, false),
+                      "sparing a resident conversation evicted for its own lane");
+    return failures;
+}
+
+} // namespace ninfer::runtime
+
+int run_shared_prefix_admission(Frontend& frontend) {
+    SharedPrefixProgram program;
+    ProbeLoaded loaded{frontend};
+    SharedPrefixProbe instance{&program, &loaded, {}};
+    auto options            = engine_options();
+    options.max_concurrency = 2;
+    ninfer::runtime::ConcurrentExecutor<SharedPrefixProbe> executor(instance, ProbeDevice{},
+                                                                    options);
+    return ninfer::runtime::drive_scripted_recovery(executor);
+}
+
 int run_cancellation_boundaries(Frontend& qwen3) {
     const auto owned = resources(true);
     auto qwen4       = FrontendTestAccess::create_component(owned, false);
@@ -5757,6 +5870,7 @@ int main(int argc, char** argv) {
         };
         int failures = run_integrity_failure(frontend);
         failures += run_cancellation_boundaries(frontend);
+        failures += run_shared_prefix_admission(frontend);
         failures += run_scoring_availability(frontend, AvailabilityProgram::Fault::ScoreIo) +
                     run_scoring_availability(frontend, AvailabilityProgram::Fault::ScoreInvariant);
         failures += run_admission_credit_eviction(frontend);

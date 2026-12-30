@@ -53,4 +53,13 @@ void check_pool_aliases(const PagedKVPool& pool, const std::array<ByteRange, N>&
     for (std::size_t i = 0; i < pool.plane_count(); ++i) check(pool.plane(i));
 }
 
+// Pool storage and the pool's open-block ring.
+template <std::size_t N>
+void check_layer_aliases(const PagedKVPool& pool, DeviceSpan ring,
+                         const std::array<ByteRange, N>& ranges) {
+    check_pool_aliases(pool, ranges);
+    const auto r = range(ring.data, ring.bytes);
+    for (auto x : ranges) disjoint(r, x);
+}
+
 } // namespace ninfer::ops::qsa_detail

@@ -9,15 +9,15 @@ namespace ninfer::targets::qwen4 {
 class EngineProgram;
 struct RequestBasePlan;
 struct RequestPlan;
-}
+} // namespace ninfer::targets::qwen4
 
 namespace ninfer::targets::qwen4_35b_a3b {
 
 struct Package {
     static constexpr std::string_view target_key = "qwen4_35b_a3b";
-    using Program = qwen4::EngineProgram;
-    using RequestBasePlan = qwen4::RequestBasePlan;
-    using RequestPlan = qwen4::RequestPlan;
+    using Program                                = qwen4::EngineProgram;
+    using RequestBasePlan                        = qwen4::RequestBasePlan;
+    using RequestPlan                            = qwen4::RequestPlan;
 
     static void validate_identity(const artifact::ArtifactIdentity& identity);
     static void validate_options(const EngineOptions& options);
@@ -26,9 +26,10 @@ struct Package {
 
 struct Instance {
     using Package = qwen4_35b_a3b::Package;
+
     struct Loaded {
         Loaded(const artifact::Reader& reader, DeviceContext& device,
-               artifact::LoadProgress* progress, bool enable_dflash);
+               artifact::LoadProgress* progress, bool enable_dflash, bool enable_mtp = false);
         LoadedModel model;
         qwen3::Frontend frontend;
     };

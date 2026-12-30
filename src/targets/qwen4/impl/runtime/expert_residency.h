@@ -17,12 +17,14 @@ public:
     // Provision slots before streaming. The last partial chunk may be replaced on growth;
     // never call this once any slot has been filled or handed out.
     void grow_to(std::size_t records);
+
     [[nodiscard]] std::size_t records() const noexcept { return records_; }
 
     struct Slot {
         std::byte* host;
         std::uint64_t device;
     };
+
     // Tail slots are packed in layer-major order, skipping VRAM records.
     [[nodiscard]] Slot slot(std::size_t rank) const;
 
@@ -31,6 +33,7 @@ private:
         PinnedHostBuffer storage;
         std::uint64_t device;
     };
+
     std::vector<Chunk> chunks_;
     std::size_t records_ = 0;
 };

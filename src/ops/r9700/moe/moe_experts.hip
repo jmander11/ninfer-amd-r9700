@@ -13,6 +13,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <type_traits>
 
 namespace ninfer::ops {
@@ -75,11 +76,11 @@ ScratchLayout scratch_layout(int tokens) {
     const bool grouped = tokens > kDecodeMax;
     // Sum ceil(count_e/16) <= floor(routes/16) + E; each nonempty job uses at
     // least one assignment. The grid is fixed even when route contents change.
-    const int jobs      = grouped ? std::min(routes, routes / kTileTokens + kExperts) : 0;
-    const auto t        = static_cast<std::size_t>(tokens);
-    const auto gated    = (static_cast<std::size_t>(routes) + t) *
-                          kIntermediate * sizeof(std::uint16_t);
-    const auto schedule = gated;
+    const int jobs = grouped ? std::min(routes, routes / kTileTokens + kExperts) : 0;
+    const auto t   = static_cast<std::size_t>(tokens);
+    const auto gated =
+        (static_cast<std::size_t>(routes) + t) * kIntermediate * sizeof(std::uint16_t);
+    const auto schedule   = gated;
     const auto job_offset = align_up<kAlign>(schedule + sizeof(Schedule));
     const auto assignments =
         align_up<kAlign>(job_offset + static_cast<std::size_t>(jobs) * sizeof(Job));
@@ -88,7 +89,7 @@ ScratchLayout scratch_layout(int tokens) {
     const auto phase              = align_up<kAlign>(routed_end);
     const auto contribution_bytes = static_cast<std::size_t>(routes) * kHidden *
                                     (tokens <= kFp32Max ? sizeof(float) : sizeof(std::uint16_t));
-    const auto end = phase + contribution_bytes;
+    const auto end                = phase + contribution_bytes;
     return {jobs, schedule, job_offset, assignments, phase, end, end + t * kHidden * sizeof(float)};
 }
 
@@ -119,7 +120,7 @@ __device__ __forceinline__ int make_jobs(Group g, int count, int tile_tokens) {
         c += extra.x;
         j += extra.y;
     }
-    const int first           = c - count;
+    const int first = c - count;
     if (expert == kExperts - 1) g.schedule->jobs = j;
     for (int i = 0; i < jobs; ++i) {
         const int offset     = i * tile_tokens;
@@ -130,11 +131,11 @@ __device__ __forceinline__ int make_jobs(Group g, int count, int tile_tokens) {
 
 __global__ void plan(Group g, int buckets, int tile_tokens) {
     const int expert = static_cast<int>(threadIdx.x);
-    int count = 0;
+    int count        = 0;
     for (int b = 0; b < buckets; ++b) {
-        int& cell = g.hist[b * kExperts + expert];
+        int& cell   = g.hist[b * kExperts + expert];
         const int n = cell;
-        cell = count;
+        cell        = count;
         count += n;
     }
     g.schedule->first[expert] = make_jobs(g, count, tile_tokens);
@@ -341,25 +342,24 @@ __device__ __forceinline__ float dot_bf16(Bf16Fragment x, Bf16Fragment w, float 
 template <bool GateUp, int Waves, int Tokens>
 __global__ void decode_tiles(Compact p) {
     constexpr int columns = kColumns<GateUp>;
-    static_assert(columns % (Waves * kMoeChunkK) == 0 && Tokens <= Waves &&
-                  Tokens * kTop <= kWave);
-    const auto& r = p.routed;
+    static_assert(columns % (Waves * kMoeChunkK) == 0 && Tokens <= Waves && Tokens * kTop <= kWave);
+    const auto& r      = p.routed;
     const int group_id = static_cast<int>(blockIdx.y);
-    const bool shared = group_id == Tokens * kTop;
-    const int expert = shared ? 0 : expert_id(r.ids[group_id]);
-    const int tile = static_cast<int>(blockIdx.x);
-    const int tid = static_cast<int>(threadIdx.x);
-    const int wave = tid / kWave;
-    const int lane = tid % kWave;
-    const int row = lane / 4;
-    const int k0 = (lane % 4) * 32;
+    const bool shared  = group_id == Tokens * kTop;
+    const int expert   = shared ? 0 : expert_id(r.ids[group_id]);
+    const int tile     = static_cast<int>(blockIdx.x);
+    const int tid      = static_cast<int>(threadIdx.x);
+    const int wave     = tid / kWave;
+    const int lane     = tid % kWave;
+    const int row      = lane / 4;
+    const int k0       = (lane % 4) * 32;
     unsigned members{};
     if constexpr (Tokens > 1) {
         if (!shared) {
             // The first route to an expert computes all of its columns. In
             // particular, verification padding doesn't duplicate record reads.
             const bool match = lane < Tokens * kTop && expert_id(r.ids[lane]) == expert;
-            members = static_cast<unsigned>(__ballot(match));
+            members          = static_cast<unsigned>(__ballot(match));
             if (group_id != __ffs(static_cast<int>(members)) - 1) return;
         }
     }
@@ -374,7 +374,7 @@ __global__ void decode_tiles(Compact p) {
     };
     const auto matrix0 = GateUp ? p.gate : p.down;
     const auto matrix1 = GateUp ? p.up : p.down;
-    const auto base = shared ? nullptr : tile_address<GateUp>(r, expert, tile);
+    const auto base    = shared ? nullptr : tile_address<GateUp>(r, expert, tile);
     __shared__ ScaleLut lut[128];
     __shared__ float partial[Waves][Tokens][32];
     if (!shared) {
@@ -385,7 +385,7 @@ __global__ void decode_tiles(Compact p) {
 #pragma unroll
     for (int part = 0; part < columns / (Waves * kMoeChunkK); ++part) {
         const int chunk = wave + part * Waves;
-        const auto ptr = shared ? nullptr : base + chunk * kMoeNvfp4ChunkBytes;
+        const auto ptr  = shared ? nullptr : base + chunk * kMoeNvfp4ChunkBytes;
         U32x2 scales{};
         if (!shared) scales = record_load<U32x2>(ptr + 8 * lane);
 #pragma unroll
@@ -397,7 +397,7 @@ __global__ void decode_tiles(Compact p) {
                 const int s = slot(t);
                 if (s >= 0) {
                     const auto* x = GateUp ? r.x + t * kHidden : r.gated + s * kIntermediate;
-                    input[t] = load_activation(x, k);
+                    input[t]      = load_activation(x, k);
                 }
             }
             U32x4 codes{};
@@ -407,13 +407,13 @@ __global__ void decode_tiles(Compact p) {
                 Bf16Fragment w;
                 if (shared) {
                     const auto matrix = group < 2 ? matrix0 : matrix1;
-                    const int index = GateUp ? tile * 16 + 8 * (group % 2) + row
-                                             : tile * 32 + 8 * group + row;
+                    const int index =
+                        GateUp ? tile * 16 + 8 * (group % 2) + row : tile * 32 + 8 * group + row;
                     w = load_fp8(matrix.codes + index * columns + k);
                 } else {
                     const unsigned s = group < 2 ? scales.x : scales.y;
-                    const int shift = 16 * (group % 2) + 8 * (run / 2);
-                    w = decode(codes[group], s >> shift, lut);
+                    const int shift  = 16 * (group % 2) + 8 * (run / 2);
+                    w                = decode(codes[group], s >> shift, lut);
                 }
 #pragma unroll
                 for (int t = 0; t < Tokens; ++t)
@@ -444,11 +444,11 @@ __global__ void decode_tiles(Compact p) {
     };
     if constexpr (GateUp) {
         if (lane < 16) {
-            const int dst = tile * 16 + lane;
+            const int dst  = tile * 16 + lane;
             const float gs = shared ? p.gate.scales[dst] : r.scales[3 * expert];
             const float us = shared ? p.up.scales[dst] : r.scales[3 * expert + 1];
-            r.gated[a * kIntermediate + dst] = narrow(gated_value(reduce(lane) * gs,
-                                                                 reduce(lane + 16) * us));
+            r.gated[a * kIntermediate + dst] =
+                narrow(gated_value(reduce(lane) * gs, reduce(lane + 16) * us));
         }
     } else {
         const int dst = tile * 32 + lane;
@@ -464,28 +464,27 @@ __global__ void decode_tiles(Compact p) {
 // The routed and shared WMMA workgroups use the same fragment geometry,
 // but iterate the two physical layouts independently.
 template <bool GateUp>
-__device__ __forceinline__ void grouped_shared(Compact p, int first) {
-    const int lane = static_cast<int>(threadIdx.x) % kWave;
-    const int n    = lane % 16;
-    const int half = lane / 16;
-    const int tile = static_cast<int>(blockIdx.x) * kWaves + static_cast<int>(threadIdx.x) / kWave;
+__device__ __forceinline__ void grouped_shared(Compact p, int first, int tile) {
+    const int lane  = static_cast<int>(threadIdx.x) % kWave;
+    const int n     = lane % 16;
+    const int half  = lane / 16;
     const int slots = p.tokens * kTop;
-    const int size = min(kTileTokens, p.tokens - first);
+    const int size  = min(kTileTokens, p.tokens - first);
     const int token = first + (n < size ? n : 0);
-    const auto* x = GateUp ? p.routed.x + token * kHidden
-                           : p.routed.gated + (slots + token) * kIntermediate;
-    const int row0 = tile * (GateUp ? 16 : 32) + n;
-    const int row1 = GateUp ? row0 : row0 + 16;
+    const auto* x =
+        GateUp ? p.routed.x + token * kHidden : p.routed.gated + (slots + token) * kIntermediate;
+    const int row0     = tile * (GateUp ? 16 : 32) + n;
+    const int row1     = GateUp ? row0 : row0 + 16;
     const auto matrix0 = GateUp ? p.gate : p.down;
     const auto matrix1 = GateUp ? p.up : p.down;
     F32Fragment v0{};
     F32Fragment v1{};
     for (int k = 8 * half; k < kColumns<GateUp>; k += 16) {
-        const auto w0 = load_fp8(matrix0.codes + row0 * kColumns<GateUp> + k);
-        const auto w1 = load_fp8(matrix1.codes + row1 * kColumns<GateUp> + k);
+        const auto w0    = load_fp8(matrix0.codes + row0 * kColumns<GateUp> + k);
+        const auto w1    = load_fp8(matrix1.codes + row1 * kColumns<GateUp> + k);
         const auto input = load_activation(x, k);
-        v0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(input, w0, v0);
-        v1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(input, w1, v1);
+        v0               = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(input, w0, v0);
+        v1               = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(input, w1, v1);
     }
     const float s0 = matrix0.scales[row0];
     const float s1 = matrix1.scales[row1];
@@ -511,9 +510,11 @@ __device__ __forceinline__ void grouped_shared(Compact p, int first) {
 template <bool GateUp, bool Fp32>
 __global__ void verify_experts(Compact args, Group g) {
     const int shared_jobs = div_up(args.tokens, kTileTokens);
-    const int j = static_cast<int>(blockIdx.y) - shared_jobs;
+    const int j           = static_cast<int>(blockIdx.y) - shared_jobs;
     if (j < 0) {
-        grouped_shared<GateUp>(args, (j + shared_jobs) * kTileTokens);
+        grouped_shared<GateUp>(args, (j + shared_jobs) * kTileTokens,
+                               static_cast<int>(blockIdx.x) * kWaves +
+                                   static_cast<int>(threadIdx.x) / kWave);
         return;
     }
     if (j >= g.schedule->jobs) return;
@@ -572,6 +573,10 @@ __global__ void verify_experts(Compact args, Group g) {
     }
 }
 
+#include "ops/r9700/moe/moe_fitq.h"
+static_assert(kTiles<true> == (2 * kIntermediate / 128) * kWaves &&
+              kTiles<false> == (kHidden / 128) * kWaves);
+
 template <bool Fp32>
 __global__ void merge(const void* contributions, const float* shared_down,
                       const float* shared_scale, std::uint16_t* y) {
@@ -590,18 +595,125 @@ __global__ void merge(const void* contributions, const float* shared_down,
 }
 
 void launch_verify(Compact p, Group g, int max_jobs, hipStream_t stream) {
-    hipLaunchKernelGGL(plan_verify, dim3(1), dim3(kBlock), 0, stream, p.routed.ids,
-                       p.tokens * kTop, g);
+    hipLaunchKernelGGL(plan_verify, dim3(1), dim3(kBlock), 0, stream, p.routed.ids, p.tokens * kTop,
+                       g);
     HIP_CHECK(hipGetLastError());
     const auto launch = [&]<bool GateUp, bool Fp32>() {
         const dim3 grid(kTiles<GateUp> / kWaves, max_jobs + div_up(p.tokens, kTileTokens));
-        hipLaunchKernelGGL((verify_experts<GateUp, Fp32>), grid, dim3(kWaves * kWave), 0,
-                           stream, p, g);
+        hipLaunchKernelGGL((verify_experts<GateUp, Fp32>), grid, dim3(kWaves * kWave), 0, stream, p,
+                           g);
         HIP_CHECK(hipGetLastError());
     };
     launch.template operator()<true, true>();
-    if (p.tokens <= kFp32Max) launch.template operator()<false, true>();
-    else launch.template operator()<false, false>();
+    if (p.tokens <= kFp32Max)
+        launch.template operator()<false, true>();
+    else
+        launch.template operator()<false, false>();
+}
+
+// Decoding a tile costs more than in the NVFP4 path, so jobs widen sooner. Jobs of 128 assignments
+// are slower than 64 at every width (measured to 8192 tokens).
+constexpr int kFitqTile32At = 512;
+constexpr int kFitqTile64At = 1024;
+
+struct FitqLayout {
+    int panels;
+    int buckets;
+    int max_jobs;
+    std::size_t hist, schedule, jobs, assignments, ax, sx, gate_up, ag, sg, contributions;
+    std::size_t shared_down, bytes;
+};
+
+FitqLayout fitq_layout(int tokens) {
+    const auto t      = static_cast<std::size_t>(tokens);
+    const auto routes = t * kTop;
+    const auto value  = tokens <= kFp32Max ? sizeof(float) : sizeof(std::uint16_t);
+    FitqLayout l{};
+    l.panels         = tokens < kFitqTile32At ? 1 : (tokens < kFitqTile64At ? 2 : 4);
+    l.buckets        = div_up(tokens * kTop, kPrefillBucket);
+    l.max_jobs       = std::min(tokens * kTop, tokens * kTop / (16 * l.panels) + kExperts);
+    const auto alloc = [&](std::size_t size) {
+        const auto result = align_up<kAlign>(l.bytes);
+        l.bytes           = result + size;
+        return result;
+    };
+    // The shared expert keeps its BF16 gated rows after the routed slots, as in the other paths.
+    alloc((routes + t) * kIntermediate * sizeof(std::uint16_t));
+    l.hist          = alloc(static_cast<std::size_t>(l.buckets) * kExperts * sizeof(int));
+    l.schedule      = alloc(sizeof(Schedule));
+    l.jobs          = alloc(static_cast<std::size_t>(l.max_jobs) * sizeof(Job));
+    l.assignments   = alloc(routes * sizeof(int));
+    l.ax            = alloc(t * kHidden);
+    l.sx            = alloc(t * (kHidden / 128) * sizeof(float2));
+    l.gate_up       = alloc(routes * 2 * kIntermediate * value);
+    l.ag            = alloc(routes * kIntermediate);
+    l.sg            = alloc(routes * (kIntermediate / 128) * sizeof(float2));
+    l.contributions = alloc(routes * kHidden * value);
+    l.shared_down   = alloc(t * kHidden * sizeof(float));
+    return l;
+}
+
+void launch_fitq(Compact p, const MoeExpertBank& bank, std::byte* base, const FitqLayout& l,
+                 std::uint16_t* y, hipStream_t stream) {
+    const int routes = p.tokens * kTop;
+    Group g{reinterpret_cast<int*>(base + l.hist), reinterpret_cast<Schedule*>(base + l.schedule),
+            reinterpret_cast<Job*>(base + l.jobs), reinterpret_cast<int*>(base + l.assignments)};
+    if (p.tokens <= kVerifyMax) {
+        hipLaunchKernelGGL(plan_verify, dim3(1), dim3(kBlock), 0, stream, p.routed.ids, routes, g);
+    } else {
+        hipLaunchKernelGGL((prefill_counting_sort<false>), dim3(l.buckets), dim3(kBlock), 0, stream,
+                           p.routed.ids, routes, g);
+        HIP_CHECK(hipGetLastError());
+        hipLaunchKernelGGL(plan, dim3(1), dim3(kBlock), 0, stream, g, l.buckets, 16 * l.panels);
+        HIP_CHECK(hipGetLastError());
+        hipLaunchKernelGGL((prefill_counting_sort<true>), dim3(l.buckets), dim3(kBlock), 0, stream,
+                           p.routed.ids, routes, g);
+    }
+    HIP_CHECK(hipGetLastError());
+    const Fitq f{bank.fitq_side,
+                 bank.fitq_base,
+                 p.routed.table,
+                 p.routed.ids,
+                 p.routed.weights,
+                 p.routed.x,
+                 reinterpret_cast<std::int8_t*>(base + l.ax),
+                 reinterpret_cast<float2*>(base + l.sx),
+                 base + l.gate_up,
+                 reinterpret_cast<std::int8_t*>(base + l.ag),
+                 reinterpret_cast<float2*>(base + l.sg),
+                 p.routed.contributions,
+                 l.max_jobs,
+                 p.tokens};
+    const int shared_jobs = div_up(p.tokens, kTileTokens);
+    const auto run        = [&]<bool Fp32, int Panels>() {
+        const auto pass = [&]<bool GateUp>() {
+            constexpr int width = GateUp ? kHidden : kIntermediate;
+            const int items     = GateUp ? p.tokens : routes;
+            hipLaunchKernelGGL(
+                (fitq_rotate<!GateUp, Fp32>),
+                dim3(width / 128, std::min(items, kFitqRotateRows), div_up(items, kFitqRotateRows)),
+                dim3(128), 0, stream, f);
+            HIP_CHECK(hipGetLastError());
+            hipLaunchKernelGGL(
+                (fitq_experts<GateUp, Fp32, Panels>),
+                dim3((GateUp ? 2 * kIntermediate : kHidden) / 128, l.max_jobs + shared_jobs),
+                dim3(256), 0, stream, f, g, p);
+            HIP_CHECK(hipGetLastError());
+        };
+        pass.template operator()<true>();
+        pass.template operator()<false>();
+        hipLaunchKernelGGL((merge<Fp32>), dim3(kHidden / kBlock, p.tokens), dim3(kBlock), 0, stream,
+                           p.routed.contributions, p.shared_down, p.shared_scale, y);
+        HIP_CHECK(hipGetLastError());
+    };
+    if (p.tokens <= kFp32Max)
+        run.template operator()<true, 1>();
+    else if (l.panels == 1)
+        run.template operator()<false, 1>();
+    else if (l.panels == 2)
+        run.template operator()<false, 2>();
+    else
+        run.template operator()<false, 4>();
 }
 
 void require_profile(int tokens, MoeActivationProfile profile) {
@@ -612,21 +724,33 @@ void require_profile(int tokens, MoeActivationProfile profile) {
 
 } // namespace
 
+bool moe_fitq_enabled() {
+    static const bool enabled = std::getenv("NINFER_FITQ_EXPERTS") != nullptr;
+    return enabled;
+}
+
 std::size_t moe_experts_workspace_capacity_bytes(const MoeGeometry& geometry,
                                                  std::int32_t min_tokens, std::int32_t max_tokens,
                                                  MoeActivationProfile profile) {
     require_profile(max_tokens, profile);
     if (geometry != kQwen4Moe || min_tokens < 1 || min_tokens > max_tokens)
         throw std::invalid_argument("moe_experts: invalid geometry or workspace interval");
-    const bool a8 = profile == MoeActivationProfile::A8;
+    const bool a8   = profile == MoeActivationProfile::A8;
+    const bool fitq = moe_fitq_enabled();
     const auto size = [&](int t) {
-        return a8 || t > kVerifyMax ? prefill_layout(t, a8).bytes : scratch_layout(t).bytes;
+        const auto bytes =
+            a8 || t > kVerifyMax ? prefill_layout(t, a8).bytes : scratch_layout(t).bytes;
+        return fitq ? std::max(bytes, fitq_layout(t).bytes) : bytes;
     };
     // Check both sides of the compact/prefill, contribution and tile-width boundaries.
-    auto bytes = size(max_tokens);
-    for (const int boundary : {kFp32Max, kVerifyMax, 767, 2047})
+    auto bytes       = size(max_tokens);
+    const auto cover = [&](int boundary) {
         if (min_tokens <= boundary && max_tokens > boundary)
             bytes = std::max(bytes, size(boundary));
+    };
+    for (const int boundary : {kFp32Max, kVerifyMax, 767, 2047}) cover(boundary);
+    if (fitq)
+        for (const int boundary : {kFitqTile32At - 1, kFitqTile64At - 1}) cover(boundary);
     return bytes;
 }
 
@@ -652,11 +776,18 @@ void moe_experts(const Tensor& x, const Tensor& expert_ids, const Tensor& route_
         payload_range(bank.shared_up),
         payload_range(bank.shared_down)};
     const auto output  = detail::moe_tensor(y, DType::BF16, kHidden, tokens, shape_error);
-    const bool a8 = profile == MoeActivationProfile::A8;
-    const bool prefill = a8 || tokens > kVerifyMax;
-    const auto pf = prefill ? prefill_layout(tokens, a8) : PrefillLayout{};
-    const auto layout = prefill ? ScratchLayout{} : scratch_layout(tokens);
-    auto scope = workspace.scope();
+    const bool a8      = profile == MoeActivationProfile::A8;
+    const bool fitq    = bank.fitq_side != nullptr;
+    const bool prefill = !fitq && (a8 || tokens > kVerifyMax);
+    const auto pf      = prefill ? prefill_layout(tokens, a8) : PrefillLayout{};
+    const auto fl      = fitq ? fitq_layout(tokens) : FitqLayout{};
+    auto layout        = prefill || fitq ? ScratchLayout{} : scratch_layout(tokens);
+    if (fitq) {
+        layout.phase       = fl.contributions;
+        layout.shared_down = fl.shared_down;
+        layout.bytes       = fl.bytes;
+    }
+    auto scope         = workspace.scope();
     const auto storage = workspace.alloc_bytes(prefill ? pf.bytes : layout.bytes, kAlign);
     const auto scratch = detail::moe_range(storage.data, storage.bytes, shape_error);
     detail::moe_disjoint(output, scratch, alias_error);
@@ -689,15 +820,23 @@ void moe_experts(const Tensor& x, const Tensor& expert_ids, const Tensor& route_
                        static_cast<const float*>(w.scales)};
     };
     auto* shared_down = reinterpret_cast<float*>(base + layout.shared_down);
-    const Compact p{routed, view(bank.shared_gate), view(bank.shared_up),
-                    view(bank.shared_down), tokens, shared_down,
+    const Compact p{routed,
+                    view(bank.shared_gate),
+                    view(bank.shared_up),
+                    view(bank.shared_down),
+                    tokens,
+                    shared_down,
                     static_cast<const float*>(shared_scale.data)};
     if (prefill) {
         launch_prefill(p, base, pf, a8, static_cast<std::uint16_t*>(y.data), stream);
         return;
     }
+    if (fitq) {
+        launch_fitq(p, bank, base, fl, static_cast<std::uint16_t*>(y.data), stream);
+        return;
+    }
     if (tokens <= kDecodeMax) {
-        const int groups = tokens * kTop + 1;
+        const int groups      = tokens * kTop + 1;
         const auto launch_dot = [&]<int T>() {
             hipLaunchKernelGGL((decode_tiles<true, 8, T>), dim3(kTiles<true>, groups),
                                dim3(8 * kWave), 0, stream, p);
@@ -738,17 +877,17 @@ void moe_experts(const Tensor& x, const Tensor& expert_ids, const Tensor& route_
 void moe_activation_quantize(const Tensor& x, Tensor& codes, Tensor& scales, hipStream_t stream) {
     constexpr auto shape_error = "moe_activation_quantize: invalid shape, dtype or alignment";
     constexpr auto alias_error = "moe_activation_quantize: overlapping input or outputs";
-    const int tokens = x.ne[1];
+    const int tokens           = x.ne[1];
     require_profile(tokens, MoeActivationProfile::A8);
     const auto input = detail::moe_tensor(x, DType::BF16, kHidden, tokens, shape_error);
-    const auto c = detail::moe_tensor(codes, DType::FP8_E4M3FN, kHidden, tokens, shape_error);
-    const auto s = detail::moe_tensor(scales, DType::FP32, tokens, 1, shape_error);
+    const auto c     = detail::moe_tensor(codes, DType::FP8_E4M3FN, kHidden, tokens, shape_error);
+    const auto s     = detail::moe_tensor(scales, DType::FP32, tokens, 1, shape_error);
     detail::moe_disjoint(input, c, alias_error);
     detail::moe_disjoint(input, s, alias_error);
     detail::moe_disjoint(c, s, alias_error);
-    launch_quantize<kHidden>(static_cast<const std::uint16_t*>(x.data),
-                            {static_cast<std::uint8_t*>(codes.data), static_cast<float*>(scales.data)},
-                            tokens, stream);
+    launch_quantize<kHidden>(
+        static_cast<const std::uint16_t*>(x.data),
+        {static_cast<std::uint8_t*>(codes.data), static_cast<float*>(scales.data)}, tokens, stream);
 }
 
 } // namespace ninfer::ops

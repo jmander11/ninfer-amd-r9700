@@ -190,11 +190,15 @@ public:
 
     private:
         friend class Reader;
+
         explicit DirectFile(int fd) noexcept : fd_(fd) {}
+
         int fd_;
     };
 
     [[nodiscard]] DirectFile retain_direct_file() const;
+    // A direct-I/O handle to another immutable file (records kept outside the artifact).
+    [[nodiscard]] static DirectFile open_direct_file(const std::filesystem::path& path);
 
     explicit Reader(const std::filesystem::path& path);
     ~Reader();
@@ -215,6 +219,10 @@ public:
     // resources and unselected bytes are excluded.
     [[nodiscard]] std::string
     tensor_content_identity(std::span<const TensorContentSelection> selections) const;
+    // Digest of whole files that stand beside an artifact, in the given order: sizes and bytes,
+    // no names.
+    [[nodiscard]] static std::string
+    file_content_identity(std::span<const std::filesystem::path> files);
     std::uint64_t payload_offset() const noexcept;
     PayloadSpan payload(const ObjectDescriptor& object) const;
     PayloadSpan payload(std::string_view name) const;

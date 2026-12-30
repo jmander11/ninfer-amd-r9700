@@ -55,7 +55,7 @@ void gdn_gating(const Tensor& a, const Tensor& b, const Tensor& A_log, const Ten
                 Tensor& g, Tensor& beta, hipStream_t stream) {
     if (a.ne[1] <= 0) { throw std::invalid_argument("gdn_gating: T must be positive"); }
     const std::int32_t tokens = a.ne[1];
-    const std::int32_t heads = a.ne[0];
+    const std::int32_t heads  = a.ne[0];
     if ((heads != 32 && heads != 48) || stream == nullptr) {
         throw std::invalid_argument("gdn_gating: unsupported head count or null stream");
     }
@@ -69,14 +69,14 @@ void gdn_gating(const Tensor& a, const Tensor& b, const Tensor& A_log, const Ten
     HIP_CHECK(r9700::gdn::control_gates_bf16(
         static_cast<const hip_bfloat16*>(a.data), static_cast<const hip_bfloat16*>(b.data),
         static_cast<const float*>(A_log.data), static_cast<const float*>(dt_bias.data),
-        static_cast<float*>(g.data), static_cast<float*>(beta.data), static_cast<std::uint32_t>(heads),
-        static_cast<std::uint32_t>(tokens), stream));
+        static_cast<float*>(g.data), static_cast<float*>(beta.data),
+        static_cast<std::uint32_t>(heads), static_cast<std::uint32_t>(tokens), stream));
 }
 
-void gdn_gating_packed(const Tensor& ab, const Tensor& A_log, const Tensor& dt_bias,
-                       Tensor& g, Tensor& beta, hipStream_t stream) {
+void gdn_gating_packed(const Tensor& ab, const Tensor& A_log, const Tensor& dt_bias, Tensor& g,
+                       Tensor& beta, hipStream_t stream) {
     constexpr std::int32_t heads = 32;
-    const std::int32_t tokens = ab.ne[1];
+    const std::int32_t tokens    = ab.ne[1];
     if (tokens < 1 || stream == nullptr) {
         throw std::invalid_argument("gdn_gating_packed: invalid token count or null stream");
     }

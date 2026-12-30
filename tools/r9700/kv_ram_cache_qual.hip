@@ -536,6 +536,149 @@ void live_credit_image_ownership(ninfer::DeviceContext& device,
 
 // Two restores in one round each own an in-flight H2D. Consuming the first must account its copy
 // as a load, not orphan it as save time.
+// Exact images whose arena has room but no contiguous block: they are split, nothing is evicted,
+// and every byte returns. Live credits do the same and keep a parked image while they grow.
+void exact_images_use_separate_blocks(ninfer::DeviceContext& device) {
+    namespace tier                    = q3::detail;
+    constexpr std::size_t kPage       = 1024;
+    constexpr std::size_t kImage      = 4096;
+    constexpr std::size_t kSmallPages = 26; // seven groups, the last one short
+    constexpr std::size_t kLargePages = 38;
+    const auto ledger_of              = [](std::uint32_t seed) {
+        std::vector<ninfer::TokenId> out(64);
+        for (std::size_t i = 0; i < out.size(); ++i)
+            out[i] = static_cast<ninfer::TokenId>(seed * 1000 + i);
+        return out;
+    };
+    const auto record_of = [&](std::uint32_t pages, bool rewrite, std::size_t tail) {
+        tier::ExactRamRecord out;
+        out.images[0] = {ninfer::PrefixReusePath::AppendAtFrontier, 64, 1};
+        if (rewrite) out.images[1] = {ninfer::PrefixReusePath::RestoreTurnCheckpoint, 32, 2};
+        out.pages           = pages;
+        out.page_bytes      = pages * kPage;
+        out.image_bytes     = kImage;
+        out.live_tail_bytes = tail;
+        return out;
+    };
+    const auto byte = [](std::uint32_t seed, std::size_t part, std::size_t i) {
+        return static_cast<std::byte>(seed * 31 + part * 7 + i / 3);
+    };
+    // Parts: every group by its first page, then images and tail.
+    const auto fill = [&](std::uint32_t seed) {
+        return [&, seed](const tier::ExactRamTarget& to) {
+            require(to.pages.valid(), "exact capture received inconsistent page groups");
+            for (std::size_t g = 0; g < to.pages.groups.size(); ++g)
+                for (std::size_t i = 0; i < to.pages.count(g) * kPage; ++i)
+                    to.pages.groups[g][i] = byte(seed, g, i);
+            for (std::size_t m = 0; m < to.images.size(); ++m)
+                for (std::size_t i = 0; i < to.images[m].size(); ++i)
+                    to.images[m][i] = byte(seed, 100 + m, i);
+            for (std::size_t i = 0; i < to.live_tail.size(); ++i)
+                to.live_tail[i] = byte(seed, 200, i);
+        };
+    };
+    const auto verify = [&](std::uint32_t seed, std::uint32_t pages, bool rewrite,
+                            std::size_t tail) {
+        return [&, seed, pages, rewrite, tail](const tier::ExactRamView& view) {
+            require(std::ranges::equal(view.ledger, ledger_of(seed)), "exact ledger changed");
+            require(view.pages.valid() && view.pages.pages == pages, "exact page extent changed");
+            for (std::size_t g = 0; g < view.pages.groups.size(); ++g)
+                for (std::size_t i = 0; i < view.pages.count(g) * kPage; ++i)
+                    require(view.pages.groups[g][i] == byte(seed, g, i), "exact page changed");
+            require(view.image(0).size() == kImage && view.image(2).empty() &&
+                        view.image(1).size() == (rewrite ? kImage : 0),
+                    "exact image set changed");
+            for (std::size_t m = 0; m < 2; ++m)
+                for (std::size_t i = 0; i < view.image(m).size(); ++i)
+                    require(view.image(m)[i] == byte(seed, 100 + m, i), "exact image changed");
+            require(view.live_tail.size() == tail, "exact tail extent changed");
+            for (std::size_t i = 0; i < tail; ++i)
+                require(view.live_tail[i] == byte(seed, 200, i), "exact tail changed");
+        };
+    };
+    const auto save = [&](tier::KVRamCache& cache, std::uint32_t seed, std::uint32_t pages,
+                          bool rewrite, std::uint64_t owner = 0, std::size_t tail = 0) {
+        const auto out =
+            cache.capture_exact(false, ledger_of(seed), record_of(pages, rewrite, tail),
+                                device.stream, {}, fill(seed), owner);
+        require(out.status == tier::RamCaptureStatus::Captured, "exact image was not captured");
+        cache.wait_entry_copies(out.entry_id);
+        return out.entry_id;
+    };
+    const auto load = [&](tier::KVRamCache& cache, std::uint64_t id, const auto& check) {
+        cache.claim(id);
+        cache.restore_exact(id, device.stream, check);
+        cache.wait_entry_copies(id);
+    };
+
+    const auto small = tier::ExactRamRecord::packed_bytes(64, kSmallPages * kPage, kImage, 0);
+    {
+        // Eight small images fill the arena. Every second one leaves; the larger image that
+        // comes back is wider than any gap.
+        tier::KVRamCache cache(8 * small);
+        std::vector<std::uint64_t> ids;
+        for (std::uint32_t i = 0; i < 8; ++i) ids.push_back(save(cache, i, kSmallPages, false));
+        for (std::uint32_t i = 0; i < 8; i += 2) {
+            load(cache, ids[i], verify(i, kSmallPages, false, 0));
+            cache.consume(ids[i]);
+        }
+        const auto split = save(cache, 20, kLargePages, true);
+        const auto next  = save(cache, 21, kLargePages, true);
+        require(cache.snapshot().evictions == 0 && cache.snapshot().entry_count == 6,
+                "a fragmented arena evicted an image although it had room");
+        for (std::uint32_t i = 1; i < 8; i += 2)
+            load(cache, ids[i], verify(i, kSmallPages, false, 0));
+        load(cache, split, verify(20, kLargePages, true, 0));
+        load(cache, next, verify(21, kLargePages, true, 0));
+        for (const auto id : {ids[1], ids[3], ids[5], ids[7], split, next}) cache.consume(id);
+        require(cache.snapshot().used_bytes == 0, "exact images leaked arena blocks");
+        const auto whole =
+            tier::ExactRamRecord::packed_bytes(64, 8 * small - kImage - 256, kImage, 0);
+        require(cache.reserve_live_credit(1, whole), "freed blocks did not join again");
+        cache.release_live_credit(1);
+    }
+    {
+        constexpr std::size_t kTail = 512;
+        tier::KVRamCache cache(8 * small);
+        cache.set_exact_geometry(kPage, kImage, 64 * sizeof(ninfer::TokenId) + kTail);
+        std::vector<std::uint64_t> ids;
+        for (std::uint32_t i = 0; i < 8; ++i) ids.push_back(save(cache, i, kSmallPages, false));
+        for (std::uint32_t i = 0; i < 8; i += 2) {
+            cache.claim(ids[i]);
+            cache.consume(ids[i]);
+        }
+        // The rest is claimed, so the credit can only come from the gaps.
+        for (std::uint32_t i = 1; i < 8; i += 2) cache.claim(ids[i]);
+        const auto funded =
+            tier::ExactRamRecord::packed_bytes(64, kLargePages * kPage, 2 * kImage, kTail);
+        require(cache.reserve_live_credit(9, funded), "a fragmented arena refused a live credit");
+        const auto parked = save(cache, 30, kLargePages, true, 9, kTail);
+        require(cache.reserve_live_credit(9, funded + 3 * kImage), "a live credit did not grow");
+        require(!cache.reserve_live_credit(9, 4 * small), "a live credit exceeded the arena");
+        cache.restore_exact(parked, device.stream, verify(30, kLargePages, true, kTail));
+        cache.wait_live_image(parked);
+        cache.retire_live_image(parked);
+        require(cache.reserve_live_credit(9, funded), "a live credit did not shrink");
+        cache.release_live_credit(9);
+        // A contiguous credit moves its parked image into separate blocks when it must grow.
+        const auto tight = tier::ExactRamRecord::packed_bytes(64, 16 * kPage, kImage, kTail);
+        require(cache.reserve_live_credit(10, tight), "contiguous live credit failed");
+        const auto moved = save(cache, 31, 16, false, 10, kTail);
+        require(cache.reserve_live_credit(10, funded), "a parked image could not move");
+        cache.restore_exact(moved, device.stream, verify(31, 16, false, kTail));
+        cache.wait_live_image(moved);
+        cache.retire_live_image(moved);
+        cache.release_live_credit(10);
+        for (std::uint32_t i = 1; i < 8; i += 2) {
+            cache.restore_exact(ids[i], device.stream, verify(i, kSmallPages, false, 0));
+            cache.wait_entry_copies(ids[i]);
+            cache.consume(ids[i]);
+        }
+        require(cache.snapshot().used_bytes == 0 && cache.snapshot().evictions == 0,
+                "live credits leaked arena blocks");
+    }
+}
+
 void two_pending_loads_fold_as_loads(ninfer::DeviceContext& device,
                                      const ninfer::Fp8KInt4VPagedKVSpec& text_spec) {
     CopyFixture fixture(text_spec);
@@ -1223,6 +1366,7 @@ int qualify_format(ninfer::KvCacheFormat format) {
         mixed_spec.plane_layouts.value_scale = ninfer::Fp8KInt4VPlaneLayout::TokenFastestHeadMajor;
         source_preserving_reads(device, mixed_spec);
         live_credit_allocation_failure();
+        exact_images_use_separate_blocks(device);
         live_credit_image_ownership(device, text_spec);
         two_pending_loads_fold_as_loads(device, text_spec);
         stream_wait_does_not_block_host(device, text_spec);

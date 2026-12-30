@@ -514,8 +514,13 @@ def main() -> None:
     parser.add_argument("--model", type=Path, required=True, help="BF16 checkpoint directory")
     parser.add_argument("--out", type=Path, required=True, help="table path (create-only)")
     parser.add_argument("--verify-only", action="store_true", help="verify an existing table")
-    parser.add_argument("--threads", type=int, choices=range(1, 9), default=8,
-                        help="CPU threads for verification (default: 8)")
+    parser.add_argument(
+        "--threads",
+        type=int,
+        choices=range(1, 9),
+        default=8,
+        help="CPU threads for verification (default: 8)",
+    )
     args = parser.parse_args()
     torch.set_num_interop_threads(1)
     torch.set_num_threads(args.threads)

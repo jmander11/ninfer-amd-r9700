@@ -6213,7 +6213,14 @@ void KVDiskCache::spill_page_batch(SpillSession& session, std::span<const Job> j
             std::memcpy(record.header.data() + 8, &version, 4);
             if (direct)
                 record.slices.emplace_back(bounce + (records.size() - 1) * payload, payload);
-            else
+            else if (main && !session.image.text_groups.empty()) {
+                const PagedKVHostGroups groups{session.image.text_groups, pages,
+                                               session.image.text_group_pages};
+                const auto group = job.logical_index / groups.group_pages;
+                ninfer::logical_page_host_slices(
+                    groups.groups[group], *kv_pool, groups.count(group),
+                    job.logical_index - groups.first(group), record.slices);
+            } else
                 ninfer::logical_page_host_slices(image, *kv_pool, pages, job.logical_index,
                                                  record.slices);
             std::uint32_t page_crc = ~0U;
@@ -6623,7 +6630,13 @@ bool KVDiskCache::install_spill(SpillSession session, std::unique_lock<std::mute
             if (exact) {
                 const auto view = config_.ram->exact_spill_view(ram_id);
                 set_exact_spill(session, view.ledger, view.record.images);
-                session.image.text = reinterpret_cast<const std::uint8_t*>(view.pages.data());
+                session.image.text_groups.assign(view.pages.groups.begin(),
+                                                 view.pages.groups.end());
+                session.image.text_group_pages = view.pages.group_pages;
+                if (session.image.text_pages != view.pages.pages)
+                    throw std::logic_error("Qwen4 RAM image has an unexpected page extent");
+                session.image.text =
+                    reinterpret_cast<const std::uint8_t*>(session.image.text_groups.front());
                 for (std::size_t i = 0; i < view.record.images.size(); ++i) {
                     if (view.record.images[i].frontier) session.exact_images[i] = view.image(i);
                 }

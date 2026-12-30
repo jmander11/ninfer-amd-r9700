@@ -19,6 +19,8 @@ struct LinearAttentionStatePoolSpec {
     std::int32_t key_head_dim   = 0;
     std::int32_t slot_count     = 1;
     DType conv_dtype            = DType::BF16;
+    // FP32, or BF16 where the recurrence kernels of the target convert on load and store.
+    DType recurrent_dtype = DType::FP32;
 };
 
 struct LinearAttentionStatePoolLayout {
@@ -69,8 +71,8 @@ struct LinearAttentionStatePool {
     void copy_slot(std::int32_t src, std::int32_t dst, hipStream_t stream = nullptr);
     void copy_slot_2d(std::int32_t src, std::int32_t dst, hipStream_t stream = nullptr);
     void zero_slot(std::int32_t slot, hipStream_t stream = nullptr);
-    void pack_slot(std::int32_t slot, void* conv_dst, void* recurrent_dst,
-                   hipMemcpyKind kind, hipStream_t stream) const;
+    void pack_slot(std::int32_t slot, void* conv_dst, void* recurrent_dst, hipMemcpyKind kind,
+                   hipStream_t stream) const;
     void unpack_slot(std::int32_t slot, const void* conv_src, const void* recurrent_src,
                      hipMemcpyKind kind, hipStream_t stream);
     void pack_slot_to_host(std::int32_t slot, void* conv_dst, void* recurrent_dst,

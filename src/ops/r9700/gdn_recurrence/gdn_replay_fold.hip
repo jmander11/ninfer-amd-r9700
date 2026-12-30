@@ -38,28 +38,31 @@ struct FoldGeometry {
 using FoldGeometry48x48 = FoldGeometry<48, 16, 48, 10240>;
 using FoldGeometry30x32 = FoldGeometry<30, 16, 32, 8192>;
 
+// `State` is the stored recurrent element: float, or hip_bfloat16 for a Qwen4 BF16 pool.
+template <class State>
 struct FoldAccess {
     fold::Planes planes;
-    float* recurrent_layer0;
+    State* recurrent_layer0;
     hip_bfloat16* conv_layer0;
     std::int64_t recurrent_layer_stride;
     std::int64_t conv_layer_stride;
     GdnReplayFoldKernelRows rows;
 };
 
-static_assert(sizeof(FoldAccess) <= 4096U, "replay fold arguments must fit the kernarg segment");
+static_assert(sizeof(FoldAccess<float>) <= 4096U,
+              "replay fold arguments must fit the kernarg segment");
 
 // One CTA per 128-channel block. Small immutable record staging and convolution publication
 // precede projection; the large recurrent state stays untouched until the record consumer.
 template <int ValueHeads, int ConvChannels>
 __device__ __forceinline__ void prepare_layer(fold::LayerArgs args, fold::Planes staged,
-                                             fold::Qwen4DeferredArgs checked = {}) {
+                                              fold::Qwen4DeferredArgs checked = {}) {
     constexpr int blocks_per_row = ConvChannels / fold::kStateDim;
-    constexpr int group = ValueHeads / fold::kQkHeads;
-    const int batch = static_cast<int>(blockIdx.x) / blocks_per_row;
-    const int head = static_cast<int>(blockIdx.x) % blocks_per_row;
-    const int tid = static_cast<int>(threadIdx.x);
-    const auto source = args.rows[batch];
+    constexpr int group          = ValueHeads / fold::kQkHeads;
+    const int batch              = static_cast<int>(blockIdx.x) / blocks_per_row;
+    const int head               = static_cast<int>(blockIdx.x) % blocks_per_row;
+    const int tid                = static_cast<int>(threadIdx.x);
+    const auto source            = args.rows[batch];
     if constexpr (ValueHeads == 32) {
         if (!fold::validate_qwen4_row(args, checked, source, batch, head == 0 && tid == 0)) return;
         args.planes.width = source.writer_width;
@@ -70,7 +73,8 @@ __device__ __forceinline__ void prepare_layer(fold::LayerArgs args, fold::Planes
         .record_row = source.record_row, .slot = source.slot, .columns = source.columns};
     // publish_conv_history maps (value_head,state_tile) to this channel block.
     fold::publish_conv_history<ConvChannels>(args.planes, args.layer, row, args.conv_layer,
-                                            head / fold::kStateTiles, head % fold::kStateTiles, tid);
+                                             head / fold::kStateTiles, head % fold::kStateTiles,
+                                             tid);
     if (head >= ValueHeads) return;
     for (int token = 0; token < source.columns; ++token) {
         const auto input     = fold::record_column(args.planes, args.layer, row, token);
@@ -90,19 +94,19 @@ __device__ __forceinline__ void prepare_layer(fold::LayerArgs args, fold::Planes
 }
 
 __global__ __launch_bounds__(128) void replay_prepare_layer_kernel(fold::LayerArgs args,
-                                                                  fold::Planes staged) {
+                                                                   fold::Planes staged) {
     prepare_layer<48, 10240>(args, staged);
 }
 
 __global__ __launch_bounds__(128) void qwen4_prepare_layer_kernel(fold::LayerArgs args,
-                                                                 fold::Planes staged,
-                                                                 fold::Qwen4DeferredArgs checked) {
+                                                                  fold::Planes staged,
+                                                                  fold::Qwen4DeferredArgs checked) {
     prepare_layer<32, 8192>(args, staged, checked);
 }
 
-template <class Geometry>
+template <class Geometry, class State = float>
 __global__ __launch_bounds__(kWaveSize* kWavesPerBlock,
-                             2) void replay_fold_kernel(FoldAccess access) {
+                             2) void replay_fold_kernel(FoldAccess<State> access) {
     const std::int32_t batch             = static_cast<std::int32_t>(blockIdx.y);
     const std::int32_t layer_tile        = static_cast<std::int32_t>(blockIdx.z);
     const std::int32_t layer             = layer_tile / fold::kStateTiles;
@@ -129,41 +133,44 @@ __global__ __launch_bounds__(kWaveSize* kWavesPerBlock,
 }
 
 // One layer's deferred fold (ops::gdn_replay_fold_layer): one 128-thread item per CTA.
-__global__ __launch_bounds__(fold::kItemThreads) void replay_fold_layer_kernel(fold::LayerArgs args) {
+__global__
+__launch_bounds__(fold::kItemThreads) void replay_fold_layer_kernel(fold::LayerArgs args) {
     __shared__ float key[1][kStateDim];
     __shared__ float reduction[1][kStateDim];
     fold::fold_layer_cta<fold::kItemThreads>(r9700::persistent::LaunchCta{}, args, blockIdx.x, key,
-                                           reduction);
+                                             reduction);
 }
 
+template <class State>
 __global__ __launch_bounds__(fold::kItemThreads) void qwen4_fold_layer_kernel(
     fold::LayerArgs args, fold::Qwen4DeferredArgs checked) {
-    constexpr int heads = FoldGeometry30x32::kValueHeads;
+    constexpr int heads         = FoldGeometry30x32::kValueHeads;
     constexpr auto ctas_per_row = fold::layer_ctas_per_row<heads>(fold::kItemThreads);
-    const auto batch = blockIdx.x / ctas_per_row;
-    const auto source = args.rows[batch];
+    const auto batch            = blockIdx.x / ctas_per_row;
+    const auto source           = args.rows[batch];
     if (!fold::validate_qwen4_row(args, checked, source, static_cast<int>(batch),
-                                  blockIdx.x % ctas_per_row == 0 && threadIdx.x == 0)) return;
+                                  blockIdx.x % ctas_per_row == 0 && threadIdx.x == 0))
+        return;
     args.planes.width = source.writer_width;
     __shared__ float key[1][kStateDim];
     __shared__ float reduction[1][kStateDim];
-    fold::fold_layer_cta<fold::kItemThreads, 1, heads, FoldGeometry30x32::kConvChannels>(
+    fold::fold_layer_cta<fold::kItemThreads, 1, heads, FoldGeometry30x32::kConvChannels, State>(
         r9700::persistent::LaunchCta{}, args, blockIdx.x, key, reduction);
 }
 
-template <class Geometry>
+template <class Geometry, class State = float>
 void launch_fixed(const GdnReplayRecords& records, LinearAttentionStateAllLayersView states,
                   const GdnReplayFoldKernelRows& rows, std::int32_t active_rows,
                   hipStream_t stream) {
-    const FoldAccess access{
+    const FoldAccess<State> access{
         {static_cast<const hip_bfloat16*>(records.key.data),
          static_cast<const hip_bfloat16*>(records.value.data),
          static_cast<const float*>(records.gate.data),
          static_cast<const hip_bfloat16*>(records.conv.data), records.spec.record_capacity,
          records.spec.width},
-        static_cast<float*>(states.recurrent_layer0.data),
+        static_cast<State*>(states.recurrent_layer0.data),
         static_cast<hip_bfloat16*>(states.conv_layer0.data),
-        states.recurrent_layer_stride_bytes / static_cast<std::int64_t>(sizeof(float)),
+        states.recurrent_layer_stride_bytes / static_cast<std::int64_t>(sizeof(State)),
         states.conv_layer_stride_bytes / static_cast<std::int64_t>(sizeof(hip_bfloat16)),
         rows,
     };
@@ -171,7 +178,7 @@ void launch_fixed(const GdnReplayRecords& records, LinearAttentionStateAllLayers
                     static_cast<unsigned>(active_rows),
                     static_cast<unsigned>(Geometry::kLayers * (kStateDim / kValuesPerBlock)));
     const dim3 block(kWaveSize, kWavesPerBlock, 1);
-    hipLaunchKernelGGL((replay_fold_kernel<Geometry>), grid, block, 0, stream, access);
+    hipLaunchKernelGGL((replay_fold_kernel<Geometry, State>), grid, block, 0, stream, access);
     HIP_CHECK(hipGetLastError());
 }
 
@@ -191,19 +198,31 @@ void launch_replay_fold(const GdnReplayRecords& records, LinearAttentionStateAll
         records.spec.qk_heads == FoldGeometry30x32::kQkHeads &&
         records.spec.value_heads == FoldGeometry30x32::kValueHeads &&
         records.spec.conv_channels == FoldGeometry30x32::kConvChannels) {
-        launch_fixed<FoldGeometry30x32>(records, states, rows, active_rows, stream);
+        if (states.recurrent_layer0.dtype == DType::BF16) {
+            launch_fixed<FoldGeometry30x32, hip_bfloat16>(records, states, rows, active_rows,
+                                                          stream);
+        } else {
+            launch_fixed<FoldGeometry30x32>(records, states, rows, active_rows, stream);
+        }
         return;
     }
     throw std::invalid_argument("GDN replay fold launcher received an unregistered geometry");
 }
 
 void launch_replay_fold_layer(const fold::LayerArgs& args, const fold::Qwen4DeferredArgs& checked,
-                              hipStream_t stream) {
+                              hipStream_t stream, bool bf16_state) {
     const auto batch = static_cast<unsigned>(args.batch);
     if (checked.status != nullptr) {
         constexpr auto ctas = fold::layer_ctas_per_row<32>(fold::kItemThreads);
-        hipLaunchKernelGGL(qwen4_fold_layer_kernel, dim3(batch * ctas), dim3(fold::kItemThreads),
-                           0, stream, args, checked);
+        if (bf16_state) {
+            hipLaunchKernelGGL(qwen4_fold_layer_kernel<hip_bfloat16>, dim3(batch * ctas),
+                               dim3(fold::kItemThreads), 0, stream, args, checked);
+        } else {
+            hipLaunchKernelGGL(qwen4_fold_layer_kernel<float>, dim3(batch * ctas),
+                               dim3(fold::kItemThreads), 0, stream, args, checked);
+        }
+    } else if (bf16_state) {
+        throw std::invalid_argument("GDN replay fold layer: BF16 state requires Qwen4");
     } else {
         constexpr auto ctas = fold::layer_ctas_per_row(fold::kItemThreads);
         hipLaunchKernelGGL(replay_fold_layer_kernel, dim3(batch * ctas), dim3(fold::kItemThreads),

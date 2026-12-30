@@ -7,6 +7,8 @@
 #include <array>
 #include <cerrno>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <map>
@@ -16,6 +18,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -393,6 +396,63 @@ const std::filesystem::path& Reader::path() const noexcept { return impl_->path;
 
 std::uint64_t Reader::file_bytes() const noexcept { return impl_->file.size(); }
 
+namespace {
+
+class Sha256 {
+public:
+    Sha256() : context_(EVP_MD_CTX_new(), EVP_MD_CTX_free) {
+        if (!context_ || EVP_DigestInit_ex(context_.get(), EVP_sha256(), nullptr) != 1) {
+            throw ArtifactError("cannot initialize SHA-256");
+        }
+    }
+
+    void update(const void* data, std::size_t bytes) {
+        if (EVP_DigestUpdate(context_.get(), data, bytes) != 1) {
+            throw ArtifactError("cannot update SHA-256");
+        }
+    }
+
+    [[nodiscard]] std::string finish(std::string prefix) {
+        std::array<unsigned char, 32> digest{};
+        unsigned int bytes = 0;
+        if (EVP_DigestFinal_ex(context_.get(), digest.data(), &bytes) != 1 ||
+            bytes != digest.size()) {
+            throw ArtifactError("cannot finalize SHA-256");
+        }
+        constexpr std::string_view hex = "0123456789abcdef";
+        for (const auto byte : digest) {
+            prefix.push_back(hex[byte >> 4]);
+            prefix.push_back(hex[byte & 15]);
+        }
+        return prefix;
+    }
+
+private:
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> context_;
+};
+
+} // namespace
+
+std::string Reader::file_content_identity(std::span<const std::filesystem::path> files) {
+    Sha256 digest;
+    std::vector<char> buffer(4U << 20);
+    for (const auto& path : files) {
+        const std::uint64_t bytes = std::filesystem::file_size(path);
+        digest.update(&bytes, sizeof bytes);
+        std::ifstream file(path, std::ios::binary);
+        for (std::uint64_t left = bytes; left != 0;) {
+            const auto part =
+                static_cast<std::size_t>(std::min<std::uint64_t>(left, buffer.size()));
+            if (!file.read(buffer.data(), static_cast<std::streamsize>(part))) {
+                throw ArtifactError("cannot read " + path.string());
+            }
+            digest.update(buffer.data(), part);
+            left -= part;
+        }
+    }
+    return digest.finish("file-sha256-v1:");
+}
+
 std::string
 Reader::tensor_content_identity(std::span<const TensorContentSelection> selections) const {
     struct ByteRange {
@@ -483,8 +543,8 @@ Reader::tensor_content_identity(std::span<const TensorContentSelection> selectio
                 throw ArtifactError("NVFP4 content rows must align to N128: " + tensor->name);
             }
             const auto geometry = block_scale_geometry(tensor->shape);
-            const auto codes = tensor->shape[1] / 2;
-            const auto scales = tensor->shape[1] / 16;
+            const auto codes    = tensor->shape[1] / 2;
+            const auto scales   = tensor->shape[1] / 16;
             ranges.push_back({first * codes, rows * codes});
             ranges.push_back({geometry.scale_plane_offset + first * scales, rows * scales});
             ranges.push_back({geometry.weight_divisor_offset, 4});
@@ -494,16 +554,7 @@ Reader::tensor_content_identity(std::span<const TensorContentSelection> selectio
             throw ArtifactError("expert records have no row selection: " + tensor->name);
         }
     }
-    const std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> context(EVP_MD_CTX_new(),
-                                                                          EVP_MD_CTX_free);
-    if (!context || EVP_DigestInit_ex(context.get(), EVP_sha256(), nullptr) != 1) {
-        throw ArtifactError("cannot initialize artifact tensor SHA-256");
-    }
-    const auto update = [&](const void* data, std::size_t bytes) {
-        if (EVP_DigestUpdate(context.get(), data, bytes) != 1) {
-            throw ArtifactError("cannot update artifact tensor SHA-256");
-        }
-    };
+    Sha256 sha;
     for (auto& [name, selected] : tensors) {
         auto& ranges = selected.ranges;
         std::sort(ranges.begin(), ranges.end(),
@@ -524,24 +575,13 @@ Reader::tensor_content_identity(std::span<const TensorContentSelection> selectio
         const std::string descriptor = Json::array({name, tensor.shape, format_name(tensor.format),
                                                     layout_name(tensor.layout), encoded_ranges})
                                            .dump();
-        update(descriptor.data(), descriptor.size());
+        sha.update(descriptor.data(), descriptor.size());
         const auto data = payload(name).data;
         for (const auto range : merged) {
-            update(data.data() + range.offset, static_cast<std::size_t>(range.bytes));
+            sha.update(data.data() + range.offset, static_cast<std::size_t>(range.bytes));
         }
     }
-    std::array<unsigned char, 32> digest{};
-    unsigned int bytes = 0;
-    if (EVP_DigestFinal_ex(context.get(), digest.data(), &bytes) != 1 || bytes != digest.size()) {
-        throw ArtifactError("cannot finalize artifact tensor SHA-256");
-    }
-    constexpr std::string_view hex = "0123456789abcdef";
-    std::string result             = "tensor-sha256-v1:";
-    for (const auto byte : digest) {
-        result.push_back(hex[byte >> 4]);
-        result.push_back(hex[byte & 15]);
-    }
-    return result;
+    return sha.finish("tensor-sha256-v1:");
 }
 
 std::uint64_t Reader::payload_offset() const noexcept { return impl_->payload_start; }
@@ -573,6 +613,14 @@ Reader::DirectFile Reader::retain_direct_file() const {
     const int fd = ::fcntl(impl_->file.fd(), F_DUPFD_CLOEXEC, 0);
     if (fd < 0) {
         throw std::system_error(errno, std::generic_category(), "duplicate artifact descriptor");
+    }
+    return DirectFile(fd);
+}
+
+Reader::DirectFile Reader::open_direct_file(const std::filesystem::path& path) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+    if (fd < 0) {
+        throw std::system_error(errno, std::generic_category(), "open " + path.string());
     }
     return DirectFile(fd);
 }

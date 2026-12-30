@@ -46,17 +46,19 @@ struct AddedToken {
 
 enum class TokenizerMode { Qwen3, Qwen4 };
 
-inline constexpr int kQwen4ToolOpenId = 248058;
-inline constexpr int kQwen4ToolCloseId = 248059;
-inline constexpr int kQwen4ThinkOpenId = 248068;
+inline constexpr int kQwen4ToolOpenId   = 248058;
+inline constexpr int kQwen4ToolCloseId  = 248059;
+inline constexpr int kQwen4ThinkOpenId  = 248068;
 inline constexpr int kQwen4ThinkCloseId = 248069;
 
 struct ByteStringHash {
     using is_transparent = void;
+
     std::size_t operator()(std::string_view text) const noexcept {
         return std::hash<std::string_view>{}(text);
     }
 };
+
 using BpeExceptions = std::unordered_map<std::string, int, ByteStringHash, std::equal_to<>>;
 
 struct TokenizerResources {
@@ -111,6 +113,7 @@ public:
     }
 
     [[nodiscard]] TokenizerMode mode() const noexcept { return mode_; }
+
     [[nodiscard]] bool is_special_token(int id) const noexcept;
     [[nodiscard]] bool is_valid_token(int id) const noexcept;
     [[nodiscard]] bool has_exact_token_domain(std::size_t size) const noexcept;

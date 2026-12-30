@@ -15,8 +15,11 @@ def residual_errors(ref, cand):
     ref = ref.astype(np.float64)
     diff = cand.astype(np.float64) - ref
     norm = np.linalg.norm(ref)
-    return {"rel_l2": float(np.linalg.norm(diff) / norm) if norm else None,
-            "max_abs": float(np.abs(diff).max()), "ref_max_abs": float(np.abs(ref).max())}
+    return {
+        "rel_l2": float(np.linalg.norm(diff) / norm) if norm else None,
+        "max_abs": float(np.abs(diff).max()),
+        "ref_max_abs": float(np.abs(ref).max()),
+    }
 
 
 def with_tail(logp, selected):
@@ -36,10 +39,13 @@ def bucket_kl(ref_lp, cand_lp, selected):
 
 def distribution_metrics(ref_top1, cand_top1, top1_error):
     agrees = ref_top1 == cand_top1
-    return {"positions": len(agrees),
-            "top1_agree": float(agrees.mean()), "top1_mismatch_rows": np.flatnonzero(~agrees).tolist(),
-            "ref_top1_logprob_matched_rows": len(top1_error),
-            "ref_top1_logprob_max_abs_err": float(top1_error.max()) if len(top1_error) else None}
+    return {
+        "positions": len(agrees),
+        "top1_agree": float(agrees.mean()),
+        "top1_mismatch_rows": np.flatnonzero(~agrees).tolist(),
+        "ref_top1_logprob_matched_rows": len(top1_error),
+        "ref_top1_logprob_max_abs_err": float(top1_error.max()) if len(top1_error) else None,
+    }
 
 
 def compact_distribution(ref_ids, ref_lp, cand_ids, cand_lp, exclude=()):
@@ -49,22 +55,32 @@ def compact_distribution(ref_ids, ref_lp, cand_ids, cand_lp, exclude=()):
     gathered = np.take_along_axis(cand_lp, match.argmax(-1), -1)
     kl = bucket_kl(ref_lp, gathered, selected)
     rows = selected[:, 0]
-    metrics = distribution_metrics(ref_ids[:, 0], cand_ids[:, 0],
-                                   np.abs(ref_lp[rows, 0] - gathered[rows, 0]))
+    metrics = distribution_metrics(
+        ref_ids[:, 0], cand_ids[:, 0], np.abs(ref_lp[rows, 0] - gathered[rows, 0])
+    )
     metrics.update(bucket_summary(kl, exclude))
     return metrics
 
 
 def paired_nll(ref, cand):
-    if (ref.shape != cand.shape or ref.ndim != 1 or not ref.size
-            or not (np.isfinite(ref).all() and np.isfinite(cand).all())):
+    if (
+        ref.shape != cand.shape
+        or ref.ndim != 1
+        or not ref.size
+        or not (np.isfinite(ref).all() and np.isfinite(cand).all())
+    ):
         raise ValueError("NLL vectors must cover the same nonempty set of finite positions")
     ref, cand = ref.astype(np.float64), cand.astype(np.float64)
     delta = cand - ref
-    return {"positions": len(delta), "reference_ppl": float(np.exp(ref.mean())),
-            "candidate_ppl": float(np.exp(cand.mean())), "mean_delta_nll": float(delta.mean()),
-            "max_abs_delta_nll": float(np.abs(delta).max()),
-            "worst_increase_row": int(delta.argmax()), "worst_increase": float(delta.max())}
+    return {
+        "positions": len(delta),
+        "reference_ppl": float(np.exp(ref.mean())),
+        "candidate_ppl": float(np.exp(cand.mean())),
+        "mean_delta_nll": float(delta.mean()),
+        "max_abs_delta_nll": float(np.abs(delta).max()),
+        "worst_increase_row": int(delta.argmax()),
+        "worst_increase": float(delta.max()),
+    }
 
 
 def array(root, name):
@@ -91,10 +107,16 @@ def kl_rows(ref, cand):
 def load_full(path, length):
     with np.load(path, allow_pickle=False) as file:
         pos, words = file["positions"], file["logits"]
-    if (pos.dtype != "<i4" or pos.ndim != 1 or not pos.size or pos[0] < 0
-            or pos[-1] >= length - 1 or np.any(np.diff(pos) <= 0)
-            or words.dtype not in (np.dtype("<u2"), np.dtype("<f2"))
-            or words.shape != (len(pos), DOMAIN)):
+    if (
+        pos.dtype != "<i4"
+        or pos.ndim != 1
+        or not pos.size
+        or pos[0] < 0
+        or pos[-1] >= length - 1
+        or np.any(np.diff(pos) <= 0)
+        or words.dtype not in (np.dtype("<u2"), np.dtype("<f2"))
+        or words.shape != (len(pos), DOMAIN)
+    ):
         raise ValueError(f"{path}: invalid dense positions/logits")
     return pos, words
 
@@ -122,10 +144,18 @@ def exact_distribution(ref_path, cand_path, length, dense=None):
 
 def summarize_exact(positions, kl):
     percentiles = (50, 90, 95, 99)
-    return {"positions": len(kl), "mean": float(kl.mean()), "max": float(kl.max()),
-            **{f"p{p}": float(v) for p, v in zip(percentiles, np.percentile(kl, percentiles))},
-            "worst_row": int(positions[kl.argmax()]), "head_rows": positions.tolist(),
-            "kl_per_row": kl.tolist()}
+    return {
+        "positions": len(kl),
+        "mean": float(kl.mean()),
+        "max": float(kl.max()),
+        **{
+            f"p{p}": float(v)
+            for p, v in zip(percentiles, np.percentile(kl, percentiles), strict=True)
+        },
+        "worst_row": int(positions[kl.argmax()]),
+        "head_rows": positions.tolist(),
+        "kl_per_row": kl.tolist(),
+    }
 
 
 def dense_distribution(logprobs, tokens, ids, lp, exclude=()):
@@ -138,9 +168,9 @@ def dense_distribution(logprobs, tokens, ids, lp, exclude=()):
         known = np.take_along_axis(logits, ids[start:end], -1)
         kl.extend(bucket_kl(lp[start:end], known, np.ones_like(known, dtype=bool)))
         errs.extend(np.abs(lp[start:end, 0] - known[:, 0]))
-        next_ids = tokens[start + 1:end + 1]
+        next_ids = tokens[start + 1 : end + 1]
         nll.extend(-logits[np.arange(len(next_ids)), next_ids])
-    metrics = distribution_metrics(ids[:len(logprobs), 0], np.asarray(top1), np.asarray(errs))
+    metrics = distribution_metrics(ids[: len(logprobs), 0], np.asarray(top1), np.asarray(errs))
     metrics.update(bucket_summary(kl, exclude))
     return metrics, np.asarray(nll)
 
@@ -150,9 +180,12 @@ def bucket_summary(kl, exclude):
     keep[list(exclude)] = False
     kl = np.asarray(kl)[keep]
     finite = np.isfinite(kl)
-    return {"bucket_kl_rows": len(kl), "bucket_kl_mean": float(kl.mean()) if kl.size and finite.all() else None,
-            "bucket_kl_max": float(kl.max()) if kl.size and finite.all() else None,
-            "bucket_kl_nonfinite_rows": int((~finite).sum())}
+    return {
+        "bucket_kl_rows": len(kl),
+        "bucket_kl_mean": float(kl.mean()) if kl.size and finite.all() else None,
+        "bucket_kl_max": float(kl.max()) if kl.size and finite.all() else None,
+        "bucket_kl_nonfinite_rows": int((~finite).sum()),
+    }
 
 
 def sequence_report(ref, cand, spec, *, parity):
@@ -162,12 +195,18 @@ def sequence_report(ref, cand, spec, *, parity):
         raise ValueError(f"{cand}: tokens differ from reference")
     if spec["mode"] == "needle":
         expected = spec["expected_ids"]
-        ref_answer, cand_answer = (array(root, "greedy_answer_ids").tolist() for root in (ref, cand))
+        ref_answer, cand_answer = (
+            array(root, "greedy_answer_ids").tolist() for root in (ref, cand)
+        )
         if len(cand_answer) != len(expected) or any(not 0 <= i < DOMAIN for i in cand_answer):
             raise ValueError(f"{cand}: invalid greedy answer length or IDs")
-        return {"expected_ids": expected, "reference_ids": ref_answer, "candidate_ids": cand_answer,
-                "candidate_matches_reference": cand_answer == ref_answer,
-                "candidate_matches_expected": cand_answer == expected}
+        return {
+            "expected_ids": expected,
+            "reference_ids": ref_answer,
+            "candidate_ids": cand_answer,
+            "candidate_matches_reference": cand_answer == ref_answer,
+            "candidate_matches_expected": cand_answer == expected,
+        }
 
     residuals = {}
     if spec["mode"] == "diagnostic":
@@ -184,7 +223,11 @@ def sequence_report(ref, cand, spec, *, parity):
             residuals[str(layer)] = residual_errors(array(ref, name), values)
 
     # The long NLL gate can consume just scorer output without materializing any candidate logits.
-    if spec["mode"] == "nll" and (cand / "nll.npy").is_file() and not (cand / "topk_ids.npy").is_file():
+    if (
+        spec["mode"] == "nll"
+        and (cand / "nll.npy").is_file()
+        and not (cand / "topk_ids.npy").is_file()
+    ):
         return {"nll": paired_nll(array(ref, "nll"), array(cand, "nll"))}
 
     ids = array(ref, "topk_ids")
@@ -249,10 +292,17 @@ def main():
                 meta = json.loads((cand / "run.json").read_text())
                 if meta["schema"] != DUMP_SCHEMA:
                     raise ValueError(f"{cand}: unsupported candidate dump schema")
-            sequences = {name: sequence_report(args.reference / name, cand / name, specs[name], parity=parity)
-                         for name in args.sequence or names}
-            cell = {"bucket_kl_partition": "reference top-k plus other with dense parity logits; common top-k otherwise",
-                    "reference_qsa_blocks": ref["qsa_blocks"], "sequences": sequences}
+            sequences = {
+                name: sequence_report(
+                    args.reference / name, cand / name, specs[name], parity=parity
+                )
+                for name in args.sequence or names
+            }
+            cell = {
+                "bucket_kl_partition": "reference top-k plus other with dense parity logits; common top-k otherwise",
+                "reference_qsa_blocks": ref["qsa_blocks"],
+                "sequences": sequences,
+            }
             if not parity:
                 cell["candidate_qsa_blocks"] = meta["qsa_blocks"]
             exact = [(name, s["full_kl"]) for name, s in sequences.items() if "full_kl" in s]

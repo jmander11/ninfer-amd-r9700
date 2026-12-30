@@ -21,11 +21,12 @@ private:
     struct Frame {
         explicit Frame(std::size_t bytes);
         ~Frame();
-        Frame(const Frame&) = delete;
+        Frame(const Frame&)            = delete;
         Frame& operator=(const Frame&) = delete;
         PinnedHostBuffer bytes;
         hipEvent_t done = nullptr;
     };
+
     std::array<Frame, 2> frames_;
     std::size_t next_ = 0;
 };

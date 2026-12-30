@@ -28,9 +28,16 @@ qwen4::ProgramOptions program_options(const EngineOptions& o) {
     p.prefill_activation   = o.qwen4.expert_prefill_activation == ExpertPrefillActivation::A8
                                  ? ops::MoeActivationProfile::A8
                                  : ops::MoeActivationProfile::A16;
+    p.dense_prefill_a8     = o.qwen4.dense_prefill_activation == ExpertPrefillActivation::A8;
+    p.block_score_bf16     = o.qwen4.prefill_block_score == BlockScorePrecision::BF16;
+    p.draft_head_bits      = o.qwen4.draft_head == DraftHead::Q4   ? 4
+                             : o.qwen4.draft_head == DraftHead::Q2 ? 2
+                                                                   : 0;
     p.headroom_bytes       = o.kv_capacity.automatic_headroom_bytes;
     p.expert_route_profile = o.qwen4.expert_route_profile;
     p.retain_prefixes      = true;
+    p.host_checkpoints     = o.qwen4.prefix_checkpoint_memory != PrefixCheckpointMemory::Device;
+    p.gdn_state_bf16       = o.qwen4.gdn_state == GdnStateFormat::BF16;
     p.reserve_kv_ram_bytes = o.kv_ram_capacity_bytes;
     p.system_prompt_limit  = o.kv_ram_system_prompts;
     p.disk_capacity        = o.kv_disk_capacity_bytes;
@@ -39,6 +46,10 @@ qwen4::ProgramOptions program_options(const EngineOptions& o) {
     p.idle_timeout         = std::chrono::seconds(
         o.qwen4.idle_lane_timeout_seconds.value_or(o.kv_ram_capacity_bytes ? 30 : 0));
     p.idle_headroom_tokens = o.qwen4.idle_kv_headroom_tokens.value_or(200000);
+    if (o.speculative.backend == SpeculativeBackend::Mtp) {
+        p.mtp          = true;
+        p.draft_tokens = static_cast<int>(o.speculative.draft_tokens);
+    }
     if (o.speculative.backend == SpeculativeBackend::DFlash) {
         p.draft_tokens      = static_cast<int>(o.speculative.draft_tokens);
         p.adaptive_draft    = o.speculative.adaptive_draft;
@@ -51,15 +62,22 @@ qwen4::ProgramOptions program_options(const EngineOptions& o) {
     return p;
 }
 
-qwen4::DiskArtifactIdentity disk_identity(const artifact::Reader& reader, const EngineOptions& o) {
+qwen4::DiskArtifactIdentity disk_identity(const artifact::Reader& reader, const LoadedModel& model,
+                                          const EngineOptions& o) {
     if (!o.kv_disk_capacity_bytes) return {};
     std::vector<artifact::TensorContentSelection> tensors;
     std::string frontend;
+    const auto files = model.weight_files();
     for (const auto& object : reader.objects()) {
         const auto name = artifact::object_name(object);
         if (std::holds_alternative<artifact::TensorDescriptor>(object)) {
-            if (!name.starts_with("dflash/") || o.speculative.backend == SpeculativeBackend::DFlash)
-                tensors.push_back({name, std::nullopt});
+            const bool used =
+                name.starts_with("dflash/")
+                    ? o.speculative.backend == SpeculativeBackend::DFlash
+                    : !name.starts_with("mtp/") || o.speculative.backend == SpeculativeBackend::Mtp;
+            // The files hold every routed record, also of the layers that keep the artifact's.
+            const bool replaced = !files.empty() && name == "text/routed_experts/records";
+            if (used && !replaced) tensors.push_back({name, std::nullopt});
         } else if (name.starts_with("frontend/")) {
             const auto bytes = reader.payload(object).data;
             using namespace qwen3::frontend_internal;
@@ -69,8 +87,10 @@ qwen4::DiskArtifactIdentity disk_identity(const artifact::Reader& reader, const 
                         ";";
         }
     }
-    return {reader.identity().model_id, reader.identity().weights_id,
-            reader.tensor_content_identity(tensors), std::move(frontend)};
+    auto weights = reader.tensor_content_identity(tensors);
+    if (!files.empty()) weights += "/" + artifact::Reader::file_content_identity(files);
+    return {reader.identity().model_id, reader.identity().weights_id, std::move(weights),
+            std::move(frontend)};
 }
 } // namespace
 
@@ -84,14 +104,29 @@ void Package::validate_identity(const artifact::ArtifactIdentity& id) {
 void Package::validate_options(const EngineOptions& o) {
     const auto& spec  = o.speculative;
     const bool dflash = spec.backend == SpeculativeBackend::DFlash;
-    if ((!dflash && (spec.backend != SpeculativeBackend::None || spec.draft_tokens ||
-                     spec.dflash_p_less_draft_temperature || !o.qwen4.speculation_log.empty())) ||
-        spec.draft_tokens > qwen4::kDflashMaxK || spec.proposal_head != ProposalHead::Full ||
-        spec.dflash_verify_width != 0 || (spec.adaptive_draft && spec.draft_tokens == 0)) {
+    const bool mtp    = spec.backend == SpeculativeBackend::Mtp;
+    if (mtp &&
+        (spec.draft_tokens < 1 || spec.draft_tokens > qwen4::kMtpMaxK || spec.adaptive_draft)) {
+        throw std::invalid_argument("Qwen4 --spec mtp takes fixed K in [1,5]");
+    }
+    if (mtp && spec.dflash_p_less_draft_temperature) {
+        throw std::invalid_argument(
+            "Qwen4 --dflash-p-less-draft-temperature requires --spec dflash: MTP drafts for "
+            "p-less requests are greedy");
+    }
+    if ((!dflash && !mtp &&
+         (spec.backend != SpeculativeBackend::None || spec.draft_tokens ||
+          spec.dflash_p_less_draft_temperature || !o.qwen4.speculation_log.empty())) ||
+        (mtp && !o.qwen4.speculation_log.empty()) || spec.draft_tokens > qwen4::kDflashMaxK ||
+        spec.proposal_head != ProposalHead::Full || spec.dflash_verify_width != 0 ||
+        (spec.adaptive_draft && spec.draft_tokens == 0)) {
         throw std::invalid_argument(
             "Qwen4 supports --spec none or full-head DFlash with fixed K in [0,7] "
             "or adaptive ceiling in [1,7]");
     }
+    if (o.qwen4.draft_head.value_or(DraftHead::Full) != DraftHead::Full && !dflash && !mtp)
+        throw std::invalid_argument(
+            "Qwen4 --draft-head q4|q2 requires --spec dflash or --spec mtp");
     if (spec.dflash_p_less_draft_temperature &&
         (!std::isfinite(*spec.dflash_p_less_draft_temperature) ||
          *spec.dflash_p_less_draft_temperature < 0 || *spec.dflash_p_less_draft_temperature > 2)) {
@@ -104,7 +139,12 @@ void Package::validate_options(const EngineOptions& o) {
     if (o.max_context == 0 || o.max_context > qwen4::kMaxContext)
         throw std::invalid_argument("Qwen4 max_context must be in [1,1048576]");
     if (o.max_concurrency == 0 || o.max_concurrency > qwen4::kMaxLanes)
-        throw std::invalid_argument("Qwen4 max_concurrency must be in [1,12]");
+        throw std::invalid_argument("Qwen4 max_concurrency must be in [1,16]");
+    if (dflash && o.max_concurrency > static_cast<std::int32_t>(kDFlashMaximumConcurrency))
+        throw std::invalid_argument("Qwen4 DFlash takes max_concurrency in [1,12]");
+    if (mtp && o.max_concurrency * (spec.draft_tokens + 1) > qwen4::kVerifyMaxColumns)
+        throw std::invalid_argument(
+            "Qwen4 --spec mtp: concurrency x (draft tokens + 1) must not exceed 96");
     if (o.prefill_chunk == 0 || o.prefill_chunk > qwen4::kMaxPrefillChunk)
         throw std::invalid_argument("Qwen4 --prefill-chunk must be in [1,16384]");
     if (o.enable_vision || !o.use_device_graph || o.mixed_forward.value_or(0) != 0 ||
@@ -157,8 +197,8 @@ void Package::validate_options(const EngineOptions& o) {
 }
 
 Instance::Loaded::Loaded(const artifact::Reader& reader, DeviceContext& device,
-                         artifact::LoadProgress* progress, bool enable_dflash)
-    : model(reader, device, progress, enable_dflash),
+                         artifact::LoadProgress* progress, bool enable_dflash, bool enable_mtp)
+    : model(reader, device, progress, enable_dflash, enable_mtp),
       frontend(qwen3::make_frontend(model.frontend_resources(), false)) {}
 
 Instance::Instance(std::unique_ptr<Loaded> model, DeviceContext& device, const EngineOptions& o,
@@ -167,8 +207,8 @@ Instance::Instance(std::unique_ptr<Loaded> model, DeviceContext& device, const E
       program(std::make_unique<Package::Program>(
           device, loaded->model.view(), qwen4::ExpertRecordSource(loaded->model.expert_records()),
           kExpertRouteCounts, loaded->model.ngram_constants(), o.qwen4.ngram_table,
-          program_options(o), loaded->model.materialization_stats().device_capacity_bytes, progress,
-          disk_identity(reader, o))),
+          program_options(o), loaded->model.device_weight_bytes(), progress,
+          disk_identity(reader, loaded->model, o))),
       capacity(o.max_context),
       kv_capacity_resolution(program->capacity_resolution(o.kv_capacity.mode)) {}
 

@@ -153,7 +153,7 @@ def _receipt_report(
 @contextmanager
 def _staged_receipt(receipt: Path, report: dict[str, object]) -> Iterator[Path]:
     receipt.parent.mkdir(parents=True, exist_ok=True)
-    file = tempfile.NamedTemporaryFile(
+    file = tempfile.NamedTemporaryFile(  # noqa: SIM115
         mode="w", encoding="utf-8", dir=receipt.parent, prefix=f".{receipt.name}.", delete=False
     )
     staged = Path(file.name)

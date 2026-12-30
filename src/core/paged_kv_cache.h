@@ -5,6 +5,7 @@
 
 #include <hip/hip_runtime_api.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -196,6 +197,35 @@ void pack_paged_kv_allocation_to_host(const PagedKVAllocation& allocation, const
 void unpack_paged_kv_allocation_from_host(PagedKVAllocation& allocation, const PagedKVPool& pool,
                                           const void* src, std::uint32_t src_page_count,
                                           std::uint32_t dst_extent, hipStream_t stream);
+
+// A host image in groups of `group_pages` logical pages; the last group may hold fewer. Each
+// group is the packed image of its own pages, so groups can live in separate host blocks.
+struct PagedKVHostGroups {
+    std::span<std::byte* const> groups;
+    std::uint32_t pages       = 0;
+    std::uint32_t group_pages = 0;
+
+    [[nodiscard]] std::uint32_t first(std::size_t group) const noexcept {
+        return static_cast<std::uint32_t>(group) * group_pages;
+    }
+
+    [[nodiscard]] std::uint32_t count(std::size_t group) const noexcept {
+        return std::min(group_pages, pages - first(group));
+    }
+
+    [[nodiscard]] bool valid() const noexcept {
+        return pages != 0 && group_pages != 0 &&
+               groups.size() == (static_cast<std::size_t>(pages) + group_pages - 1) / group_pages;
+    }
+};
+
+void pack_paged_kv_allocation_to_host(const PagedKVAllocation& allocation, const PagedKVPool& pool,
+                                      const PagedKVHostGroups& dst, hipStream_t stream);
+
+// Restores the leading `dst_extent` pages of the image.
+void unpack_paged_kv_allocation_from_host(PagedKVAllocation& allocation, const PagedKVPool& pool,
+                                          const PagedKVHostGroups& src, std::uint32_t dst_extent,
+                                          hipStream_t stream);
 
 // Immutable device scatter geometry for one packed logical page. The caller owns the device copy
 // of this table and the packed device staging buffer; the raw transfer path allocates neither.

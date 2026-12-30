@@ -41,8 +41,12 @@ def metadata(text: str, kernel: str) -> tuple[int, ...]:
     )
     fields = ("group_segment_fixed_size", "private_segment_fixed_size", "sgpr_count", "vgpr_count")
     return tuple(
-        int(exactly_one(re.findall(rf"(?m)^[ \t]*\.{field}:[ \t]+(\d+)[ \t]*$", block),
-                        f"{field} for {kernel}"))
+        int(
+            exactly_one(
+                re.findall(rf"(?m)^[ \t]*\.{field}:[ \t]+(\d+)[ \t]*$", block),
+                f"{field} for {kernel}",
+            )
+        )
         for field in fields
     )
 

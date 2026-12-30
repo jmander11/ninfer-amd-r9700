@@ -114,10 +114,12 @@ __device__ __forceinline__ void publish_conv_history(const Planes& planes, std::
 // [state_tile, state_tile + Tiles) of one value head, which share its normalized keys. `key` and
 // `reduction` are this item's 128-float LDS arrays; `sync` is the CTA barrier. An inactive item
 // (a CTA's spare 128-thread slot) touches no memory but executes every barrier of the same row.
-// Every state element and history channel takes the same arithmetic for any Tiles.
-template <int Tiles = 1, int kValueHeads = 48, int kConvChannels = 10240, class Sync>
+// Every state element and history channel takes the same arithmetic for any Tiles. `State` is the
+// stored recurrent element (float, or hip_bfloat16 for a BF16 pool): it widens to FP32 on the one
+// load and rounds to nearest even on the one store; with float both casts are no-ops.
+template <int Tiles = 1, int kValueHeads = 48, int kConvChannels = 10240, class Sync, class State>
 __device__ __forceinline__ void fold_item(const Planes& planes, std::int32_t layer, const Row& row,
-                                          float* recurrent_layer, hip_bfloat16* conv_layer,
+                                          State* recurrent_layer, hip_bfloat16* conv_layer,
                                           std::int32_t value_head, std::int32_t state_tile, int tid,
                                           bool active, float* key, float* reduction, Sync&& sync) {
     constexpr std::int32_t kGroup = kValueHeads / kQkHeads;
@@ -128,7 +130,7 @@ __device__ __forceinline__ void fold_item(const Planes& planes, std::int32_t lay
     };
     constexpr std::int64_t kSlotStride =
         static_cast<std::int64_t>(kValueHeads) * kStateDim * kStateDim;
-    float* recurrent = recurrent_layer + static_cast<std::int64_t>(row.slot) * kSlotStride +
+    State* recurrent = recurrent_layer + static_cast<std::int64_t>(row.slot) * kSlotStride +
                        static_cast<std::int64_t>(value_head) * kStateDim * kStateDim;
     float lane_state[Tiles][kKeysPerLane];
     if (active) {
@@ -136,8 +138,8 @@ __device__ __forceinline__ void fold_item(const Planes& planes, std::int32_t lay
         for (int tile = 0; tile < Tiles; ++tile)
 #    pragma unroll
             for (int item = 0; item < kKeysPerLane; ++item)
-                lane_state[tile][item] =
-                    recurrent[value_row(tile) * kStateDim + sublane + item * kThreadsPerValue];
+                lane_state[tile][item] = static_cast<float>(
+                    recurrent[value_row(tile) * kStateDim + sublane + item * kThreadsPerValue]);
     }
     for (std::int32_t step = 0; step < row.columns; ++step) {
         // Match snapshot/record's represented-key normalization exactly. The item's 128 threads
@@ -186,7 +188,7 @@ __device__ __forceinline__ void fold_item(const Planes& planes, std::int32_t lay
 #    pragma unroll
         for (int item = 0; item < kKeysPerLane; ++item)
             recurrent[value_row(tile) * kStateDim + sublane + item * kThreadsPerValue] =
-                lane_state[tile][item];
+                static_cast<State>(lane_state[tile][item]);
         publish_conv_history<kConvChannels>(planes, layer, row, conv_layer, value_head,
                                             state_tile + tile, tid);
     }
@@ -202,11 +204,12 @@ struct DeferredRow {
     std::int32_t writer_width;
 };
 
-// One layer's deferred fold for `batch` device rows.
+// One layer's deferred fold for `batch` device rows. recurrent_layer is FP32 unless the launcher
+// selects a BF16-state kernel (Qwen4 only), which reads the same pointer as hip_bfloat16.
 struct LayerArgs {
     Planes planes{};
     std::int32_t layer       = 0;
-    float* recurrent_layer   = nullptr;
+    void* recurrent_layer    = nullptr;
     hip_bfloat16* conv_layer = nullptr;
     const DeferredRow* rows  = nullptr;
     std::int32_t batch       = 0;
@@ -214,22 +217,21 @@ struct LayerArgs {
 
 // Only the Qwen4 launchers carry checked, graph-resident metadata.
 struct Qwen4DeferredArgs {
-    int slots = 0;
-    int* status = nullptr;
+    int slots                = 0;
+    int* status              = nullptr;
     const int* initial_slots = nullptr; // Prepare only; standalone fold uses the descriptor slot.
 };
 
 #if defined(__HIPCC__)
 __device__ __forceinline__ bool validate_qwen4_row(const LayerArgs& args,
                                                    const Qwen4DeferredArgs& checked,
-                                                   const DeferredRow& row, int batch,
-                                                   bool report) {
+                                                   const DeferredRow& row, int batch, bool report) {
     if (row.columns == 0) return false;
-    const bool valid = row.writer_width >= 1 && row.writer_width <= args.planes.width &&
-                       row.columns > 0 && row.columns <= row.writer_width &&
-                       row.record_row >= 0 && row.record_row < args.planes.record_capacity &&
-                       row.slot >= 0 && row.slot < checked.slots &&
-                       (checked.initial_slots == nullptr || row.slot == checked.initial_slots[batch]);
+    const bool valid =
+        row.writer_width >= 1 && row.writer_width <= args.planes.width && row.columns > 0 &&
+        row.columns <= row.writer_width && row.record_row >= 0 &&
+        row.record_row < args.planes.record_capacity && row.slot >= 0 && row.slot < checked.slots &&
+        (checked.initial_slots == nullptr || row.slot == checked.initial_slots[batch]);
     // One designated thread per row latches the error. The next launch (not another CTA of this
     // launch) consumes status, so validation itself cannot introduce an inter-CTA race.
     if (!valid && report) checked.status[batch] = 1;
@@ -250,7 +252,7 @@ constexpr std::uint32_t layer_ctas_per_row(std::uint32_t threads, std::uint32_t 
 // CTA `cta` of the layer fold grid (rows-major) run on CTA context `context` of `Threads`
 // threads (persistent_cta.h), LDS key/reduction arrays of Threads/128 items.
 template <std::uint32_t Threads, int Tiles = 1, int ValueHeads = kValueHeads,
-          int ConvChannels = kConvChannels, class Context>
+          int ConvChannels = kConvChannels, class State = float, class Context>
 __device__ __forceinline__ void
 fold_layer_cta(const Context& context, const LayerArgs& args, std::uint32_t cta,
                float (&key)[Threads / kItemThreads][kStateDim],
@@ -270,9 +272,10 @@ fold_layer_cta(const Context& context, const LayerArgs& args, std::uint32_t cta,
     const std::int32_t value_head = active ? static_cast<std::int32_t>(item) / kHeadItems : 0;
     const std::int32_t state_tile =
         active ? static_cast<std::int32_t>(item) % kHeadItems * Tiles : 0;
-    fold_item<Tiles, ValueHeads, ConvChannels>(args.planes, args.layer, row, args.recurrent_layer, args.conv_layer,
-                     value_head, state_tile, static_cast<int>(context.thread() % kItemThreads),
-                     active, key[sub], reduction[sub], [&] { context.sync(); });
+    fold_item<Tiles, ValueHeads, ConvChannels>(
+        args.planes, args.layer, row, static_cast<State*>(args.recurrent_layer), args.conv_layer,
+        value_head, state_tile, static_cast<int>(context.thread() % kItemThreads), active, key[sub],
+        reduction[sub], [&] { context.sync(); });
 }
 
 #endif

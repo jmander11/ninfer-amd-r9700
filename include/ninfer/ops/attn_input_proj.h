@@ -11,7 +11,7 @@ namespace ninfer::ops {
 // gate4096 | V512. Stores directly to four separate contiguous BF16 matrices.
 // Gate contains raw logits; its consumer applies sigmoid after attention. Indexer Q/K
 // projections are separate bf16_projection calls. No scratch; 1 <= T <= 16384.
-void attn_input_proj(const Tensor& x, const Weight& weight, Tensor& q, Tensor& gate,
-                     Tensor& k, Tensor& v, hipStream_t stream);
+void attn_input_proj(const Tensor& x, const Weight& weight, Tensor& q, Tensor& gate, Tensor& k,
+                     Tensor& v, hipStream_t stream);
 
 } // namespace ninfer::ops

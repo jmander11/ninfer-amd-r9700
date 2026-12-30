@@ -170,6 +170,10 @@ enum class KvCacheFormat : std::uint8_t {
 }
 
 enum class ExpertPrefillActivation : std::uint8_t { A16, A8 };
+enum class BlockScorePrecision : std::uint8_t { FP32, BF16 };
+enum class DraftHead : std::uint8_t { Full, Q4, Q2 };
+enum class PrefixCheckpointMemory : std::uint8_t { Device, Host };
+enum class GdnStateFormat : std::uint8_t { FP32, BF16 };
 
 struct Qwen4Options {
     std::filesystem::path ngram_table;
@@ -178,6 +182,19 @@ struct Qwen4Options {
     std::optional<std::uint64_t> ngram_ram_capacity_mib;
     std::optional<std::uint32_t> qsa_select_budget;
     std::optional<ExpertPrefillActivation> expert_prefill_activation;
+    // A8 rounds the inputs of the mixers' dense projections in prefill panels of 1024+ columns.
+    std::optional<ExpertPrefillActivation> dense_prefill_activation; // default A16
+    // BF16 rounds the operands of the block-score products in prefill panels wider than 8 columns.
+    std::optional<BlockScorePrecision> prefill_block_score; // default FP32
+    // Q4 proposes from a 4-bit copy of the output head and re-scores the leading candidates
+    // exactly (DFlash rounds of at most 16 draft columns). Verification always uses the head.
+    std::optional<DraftHead> draft_head; // default Full
+    // Where the two prefix checkpoint images of each lane live: VRAM, or pinned host memory
+    // (byte copies either way, so results are the same).
+    std::optional<PrefixCheckpointMemory> prefix_checkpoint_memory; // default Host
+    // Storage of the GDN recurrent state (and of its share of every continuation image). BF16
+    // halves it; the recurrence stays FP32 and rounds to nearest even when it stores the state.
+    std::optional<GdnStateFormat> gdn_state;                // default FP32
     std::optional<std::uint32_t> idle_lane_timeout_seconds; // default 30 with KV RAM, 0 disables
     std::optional<std::uint32_t>
         idle_kv_headroom_tokens; // default 200000, rounded to whole extents
@@ -857,6 +874,9 @@ struct MemorySummary {
     std::size_t kv_disk_capacity_bytes = 0;
     std::size_t kv_disk_used_bytes     = 0;
     std::size_t kv_disk_entry_count    = 0;
+    // Diagnostic startup log lines: runtime_reservation_bytes by component, largest first.
+    // Empty for targets that do not report it.
+    std::vector<std::string> runtime_memory_report;
 };
 
 // Monotonic execution counters plus fieldwise-concurrent live scheduler gauges. A returned value is

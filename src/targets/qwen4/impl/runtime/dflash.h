@@ -10,9 +10,16 @@ namespace ninfer::targets::qwen4 {
 // lives in scratch. Committed verify taps are spliced into the ring at the next proposal.
 class Dflash {
 public:
-    Dflash(const ModelView& model, int lanes, int context, int chunk, int width, hipStream_t stream);
+    Dflash(const ModelView& model, int lanes, int context, int chunk, int width,
+           hipStream_t stream);
+
     [[nodiscard]] std::size_t state_bytes() const { return ring_storage_.capacity(); }
+
     [[nodiscard]] std::size_t workspace_bytes() const { return work_.capacity(); }
+
+    // Builds the 4-bit copy of the head; proposals of at most 16 columns then use it. Call
+    // before any proposal graph is captured.
+    void enable_low_bit_head(int bits);
     void append(const Tensor& features, const Tensor& positions, const Tensor& counts,
                 const Tensor& lanes);
     void propose(const Tensor& anchors, const Tensor& frontiers, const Tensor& valid,
@@ -28,6 +35,8 @@ private:
     DeviceArena ring_storage_;
     CyclicKVCache ring_;
     WorkspaceArena work_;
+    DeviceBuffer draft_head_, draft_head_scratch_; // optional low-bit proposal head
+    int draft_head_bits_ = 0;
 };
 
 } // namespace ninfer::targets::qwen4

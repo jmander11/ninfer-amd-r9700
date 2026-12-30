@@ -11,7 +11,8 @@ namespace ninfer::ops {
 enum class RmsNormGate : std::uint8_t { Silu, Sigmoid };
 
 /**
- * Applies RMS normalization over ne[0] and an elementwise SiLU (27B) or sigmoid (Qwen4) gate. For each logical row r:
+ * Applies RMS normalization over ne[0] and an elementwise SiLU (27B) or sigmoid (Qwen4) gate. For
+ * each logical row r:
  *
  *   inv_r    = 1 / sqrt((1/D) * sum_d x[d,r]^2 + eps)
  *   ideal[d,r] = x[d,r] * inv_r * weight[d] * act(z[d,r]).

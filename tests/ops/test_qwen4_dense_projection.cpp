@@ -2,6 +2,7 @@
 
 #include "core/arena.h"
 #include "core/device.h"
+#include "ninfer/ops/a8_projection.h"
 #include "ninfer/ops/bf16_projection.h"
 #include "ninfer/ops/linear.h"
 #include "ops/fp8_int4_kv_oracle.h"
@@ -18,6 +19,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ninfer::test {
@@ -420,6 +422,214 @@ void qwen4_dense_projection_panel(const DeviceContext& device, bool timing) {
             if (width == 0) break;
             run_shape(device, kFp32Edge, width, Panel::Fp32Edge);
         }
+    }
+}
+
+// Times a round's access pattern: every call reads another weight, and the ring exceeds the 64 MiB
+// Infinity Cache, unlike the warm fixed-address panel.
+namespace {
+
+double decode_e4m3(unsigned code) {
+    const int exponent = static_cast<int>(code >> 3U & 15U), mantissa = static_cast<int>(code & 7U);
+    const double value =
+        exponent == 0 ? std::ldexp(mantissa, -9) : std::ldexp(8 + mantissa, exponent - 10);
+    return code & 0x80U ? -value : value;
+}
+
+// Nearest finite E4M3FN value, ties to the even code.
+double round_e4m3(double v) {
+    const double m = std::min(std::abs(v), 448.0);
+    unsigned best  = 0;
+    for (unsigned code = 1; code < 0x7fU; ++code) {
+        const double gain = std::abs(decode_e4m3(best) - m) - std::abs(decode_e4m3(code) - m);
+        if (gain > 0 || (gain == 0 && code % 2U == 0)) best = code;
+    }
+    return std::copysign(decode_e4m3(best), v);
+}
+
+// The lossy projection equals an FP64 product of the independently rounded input, to the
+// precision of its BF16 output.
+void check_a8(const DeviceContext& device, int n, int k, std::vector<int> planes, int tokens) {
+    const auto elements = static_cast<std::size_t>(tokens) * k,
+               codes    = static_cast<std::size_t>(n) * k;
+    Rng rng{0xa8U + static_cast<unsigned>(n + tokens)};
+    std::vector<std::uint16_t> x(elements);
+    for (auto& v : x) v = rng.bf16();
+    for (int i = 0; i < k; ++i) x[static_cast<std::size_t>(7) * k + i] = 0; // a zero token
+    std::vector<std::byte> weight(codes + n * sizeof(float));
+    for (std::size_t i = 0; i < codes; ++i) {
+        const auto code = rng.next() & 0xffU;
+        weight[i]       = static_cast<std::byte>((code & 0x7fU) == 0x7fU ? 0x30U : code);
+    }
+    std::vector<float> row_scales(n);
+    for (auto& v : row_scales) v = 1e-4F * static_cast<float>(1U + rng.next() % 100U);
+    std::copy_n(reinterpret_cast<const std::byte*>(row_scales.data()), n * sizeof(float),
+                weight.data() + codes);
+    DeviceBuffer x_buf(elements * 2U), w_buf(weight.size());
+    x_buf.copy_from_host(x.data(), x_buf.size());
+    w_buf.copy_from_host(weight.data(), w_buf.size());
+    Weight w{};
+    w.payload = w.qdata = w_buf.data();
+    w.scales            = static_cast<std::byte*>(w_buf.data()) + codes;
+    w.payload_bytes     = weight.size();
+    w.qdata_bytes       = codes;
+    w.scale_bytes       = n * sizeof(float);
+    w.qtype             = QType::F8E4M3_ROW_F32S;
+    w.layout            = QuantLayout::RowScaled;
+    w.n = w.shape[0] = w.padded_shape[0] = w.scale_ne[0] = n;
+    w.k = w.shape[1] = w.padded_shape[1] = k;
+    w.scale_nb[0]                        = sizeof(float);
+    w.ndim                               = 2;
+    std::vector<DeviceBuffer> buffers;
+    std::vector<Tensor> out;
+    for (const int rows : planes) {
+        auto& b = buffers.emplace_back(static_cast<std::size_t>(rows) * tokens * 2U);
+        out.emplace_back(b.data(), DType::BF16, std::initializer_list<int>{rows, tokens});
+    }
+    const auto bytes = ops::a8_projection_workspace_bytes(tokens, k);
+    DeviceBuffer scratch(bytes + kGuard);
+    scratch.fill_async(kGuardByte, device.stream);
+    ops::a8_projection(Tensor(x_buf.data(), DType::BF16, {k, tokens}), w, out,
+                       DeviceSpan{scratch.data(), bytes}, device.stream);
+    device.synchronize();
+    std::vector<std::uint8_t> tail(scratch.size());
+    scratch.copy_to_host(tail.data(), tail.size());
+    if (std::any_of(tail.begin() + static_cast<std::ptrdiff_t>(bytes), tail.end(),
+                    [](auto b) { return b != kGuardByte; }))
+        throw std::runtime_error("a8_projection wrote past its workspace");
+    double worst = 0.0;
+    for (const int t : {0, 6, 7, 127, 128, tokens / 2, tokens - 1}) {
+        std::vector<double> rounded(k);
+        double largest = 0.0;
+        for (int i = 0; i < k; ++i)
+            largest =
+                std::max(largest, std::abs(decode_bf16(x[static_cast<std::size_t>(t) * k + i])));
+        const double scale = static_cast<float>(largest / 448.0);
+        for (int i = 0; i < k && scale != 0.0; ++i)
+            rounded[i] = round_e4m3(static_cast<float>(
+                             decode_bf16(x[static_cast<std::size_t>(t) * k + i]) / scale)) *
+                         scale;
+        double error = 0.0, norm = 0.0;
+        int first = 0;
+        for (std::size_t plane = 0; plane < out.size(); first += planes[plane++]) {
+            std::vector<std::uint16_t> got(planes[plane]);
+            buffers[plane].copy_to_host(got.data(), got.size() * 2U,
+                                        static_cast<std::size_t>(t) * planes[plane] * 2U);
+            for (int r = 0; r < planes[plane]; r += r % 64 == 15 ? 33 : 1) {
+                const auto row = static_cast<std::size_t>(first + r);
+                double sum     = 0.0;
+                for (int i = 0; i < k; ++i)
+                    sum += rounded[i] * decode_e4m3(std::to_integer<unsigned>(weight[row * k + i]));
+                sum *= row_scales[row];
+                const double d = decode_bf16(got[r]) - sum;
+                error += d * d;
+                norm += sum * sum;
+            }
+        }
+        const double relative = norm == 0.0 ? (error == 0.0 ? 0.0 : 1.0) : std::sqrt(error / norm);
+        worst                 = std::max(worst, relative);
+    }
+    std::cout << "A8 projection N=" << n << " K=" << k << " T=" << tokens
+              << " represented rel_l2=" << worst << '\n';
+    if (worst > 0.004) throw std::runtime_error("a8_projection differs from its FP64 reference");
+}
+
+} // namespace
+
+void qwen4_dense_projection_cold(const DeviceContext& device) {
+    struct Row {
+        const Shape* shape;
+        int copies;
+    };
+
+    const auto find = [](std::string_view role) {
+        return &*std::ranges::find_if(kShapes, [&](const Shape& s) { return role == s.role; });
+    };
+    for (const auto& [shape, copies] :
+         {Row{find("gdn-qkv-z"), 8}, Row{find("mixer-out"), 24}, Row{find("head"), 1},
+          Row{find("router"), 100}, Row{find("gdn-ab"), 100}}) {
+        const auto code_bytes =
+            static_cast<std::size_t>(shape->n) * shape->k * (shape->fp8 ? 1U : 2U);
+        const auto bytes  = code_bytes + (shape->fp8 ? shape->n * sizeof(float) : 0U);
+        const auto stride = (bytes + 255U) / 256U * 256U;
+        DeviceBuffer ring(stride * copies);
+        ring.fill_async(0x35, device.stream);
+        for (const int tokens : {3, 6, 8, 16, 32, 40, 64, 80, 512, 2048, 8192}) {
+            if (tokens > 96 && shape->n == kHead.n) continue;
+            DeviceBuffer x_buf(static_cast<std::size_t>(tokens) * shape->k * 2U);
+            x_buf.fill_async(0x35, device.stream);
+            const Tensor x(x_buf.data(), DType::BF16, {shape->k, tokens});
+            std::vector<DeviceBuffer> buffers;
+            std::vector<Tensor> out;
+            for (const auto rows : shape->planes) {
+                if (rows == 0) break;
+                auto& buf = buffers.emplace_back(static_cast<std::size_t>(rows) * tokens * 4U);
+                out.emplace_back(buf.data(), shape->fp32 ? DType::FP32 : DType::BF16,
+                                 std::initializer_list<int>{rows, tokens});
+            }
+            const auto weight = [&](int c) {
+                auto* base = static_cast<std::byte*>(ring.data()) + stride * c;
+                Weight w{};
+                w.payload = w.qdata = base;
+                w.scales            = base + code_bytes;
+                w.payload_bytes     = bytes;
+                w.qdata_bytes       = code_bytes;
+                w.scale_bytes       = bytes - code_bytes;
+                w.qtype             = QType::F8E4M3_ROW_F32S;
+                w.layout            = QuantLayout::RowScaled;
+                w.n = w.shape[0] = w.padded_shape[0] = w.scale_ne[0] = shape->n;
+                w.k = w.shape[1] = w.padded_shape[1] = shape->k;
+                w.scale_nb[0]                        = sizeof(float);
+                w.ndim                               = 2;
+                return w;
+            };
+            const auto body = [&] {
+                for (int c = 0; c < copies; ++c) {
+                    if (!shape->fp8) {
+                        const Tensor w(static_cast<std::byte*>(ring.data()) + stride * c,
+                                       DType::BF16, {shape->k, shape->n});
+                        ops::bf16_projection(x, w, out.front(), device.stream);
+                        continue;
+                    }
+                    if (out.size() == 1U)
+                        ops::linear(x, weight(c), out.front(), device.stream);
+                    else
+                        ops::linear(x, weight(c), std::span<const Tensor>{out}, device.stream);
+                }
+            };
+            body();
+            DeviceEventTimer timer{device};
+            std::array<float, 5> us{};
+            for (auto& sample : us) {
+                timer.start();
+                body();
+                sample = timer.stop_ms() * 1000.0F / static_cast<float>(copies);
+            }
+            std::sort(us.begin(), us.end());
+            std::cout << "cold " << shape->role << " T=" << tokens << " us=" << us[2]
+                      << " GB/s=" << static_cast<double>(code_bytes) / 1000.0 / us[2] << '\n';
+            if (tokens < ops::kA8ProjectionMinTokens || !shape->fp8 || shape->n == kHead.n)
+                continue;
+            DeviceBuffer scratch(ops::a8_projection_workspace_bytes(tokens, shape->k));
+            for (auto& sample : us) {
+                timer.start();
+                for (int c = 0; c < copies; ++c)
+                    ops::a8_projection(x, weight(c), out,
+                                       DeviceSpan{scratch.data(), scratch.size()}, device.stream);
+                sample = timer.stop_ms() * 1000.0F / static_cast<float>(copies);
+            }
+            std::sort(us.begin(), us.end());
+            std::cout << "cold a8 " << shape->role << " T=" << tokens << " us=" << us[2] << '\n';
+        }
+    }
+}
+
+void qwen4_dense_projection_a8(const DeviceContext& device) {
+    // 2100 tokens take the 256-row blocks, with a partial last token tile.
+    for (const int tokens : {1024, 1100, 2100}) {
+        check_a8(device, 12288, 2048, {8192, 4096}, tokens);
+        check_a8(device, 9216, 2048, {4096, 512, 4096, 512}, tokens);
+        check_a8(device, 2048, 4096, {2048}, tokens);
     }
 }
 

@@ -38,13 +38,16 @@ struct ResidentExpertPlan {
 };
 
 // Plan from free VRAM after caller-owned allocations. Whole slots only; overflow goes to the
-// coldest experts (ascending supplied prior, then index).
+// coldest experts (ascending supplied prior, then index). used_bytes, if not empty, gives each
+// record's resident size (ExpertRecordRange); a tail record always keeps a whole slot.
 // No HIP calls. place() refines this plan with actual mapping and slab costs.
-[[nodiscard]] ResidentExpertPlan plan_resident_experts(std::size_t free_vram_bytes,
-                                                       const ResidentExpertOptions& options,
-                                                       std::span<const std::uint32_t> prior);
+[[nodiscard]] ResidentExpertPlan
+plan_resident_experts(std::size_t free_vram_bytes, const ResidentExpertOptions& options,
+                      std::span<const std::uint32_t> prior,
+                      std::span<const std::uint32_t> used_bytes = {});
 
-// Owns the fixed routed records and an I64 table holding their U64 address bits. Dense binding
+// Owns the routed records (packed to their used sizes) and an I64 table holding their U64
+// address bits. Dense binding
 // already supplies each layer's FP32 [3,256] multipliers and shared expert. Those stay in the
 // LoadedModel: set each bank's expert_table to the corresponding layer_table() here.
 // Single-owner, not thread-safe. Program must keep this owner alive longer than its graphs

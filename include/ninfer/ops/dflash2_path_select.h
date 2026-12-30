@@ -12,13 +12,15 @@
 
 namespace ninfer::ops {
 
-inline constexpr std::int32_t kDflash2PathSelectTopK          = 16;
-inline constexpr std::int32_t kDflash2PathSelectRank          = 256;
+inline constexpr std::int32_t kDflash2PathSelectTopK = 16;
+inline constexpr std::int32_t kDflash2PathSelectRank = 256;
 // Qwen4 chain selection also admits D=2048 with a block-scaled NVFP4
 // hidden projection [256,2048]; its codebooks remain BF16.
-[[nodiscard]] std::size_t dflash2_path_select_workspace_capacity_bytes(
-    QType qtype, std::int32_t hidden, std::int32_t min_tokens, std::int32_t max_tokens,
-    std::int32_t batch);
+[[nodiscard]] std::size_t dflash2_path_select_workspace_capacity_bytes(QType qtype,
+                                                                       std::int32_t hidden,
+                                                                       std::int32_t min_tokens,
+                                                                       std::int32_t max_tokens,
+                                                                       std::int32_t batch);
 
 inline constexpr std::int32_t kDflash2PathSelectHidden        = 5120;
 inline constexpr std::int32_t kDflash2PathSelectCodebookRows  = 248320;
@@ -79,11 +81,11 @@ inline constexpr std::int32_t kDflash2VerifyWidth                   = 12;
  *   mask token 248077 and subsequent padding are excluded.
  *   For 27B (D=5120), V>=16 and every row is eligible. With non-null logit_token_ids, that I32
  *   [V] maps rows to tokens and codebook_rows >= 248320. With identity rows, codebook_rows must
- *   cover the full candidate domain. anchors and logical_positions are contiguous I32 [B], or scalars
- *   for B=1. logical_positions[b] is the current anchor position. path is contiguous I32 [T] or
- *   [T,B]. selector_ids is contiguous I32 [16,T] or [16,T,B] and
- *   selector_q is contiguous FP32 of the same shape; both null or both non-null. Every anchor
- *   and every selected token id is in [0, codebook_rows).
+ *   cover the full candidate domain. anchors and logical_positions are contiguous I32 [B], or
+ * scalars for B=1. logical_positions[b] is the current anchor position. path is contiguous I32 [T]
+ * or [T,B]. selector_ids is contiguous I32 [16,T] or [16,T,B] and selector_q is contiguous FP32 of
+ * the same shape; both null or both non-null. Every anchor and every selected token id is in [0,
+ * codebook_rows).
  *
  * Supported domain:
  *   Qwen4: T=1..7 at B=1..12, NVFP4 [256,2048] blockscale-k16-m128x4-v1 projection.

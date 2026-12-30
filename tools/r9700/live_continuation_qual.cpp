@@ -443,7 +443,8 @@ int main(int argc, char** argv) {
         }
         artifact::Reader reader(options.artifact_path);
         const auto kind = targets::resolve_target(reader.identity());
-        require(kind == targets::TargetKind::Qwen3_8_27B, "qualifier requires a Qwen3.8-27B artifact");
+        require(kind == targets::TargetKind::Qwen3_8_27B,
+                "qualifier requires a Qwen3.8-27B artifact");
         targets::validate_target_startup(options, kind);
         DeviceContext device(options.device);
         auto constructed = targets::construct_target(options, device, reader, kind);
@@ -471,11 +472,11 @@ int main(int argc, char** argv) {
             for (const bool sampled : {false, true}) {
                 for (const auto boundary :
                      {Boundary::BeforeCap, Boundary::PendingClose, Boundary::AfterClose}) {
-                    const auto baseline = run(target, device, boundary, false, owner++,
-                                              sampled, CancelTransfer::None, false);
+                    const auto baseline = run(target, device, boundary, false, owner++, sampled,
+                                              CancelTransfer::None, false);
                     const auto resumed =
-                        run(target, device, boundary, true, owner++, sampled,
-                            CancelTransfer::None, shrink_transfers, allocation_faults);
+                        run(target, device, boundary, true, owner++, sampled, CancelTransfer::None,
+                            shrink_transfers, allocation_faults);
                     compare(baseline, resumed);
                     std::cout << "live_continuation: PASS backend=" << backend << " sampling="
                               << (sampled ? "standard-t0.7-presence0.2-frequency0.1" : "greedy")

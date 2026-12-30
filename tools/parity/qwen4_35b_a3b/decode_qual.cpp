@@ -74,6 +74,13 @@ public:
         const int ple = program.forward_.spec_ ? program.feeder_.committed_conv_slot(lane) : lane;
         copy(s.ple_history_.slice(2, ple, 1));
         copy(s.tail(lane));
+        // Raw index keys and positions of the unsealed block; unused slots stay zero.
+        const auto open = s.active(lane).open_block(frontier);
+        if (open.bytes > open_bytes) throw std::logic_error("bad fixture QSA layer count");
+        std::memset(out, 0, open_bytes);
+        if (open.bytes)
+            HIP_CHECK(hipMemcpyAsync(out, open.data, open.bytes, hipMemcpyDeviceToHost, s.stream_));
+        out += open_bytes;
         const auto pages = pages_for_tokens(frontier);
         std::memset(out + pages * page_bytes, 0, (2 - pages) * page_bytes);
         for (unsigned i = 0; i < pages; ++i)
@@ -86,10 +93,11 @@ public:
         const auto layout = plan_qsa_cache(builder, KvCacheFormat::Nvfp4, kPagedKVPageSize, 1, 1);
         unsigned index    = 0;
         for (const auto& plane : layout.storage.planes) {
-            const auto& p        = plane.spec;
-            const auto elem      = dtype_size(p.dtype);
-            const auto row       = elem * p.leading_extent;
-            const unsigned count = index >= 4 * kQsaLayers && (index - 4 * kQsaLayers) % 3 == 2
+            const auto& p   = plane.spec;
+            const auto elem = dtype_size(p.dtype);
+            const auto row  = elem * p.leading_extent;
+            // The sealed-key planes follow the core planes: only complete blocks are committed.
+            const unsigned count = index >= 4 * kQsaLayers
                                        ? committed / ops::kQsaBlockTokens * ops::kQsaBlockTokens
                                        : committed;
             for (int h = 0; h < p.head_extent; ++h) {
@@ -192,11 +200,14 @@ public:
         f.profile_ = profile;
     }
 
-    static constexpr std::size_t page_bytes = 9720 * kPagedKVPageSize;
+    static constexpr std::size_t page_bytes = 6400 * kPagedKVPageSize;
+    static constexpr std::size_t open_bytes =
+        (ops::kQsaBlockTokens - 1) * ops::qsa_open_slot_bytes(kQsaLayers);
     static constexpr std::size_t bytes =
         kGdnLayers * (kGdnConvChannels * (kGdnConvKernel - 1) * sizeof(std::uint16_t) +
                       kGdnHeadDim * kGdnHeadDim * kGdnValueHeads * sizeof(float)) +
-        (ops::kPleHistory * kPleChannels + kTokenDomain) * sizeof(std::uint16_t) + 2 * page_bytes;
+        (ops::kPleHistory * kPleChannels + kTokenDomain) * sizeof(std::uint16_t) + open_bytes +
+        2 * page_bytes;
 };
 } // namespace ninfer::targets::qwen4
 
@@ -1133,12 +1144,24 @@ void continuation_parity(q::Program& p, const ninfer::DeviceContext& device, con
         const auto header = p.continuation_header(0);
         require(header.frontier == ledger.size() && (header.draft_pending != 0) == pending,
                 "image did not describe the committed ledger and pending taps");
-        ninfer::PinnedHostBuffer pages(p.page_image_bytes(header.frontier)),
-            scratch_pages(pages.size());
+        const auto page_count =
+            (header.frontier + ninfer::kPagedKVPageSize - 1) / ninfer::kPagedKVPageSize;
+        ninfer::PinnedHostBuffer pages(p.page_image_bytes(page_count)), scratch_pages(pages.size());
+        // Two page groups: a split image must carry the same bytes as the lane it came from.
+        const auto group_pages = (page_count + 1) / 2;
+        const auto starts      = [&](ninfer::PinnedHostBuffer& to) {
+            std::vector<std::byte*> out{bytes(to).data()};
+            if (page_count > group_pages)
+                out.push_back(out.front() + p.page_image_bytes(group_pages));
+            return out;
+        };
+        const auto page_starts = starts(pages), scratch_starts = starts(scratch_pages);
+        const ninfer::PagedKVHostGroups page_groups{page_starts, page_count, group_pages};
+        const ninfer::PagedKVHostGroups scratch_groups{scratch_starts, page_count, group_pages};
         save(0, source_image);
         const auto checkpoint = p.checkpoint_storage(0, 0);
-        p.pack_continuation(0, checkpoint, hipMemcpyDeviceToDevice, device.stream);
-        p.pack_pages(0, header.frontier, bytes(pages), device.stream);
+        p.save_checkpoint(0, 0);
+        p.pack_pages(0, page_groups, device.stream);
         device.synchronize();
         const auto equal_source = [&](int lane) {
             const auto restored = p.continuation_header(lane);
@@ -1146,7 +1169,7 @@ void continuation_parity(q::Program& p, const ninfer::DeviceContext& device, con
                         restored.draft_pending == header.draft_pending,
                     "image lost logical or DFlash pending extent");
             save(lane, scratch_image);
-            p.pack_pages(lane, header.frontier, bytes(scratch_pages), device.stream);
+            p.pack_pages(lane, scratch_groups, device.stream);
             device.synchronize();
             require(std::ranges::equal(bytes(source_image), bytes(scratch_image)) &&
                         std::ranges::equal(bytes(pages), bytes(scratch_pages)),
@@ -1166,14 +1189,14 @@ void continuation_parity(q::Program& p, const ninfer::DeviceContext& device, con
         fail_h2d_bytes    = SIZE_MAX; // any destination H2D submission consumes this sentinel
         bool rejected     = false;
         try {
-            p.stage_ram_restore(1, limit, ledger.size(), mismatch, bytes(source_image),
-                                bytes(pages), device);
+            p.stage_ram_restore(1, limit, ledger.size(), mismatch, bytes(source_image), page_groups,
+                                device);
         } catch (const ninfer::runtime::CacheRestoreFailure&) { rejected = true; }
         require(rejected && fail_h2d_bytes == SIZE_MAX && !p.healthy(1) &&
                     p.pool_snapshot().entitled_pages == before.entitled_pages,
                 "fingerprint mismatch touched the destination");
         fail_h2d_bytes = 0;
-        p.stage_ram_restore(1, limit, ledger.size(), header, bytes(source_image), bytes(pages),
+        p.stage_ram_restore(1, limit, ledger.size(), header, bytes(source_image), page_groups,
                             device);
         require(!p.continuation_ready(1), "RAM continuation published before its copy fence");
         device.synchronize_all();

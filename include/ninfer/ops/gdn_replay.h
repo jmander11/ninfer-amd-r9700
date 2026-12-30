@@ -41,7 +41,7 @@ struct GdnReplayFoldRow {
  * conv_record[path[path_length-1]]).
  *
  * The Op admits Qwen3.8-27B (L=48, Hv=48, C=10240, W=2..16, B=1..16) and Qwen4
- * (L=30, Hv=32, C=8192, W=1..8, B=1..12, packed prefixes only), both with Hqk=16 and
+ * (L=30, Hv=32, C=8192, W=1..8, B=1..16, packed prefixes only), both with Hqk=16 and
  * K=V=128. It owns no workspace or metadata allocation, and does not read query or
  * generate token output. The four record planes are read-only, disjoint, and do not overlap
  * either state region.

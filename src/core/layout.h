@@ -7,7 +7,9 @@
 #include <cstdint>
 #include <initializer_list>
 #include <array>
+#include <string>
 #include <string_view>
+#include <vector>
 
 namespace ninfer {
 
@@ -25,6 +27,12 @@ struct TensorRegion {
     std::array<std::int32_t, 4> shape{1, 1, 1, 1};
 
     [[nodiscard]] Tensor bind(DeviceSpan backing) const;
+};
+
+// A named byte count, for memory reports only.
+struct LayoutPart {
+    std::string label;
+    std::size_t bytes = 0;
 };
 
 // Checked offset builder for project-owned backing allocations. Model-specific code owns the
@@ -55,9 +63,14 @@ public:
     [[nodiscard]] std::size_t finish(std::size_t alignment  = 1,
                                      std::string_view label = "layout") const;
 
+    // Diagnostic only: every later add() also appends its label and bytes to `sink`, which
+    // must outlive this builder's use. Offsets and totals are unaffected.
+    void record(std::vector<LayoutPart>& sink) noexcept { parts_ = &sink; }
+
 private:
-    std::size_t cursor_ = 0;
-    std::size_t peak_   = 0;
+    std::size_t cursor_             = 0;
+    std::size_t peak_               = 0;
+    std::vector<LayoutPart>* parts_ = nullptr;
 };
 
 // Dry-run counterpart of WorkspaceArena. Target allocation helpers can run against this builder
@@ -86,9 +99,17 @@ public:
     [[nodiscard]] Scope scope() noexcept;
     [[nodiscard]] std::size_t peak_bytes(std::size_t alignment = 256) const;
 
+    // Diagnostic only: the highest cursor since the previous call (or construction).
+    [[nodiscard]] std::size_t take_phase_peak() noexcept {
+        const auto peak = phase_peak_;
+        phase_peak_     = cursor_;
+        return peak;
+    }
+
 private:
-    std::size_t cursor_ = 0;
-    std::size_t peak_   = 0;
+    std::size_t cursor_     = 0;
+    std::size_t peak_       = 0;
+    std::size_t phase_peak_ = 0;
 };
 
 } // namespace ninfer

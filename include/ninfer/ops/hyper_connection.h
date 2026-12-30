@@ -94,4 +94,22 @@ void hyper_connection_read(const Tensor& residual, const HyperConnectionWeights&
 void hyper_connection_inject(const Tensor& residual, const Tensor& block_output,
                              const Tensor& write_scale, Tensor& residual_out, hipStream_t stream);
 
+inline constexpr std::size_t kHyperConnectionChainBytes = 256;
+
+/**
+ * Op: hyper_connection_inject_read
+ *
+ * In-place hyper_connection_inject(residual, block_output, write_scale) followed by
+ * hyper_connection_read(residual, weights, x, write_scale), with bitwise the same results.
+ * write_scale supplies the inject scales and then receives the read's scales (it is left
+ * unchanged when weights.write is null). Between 3 and 96 tokens both run as one launch.
+ * chain is kHyperConnectionChainBytes of device storage, zero before its first use and
+ * owned by these calls; one stream may use it at a time. Views are as for the two Ops,
+ * and residual, block_output, x, write_scale and chain are pairwise disjoint.
+ */
+void hyper_connection_inject_read(Tensor& residual, const Tensor& block_output,
+                                  const HyperConnectionWeights& weights, Tensor& x,
+                                  Tensor& write_scale, DeviceSpan chain, WorkspaceArena& workspace,
+                                  hipStream_t stream);
+
 } // namespace ninfer::ops
